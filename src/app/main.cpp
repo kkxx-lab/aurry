@@ -5,13 +5,20 @@
 #include "ui/theme/theme_manager.hpp"
 
 #include <QApplication>
+#include <QFileInfo>
+#include <QGuiApplication>
 #include <QLibraryInfo>
 #include <QString>
+#include <QTimer>
 #include <QTranslator>
 
 int main(int argc, char* argv[]) {
+    QGuiApplication::setHighDpiScaleFactorRoundingPolicy(
+        Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
+
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("Aurry"));
+    app.setApplicationDisplayName(QStringLiteral("Aurry — 通用数据分析工作台"));
     app.setOrganizationName(QStringLiteral("Aurry"));
 
     QTranslator qtTranslator;
@@ -20,8 +27,10 @@ int main(int argc, char* argv[]) {
         app.installTranslator(&qtTranslator);
     }
 
-    app.setFont(aurry::ui::ThemeManager::instance().uiFont(13));
-    app.setStyleSheet(aurry::ui::ThemeManager::instance().buildStylesheet());
+    auto& theme = aurry::ui::ThemeManager::instance();
+    theme.setMode(aurry::ui::ThemeMode::Light);
+    app.setFont(theme.uiFont(13));
+    app.setStyleSheet(theme.buildStylesheet());
 
     auto engine = aurry::create_duckdb_engine();
     (void)engine->open_scratch();
@@ -29,9 +38,21 @@ int main(int argc, char* argv[]) {
     auto ingest = aurry::create_ingest_service(engine.get());
 
     aurry::ui::MainWindow window(engine.get(), compiler.get(), ingest.get());
-    if (argc > 1) {
-        window.openWorkspaceFile(QString::fromLocal8Bit(argv[1]));
-    }
     window.show();
+
+    if (argc > 1) {
+        const QString argPath = QString::fromLocal8Bit(argv[1]);
+        QFileInfo fi(argPath);
+        if (fi.exists()) {
+            if (argPath.endsWith(QStringLiteral(".aurrydb"), Qt::CaseInsensitive)) {
+                window.openWorkspaceFile(argPath);
+            } else {
+                QTimer::singleShot(0, &window, [&window, argPath]() {
+                    window.openImportWizard(argPath);
+                });
+            }
+        }
+    }
+
     return app.exec();
 }

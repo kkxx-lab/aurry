@@ -1,10 +1,964 @@
+#include "core/sql_utils.hpp"
 #include "engine/engine_factory.hpp"
+#include "ingest/csv_sniffer.hpp"
+#include "ingest/encoding_detector.hpp"
+#include "ingest/export_service.hpp"
 #include "ingest/ingest_factory.hpp"
+#include "ingest/xlsx_reader.hpp"
+#include "ingest/xlsx_writer.hpp"
 #include "tests/test_harness.hpp"
 
-int main() {
-    auto engine = aurry::create_duckdb_engine();
-    auto ingest = aurry::create_ingest_service(engine.get());
+#include <sqlite3.h>
+#include <zlib.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace fs = std::filesystem;
+
+struct TempDirScope {
+    fs::path dir;
+    TempDirScope() {
+        auto id = aurry::generate_id("aurry_test_ingest");
+        dir = fs::temp_directory_path() / id;
+        fs::create_directories(dir);
+    }
+    ~TempDirScope() {
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+};
+
+void write_bytes(const fs::path& p, std::string_view data) {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+}
+
+std::string read_bytes(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+// ============================================================================
+// 1. EncodingDetector 单元测试（UTF-8 / BOM / GB18030 / GBK / UTF-16LE / 256KB 跨块边界）
+// ============================================================================
+void test_encoding_detector(const fs::path& tmp) {
+    using namespace aurry;
+
+    // UTF-8 无 BOM 中文
+    std::string utf8_sample = "编号,城市,金额\n000123,北京市朝阳区,1234.56\n000124,上海市浦东新区,9876.50\n";
+    auto d_utf8 = EncodingDetector::detect_from_bytes(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(utf8_sample.data()),
+                                 utf8_sample.size()));
+    AURRY_EXPECT_EQ(static_cast<int>(d_utf8.encoding), static_cast<int>(FileEncoding::Utf8));
+    AURRY_EXPECT_TRUE(d_utf8.valid_utf8);
+    AURRY_EXPECT_TRUE(d_utf8.has_non_ascii);
+
+    // UTF-8 BOM
+    std::string utf8_bom = std::string("\xEF\xBB\xBF", 3) + utf8_sample;
+    auto d_bom = EncodingDetector::detect_from_bytes(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(utf8_bom.data()),
+                                 utf8_bom.size()));
+    AURRY_EXPECT_EQ(static_cast<int>(d_bom.encoding), static_cast<int>(FileEncoding::Utf8Bom));
+    AURRY_EXPECT_EQ(d_bom.bom_bytes, static_cast<size_t>(3));
+
+    // GB18030 中文（含 4 字节扩展字符 / €）
+    std::string utf8_gb_rich = "代码,地区名称,币种说明\n001,四川省成都市,金额€100\n002,广东省深圳市,测试汉字𠀀\n";
+    auto gb_bytes_res = EncodingDetector::transcode_from_utf8(utf8_gb_rich, FileEncoding::Gb18030);
+    AURRY_EXPECT_TRUE(gb_bytes_res.has_value());
+    auto d_gb = EncodingDetector::detect_from_bytes(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(gb_bytes_res->data()),
+                                 gb_bytes_res->size()));
+    AURRY_EXPECT_EQ(static_cast<int>(d_gb.encoding), static_cast<int>(FileEncoding::Gb18030));
+    AURRY_EXPECT_FALSE(d_gb.valid_utf8);
+
+    // UTF-16LE 带 BOM
+    auto u16le_res = EncodingDetector::transcode_from_utf8(utf8_sample, FileEncoding::Utf16Le, true);
+    AURRY_EXPECT_TRUE(u16le_res.has_value());
+    auto d_u16le = EncodingDetector::detect_from_bytes(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(u16le_res->data()),
+                                 u16le_res->size()));
+    AURRY_EXPECT_EQ(static_cast<int>(d_u16le.encoding), static_cast<int>(FileEncoding::Utf16Le));
+
+    // UTF-16BE 带 BOM
+    auto u16be_res = EncodingDetector::transcode_from_utf8(utf8_sample, FileEncoding::Utf16Be, true);
+    AURRY_EXPECT_TRUE(u16be_res.has_value());
+    auto d_u16be = EncodingDetector::detect_from_bytes(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(u16be_res->data()),
+                                 u16be_res->size()));
+    AURRY_EXPECT_EQ(static_cast<int>(d_u16be.encoding), static_cast<int>(FileEncoding::Utf16Be));
+
+    // 关键压力测试：超过 256KB 分块边界（在 262143/262144 字节处刻意截断双字节中文）的流式 GB18030 转码
+    std::string expected_big_utf8;
+    expected_big_utf8.reserve(900000);
+    // 单行奇数长度 ASCII + 中文，保证多次跨过 256KB 边界产生半个汉字
+    const std::string line = "A,杭州市西湖区数据中心,110101199001011234,000123,88.50\n";
+    while (expected_big_utf8.size() < 700000) {
+        expected_big_utf8 += line;
+    }
+    auto big_gb_res = EncodingDetector::transcode_from_utf8(expected_big_utf8, FileEncoding::Gb18030);
+    AURRY_EXPECT_TRUE(big_gb_res.has_value());
+    AURRY_EXPECT_TRUE(big_gb_res->size() > EncodingDetector::kStreamChunkBytes * 2);
+
+    fs::path big_gb_path = tmp / "big_gb18030.csv";
+    fs::path big_utf8_out = tmp / "big_utf8_out.csv";
+    write_bytes(big_gb_path, *big_gb_res);
+
+    auto det_file = EncodingDetector::detect_from_file(big_gb_path.string());
+    AURRY_EXPECT_TRUE(det_file.has_value());
+    AURRY_EXPECT_EQ(static_cast<int>(det_file->encoding), static_cast<int>(FileEncoding::Gb18030));
+
+    int progress_calls = 0;
+    auto tr_res = EncodingDetector::transcode_file_to_utf8(
+        big_gb_path.string(), big_utf8_out.string(), FileEncoding::Auto,
+        [&](double, std::string_view) {
+            ++progress_calls;
+            return true;
+        });
+    AURRY_EXPECT_TRUE(tr_res.has_value());
+    AURRY_EXPECT_TRUE(progress_calls >= 2);
+    AURRY_EXPECT_EQ(read_bytes(big_utf8_out), expected_big_utf8);
+    // 验证源文件字节未发生任何变更
+    AURRY_EXPECT_EQ(read_bytes(big_gb_path), *big_gb_res);
+
+    // 同样验证 >512KB UTF-16LE 跨 256KB 分块流式转码无损（含 BOM 自动剥离）
+    auto big_u16_res = EncodingDetector::transcode_from_utf8(expected_big_utf8, FileEncoding::Utf16Le, true);
+    AURRY_EXPECT_TRUE(big_u16_res.has_value());
+    AURRY_EXPECT_TRUE(big_u16_res->size() > EncodingDetector::kStreamChunkBytes * 2);
+    fs::path big_u16_path = tmp / "big_utf16le.csv";
+    fs::path big_u16_out = tmp / "big_utf16le_out.csv";
+    write_bytes(big_u16_path, *big_u16_res);
+    auto tr_u16 = EncodingDetector::transcode_file_to_utf8(
+        big_u16_path.string(), big_u16_out.string(), FileEncoding::Auto);
+    AURRY_EXPECT_TRUE(tr_u16.has_value());
+    AURRY_EXPECT_EQ(read_bytes(big_u16_out), expected_big_utf8);
+}
+
+// ============================================================================
+// 2. CsvSniffer 单元测试（RFC4180 多行引号、分隔符、跳过杂乱标题行、长编码/前导零保护）
+// ============================================================================
+void test_csv_sniffer() {
+    using namespace aurry;
+
+    // 含前导 3 行说明/空行、引号内逗号与换行、18 位编号、前导零编码
+    const std::string messy_csv =
+        "2025年度通用交易明细表\n"
+        "导出时间：2025-12-31\n"
+        "\n"
+        "id_card,area_code,city,amount,qty,order_date,remark\n"
+        "110101199001011234,000123,北京,12345.67,10,2025-03-14,\"含逗号,且含\n多行说明\"\n"
+        "6222021234567890123,010234,上海,88.50,5,2025-03-15,\"引号\"\"转义\"\"正常\"\n";
+
+    auto sniff = CsvSniffer::sniff_utf8(messy_csv);
+    AURRY_EXPECT_EQ(sniff.delimiter, ',');
+    AURRY_EXPECT_EQ(sniff.skip_rows, 3);
+    AURRY_EXPECT_EQ(sniff.columns.size(), static_cast<size_t>(7));
+    AURRY_EXPECT_EQ(sniff.sample_rows.size(), static_cast<size_t>(2));
+
+    // 验证长编码与前导零强制保护为 VARCHAR + is_code_like = true
+    AURRY_EXPECT_EQ(sniff.columns[0].name, std::string("id_card"));
+    AURRY_EXPECT_EQ(sniff.columns[0].duckdb_type, std::string("VARCHAR"));
+    AURRY_EXPECT_TRUE(sniff.columns[0].is_code_like);
+
+    AURRY_EXPECT_EQ(sniff.columns[1].name, std::string("area_code"));
+    AURRY_EXPECT_EQ(sniff.columns[1].duckdb_type, std::string("VARCHAR"));
+    AURRY_EXPECT_TRUE(sniff.columns[1].is_code_like);
+
+    // 验证正常数值、整数、日期仍准确推断
+    AURRY_EXPECT_EQ(static_cast<int>(sniff.columns[3].category), static_cast<int>(LogicalCategory::Decimal));
+    AURRY_EXPECT_EQ(static_cast<int>(sniff.columns[4].category), static_cast<int>(LogicalCategory::Integer));
+    AURRY_EXPECT_EQ(static_cast<int>(sniff.columns[5].category), static_cast<int>(LogicalCategory::Date));
+
+    // 验证 RFC 4180 多行字段与双引号转义解析无误
+    AURRY_EXPECT_EQ(sniff.sample_rows[0][6].text, std::string("含逗号,且含\n多行说明"));
+    AURRY_EXPECT_EQ(sniff.sample_rows[1][6].text, std::string("引号\"转义\"正常"));
+
+    // 分隔符自动识别：分号与竖线
+    auto semi = CsvSniffer::sniff_utf8("k;v;c\n1;2;3\n4;5;6\n");
+    AURRY_EXPECT_EQ(semi.delimiter, ';');
+    auto pipe = CsvSniffer::sniff_utf8("k|v|c\n1|2|3\n4|5|6\n");
+    AURRY_EXPECT_EQ(pipe.delimiter, '|');
+}
+
+// ============================================================================
+// 3. XlsxWriter -> XlsxReader 纯 C++26 多表往返测试（中文、长编码、日期、稀疏 NULL）
+// ============================================================================
+void test_xlsx_writer_reader_roundtrip(const fs::path& tmp) {
+    using namespace aurry;
+
+    fs::path xlsx_path = tmp / "multi_sheet.xlsx";
+    {
+        XlsxWriter writer(xlsx_path.string());
+
+        std::vector<ColumnSchema> cols1 = {
+            {"编码", "VARCHAR", LogicalCategory::Text, true, true},
+            {"长账号", "VARCHAR", LogicalCategory::Text, true, true},
+            {"地区", "VARCHAR", LogicalCategory::Text, true, false},
+            {"金额", "DECIMAL(18,2)", LogicalCategory::Decimal, true, false},
+            {"日期", "DATE", LogicalCategory::Date, true, false},
+            {"有效", "BOOLEAN", LogicalCategory::Boolean, true, false},
+            {"备注", "VARCHAR", LogicalCategory::Text, true, false},
+        };
+        AURRY_EXPECT_TRUE(writer.begin_sheet("销售明细", cols1, true).has_value());
+        AURRY_EXPECT_TRUE(writer.write_row({
+            CellValue::from_text("000123"),
+            CellValue::from_text("110101199001011234"),
+            CellValue::from_text("华东<区>&\"测试\""),
+            CellValue::from_text("12345.67"),
+            CellValue::from_text("2025-03-14"),
+            CellValue::from_text("true"),
+            CellValue::from_text(" 首尾空格保留 "),
+        }).has_value());
+        // 第二行含稀疏 NULL（第 3 列、第 4 列、第 6 列为空）与 Lotus 1-2-3 历史日期边界 1900-02-28
+        AURRY_EXPECT_TRUE(writer.write_row({
+            CellValue::from_text("010234"),
+            CellValue::from_text("6222021234567890123"),
+            CellValue::null_val(),
+            CellValue::null_val(),
+            CellValue::from_text("1900-02-28"),
+            CellValue::null_val(),
+            CellValue::from_text("单引号'正常"),
+        }).has_value());
+        AURRY_EXPECT_TRUE(writer.end_sheet().has_value());
+
+        std::vector<ColumnSchema> cols2 = {
+            {"区域码", "VARCHAR", LogicalCategory::Text, true, true},
+            {"名称", "VARCHAR", LogicalCategory::Text, true, false},
+            {"排序", "BIGINT", LogicalCategory::Integer, true, false},
+        };
+        AURRY_EXPECT_TRUE(writer.begin_sheet("地区映射", cols2, true).has_value());
+        AURRY_EXPECT_TRUE(writer.write_row({
+            CellValue::from_text("001"),
+            CellValue::from_text("华东"),
+            CellValue::from_text("1"),
+        }).has_value());
+        AURRY_EXPECT_TRUE(writer.write_row({
+            CellValue::from_text("002"),
+            CellValue::from_text("华南"),
+            CellValue::from_text("2"),
+        }).has_value());
+
+        auto fin = writer.finish();
+        AURRY_EXPECT_TRUE(fin.has_value());
+        AURRY_EXPECT_EQ(*fin, static_cast<int64_t>(4));
+    }
+
+    auto reader_res = XlsxReader::open(xlsx_path.string());
+    AURRY_EXPECT_TRUE(reader_res.has_value());
+    auto& reader = *reader_res;
+    AURRY_EXPECT_EQ(reader.sheets().size(), static_cast<size_t>(2));
+    AURRY_EXPECT_EQ(reader.sheets()[0].name, std::string("销售明细"));
+    AURRY_EXPECT_EQ(reader.sheets()[1].name, std::string("地区映射"));
+
+    // 预览工作表 1
+    XlsxImportOptions opt1;
+    opt1.sheet_name = "销售明细";
+    auto p1 = reader.preview_sheet(opt1, 100);
+    AURRY_EXPECT_TRUE(p1.has_value());
+    AURRY_EXPECT_EQ(p1->columns.size(), static_cast<size_t>(7));
+    AURRY_EXPECT_EQ(p1->sample_rows.size(), static_cast<size_t>(2));
+    AURRY_EXPECT_TRUE(p1->columns[0].is_code_like);
+    AURRY_EXPECT_TRUE(p1->columns[1].is_code_like);
+    AURRY_EXPECT_EQ(p1->sample_rows[0][0].text, std::string("000123"));
+    AURRY_EXPECT_EQ(p1->sample_rows[0][1].text, std::string("110101199001011234"));
+    AURRY_EXPECT_EQ(p1->sample_rows[0][2].text, std::string("华东<区>&\"测试\""));
+    AURRY_EXPECT_EQ(p1->sample_rows[0][3].text, std::string("12345.67"));
+    AURRY_EXPECT_EQ(p1->sample_rows[0][4].text, std::string("2025-03-14"));
+    AURRY_EXPECT_EQ(p1->sample_rows[0][5].text, std::string("true"));
+    AURRY_EXPECT_EQ(p1->sample_rows[0][6].text, std::string(" 首尾空格保留 "));
+    // 验证稀疏 NULL 还原
+    AURRY_EXPECT_TRUE(p1->sample_rows[1][2].is_null);
+    AURRY_EXPECT_TRUE(p1->sample_rows[1][3].is_null);
+    AURRY_EXPECT_EQ(p1->sample_rows[1][4].text, std::string("1900-02-28"));
+    AURRY_EXPECT_TRUE(p1->sample_rows[1][5].is_null);
+    AURRY_EXPECT_EQ(p1->sample_rows[1][6].text, std::string("单引号'正常"));
+
+    // 预览工作表 2
+    XlsxImportOptions opt2;
+    opt2.sheet_name = "地区映射";
+    auto p2 = reader.preview_sheet(opt2, 100);
+    AURRY_EXPECT_TRUE(p2.has_value());
+    AURRY_EXPECT_EQ(p2->sample_rows.size(), static_cast<size_t>(2));
+    AURRY_EXPECT_EQ(p2->sample_rows[0][0].text, std::string("001"));
+    AURRY_EXPECT_EQ(p2->sample_rows[1][1].text, std::string("华南"));
+}
+
+// ============================================================================
+// 4. 构造含 sharedStrings + 1904 日期系统 + 稀疏坐标跳跃(A -> D) 的合成 .xlsx 验证解析健壮性
+// ============================================================================
+void test_xlsx_shared_strings_and_1904_dates(const fs::path& tmp) {
+    using namespace aurry;
+
+    // 手动构建一个最小无压缩(Store) ZIP，包含 sharedStrings.xml、date1904="1" 与稀疏列跳跃
+    auto make_store_zip = [](const fs::path& out_path,
+                             const std::vector<std::pair<std::string, std::string>>& files) {
+        std::string zip;
+        std::string cd;
+        auto push_u16 = [](std::string& s, uint16_t v) {
+            s.push_back(static_cast<char>(v & 0xFF));
+            s.push_back(static_cast<char>((v >> 8) & 0xFF));
+        };
+        auto push_u32 = [](std::string& s, uint32_t v) {
+            s.push_back(static_cast<char>(v & 0xFF));
+            s.push_back(static_cast<char>((v >> 8) & 0xFF));
+            s.push_back(static_cast<char>((v >> 16) & 0xFF));
+            s.push_back(static_cast<char>((v >> 24) & 0xFF));
+        };
+        for (const auto& [name, content] : files) {
+            uint32_t off = static_cast<uint32_t>(zip.size());
+            uint32_t crc = static_cast<uint32_t>(
+                crc32(0L, reinterpret_cast<const Bytef*>(content.data()),
+                      static_cast<uInt>(content.size())));
+            uint32_t sz = static_cast<uint32_t>(content.size());
+            push_u32(zip, 0x04034b50u);
+            push_u16(zip, 20);
+            push_u16(zip, 0);
+            push_u16(zip, 0); // Store
+            push_u16(zip, 0);
+            push_u16(zip, 0);
+            push_u32(zip, crc);
+            push_u32(zip, sz);
+            push_u32(zip, sz);
+            push_u16(zip, static_cast<uint16_t>(name.size()));
+            push_u16(zip, 0);
+            zip += name;
+            zip += content;
+
+            push_u32(cd, 0x02014b50u);
+            push_u16(cd, 20);
+            push_u16(cd, 20);
+            push_u16(cd, 0);
+            push_u16(cd, 0);
+            push_u16(cd, 0);
+            push_u16(cd, 0);
+            push_u32(cd, crc);
+            push_u32(cd, sz);
+            push_u32(cd, sz);
+            push_u16(cd, static_cast<uint16_t>(name.size()));
+            push_u16(cd, 0);
+            push_u16(cd, 0);
+            push_u16(cd, 0);
+            push_u16(cd, 0);
+            push_u32(cd, 0);
+            push_u32(cd, off);
+            cd += name;
+        }
+        uint32_t cd_off = static_cast<uint32_t>(zip.size());
+        zip += cd;
+        push_u32(zip, 0x06054b50u);
+        push_u16(zip, 0);
+        push_u16(zip, 0);
+        push_u16(zip, static_cast<uint16_t>(files.size()));
+        push_u16(zip, static_cast<uint16_t>(files.size()));
+        push_u32(zip, static_cast<uint32_t>(cd.size()));
+        push_u32(zip, cd_off);
+        push_u16(zip, 0);
+        write_bytes(out_path, zip);
+    };
+
+    fs::path p = tmp / "shared_1904.xlsx";
+    // 在 1904 日期系统中：24107 = 1970-01-01，24107 + 20161 = 44268 = 2025-03-14
+    make_store_zip(p, {
+        {"xl/workbook.xml",
+         "<workbook><workbookPr date1904=\"1\"/><sheets>"
+         "<sheet name=\"表一\" sheetId=\"1\" r:id=\"rId1\"/>"
+         "</sheets></workbook>"},
+        {"xl/_rels/workbook.xml.rels",
+         "<Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>"},
+        {"xl/sharedStrings.xml",
+         "<sst>"
+         "<si><t>标题占位行</t></si>"
+         "<si><t>编号</t></si>"
+         "<si><t>城市</t></si>"
+         "<si><t>日期</t></si>"
+         "<si><t>尾列</t></si>"
+         "<si><r><t>富文本</t></r><r><t>拼接</t></r></si>"
+         "</sst>"},
+        {"xl/styles.xml",
+         "<styleSheet><cellXfs count=\"2\">"
+         "<xf numFmtId=\"0\"/><xf numFmtId=\"14\"/>"
+         "</cellXfs></styleSheet>"},
+        {"xl/worksheets/sheet1.xml",
+         "<worksheet><sheetData>"
+         "<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c></row>"
+         "<row r=\"2\"><c r=\"A2\" t=\"s\"><v>1</v></c><c r=\"B2\" t=\"s\"><v>2</v></c>"
+         "<c r=\"C2\" t=\"s\"><v>3</v></c><c r=\"D2\" t=\"s\"><v>4</v></c></row>"
+         "<row r=\"3\"><c r=\"A3\" t=\"str\"><v>000888</v></c>"
+         "<c r=\"C3\" s=\"1\"><v>44268</v></c>"
+         "<c r=\"D3\" t=\"s\"><v>5</v></c></row>"
+         "</sheetData></worksheet>"},
+    });
+
+    auto r = XlsxReader::open(p.string());
+    AURRY_EXPECT_TRUE(r.has_value());
+    XlsxImportOptions opts;
+    opts.skip_rows = 1; // 跳过第 1 行标题占位
+    opts.has_header = true;
+    auto prev = r->preview_sheet(opts, 50);
+    AURRY_EXPECT_TRUE(prev.has_value());
+    AURRY_EXPECT_EQ(prev->columns.size(), static_cast<size_t>(4));
+    AURRY_EXPECT_EQ(prev->columns[0].name, std::string("编号"));
+    AURRY_EXPECT_EQ(prev->sample_rows.size(), static_cast<size_t>(1));
+    AURRY_EXPECT_EQ(prev->sample_rows[0][0].text, std::string("000888"));
+    AURRY_EXPECT_TRUE(prev->sample_rows[0][1].is_null); // B3 稀疏缺失 -> NULL
+    AURRY_EXPECT_EQ(prev->sample_rows[0][2].text, std::string("2025-03-14")); // 1904 日期准确还原
+    AURRY_EXPECT_EQ(prev->sample_rows[0][3].text, std::string("富文本拼接")); // 富文本 <r><t> 合并
+}
+
+// ============================================================================
+// 5. 端到端全格式 IIngestService 测试（使用真实 DuckDB 2.0 引擎）
+// ============================================================================
+void test_full_ingest_and_export_with_real_engine(const fs::path& tmp) {
+    using namespace aurry;
+
+    auto engine = create_duckdb_engine();
+    AURRY_EXPECT_TRUE(engine != nullptr);
+    auto open_res = engine->open_scratch();
+    AURRY_EXPECT_TRUE(open_res.has_value());
+
+    auto ingest = create_ingest_service(engine.get());
     AURRY_EXPECT_TRUE(ingest != nullptr);
+
+    // ------------------------------------------------------------------------
+    // 5.1 UTF-8 BOM CSV + 杂乱前导行 + 18 位长编码 & 前导零保护（Managed + ExternalView）
+    // ------------------------------------------------------------------------
+    fs::path utf8_bom_csv = tmp / "orders_utf8_bom.csv";
+    {
+        std::string content =
+            std::string("\xEF\xBB\xBF", 3) +
+            "通用订单导出表\n"
+            "生成日期: 2025-06-01\n"
+            "account_no,region_code,city,amount,order_date\n"
+            "110101199001011234,000123,北京,1500.25,2025-05-01\n"
+            "6222021234567890123,010234,上海,2800.75,2025-05-02\n"
+            "11010119900101999X,000999,深圳,320.00,2025-05-03\n";
+        write_bytes(utf8_bom_csv, content);
+    }
+
+    auto prev_bom = ingest->preview_file(utf8_bom_csv.string());
+    AURRY_EXPECT_TRUE(prev_bom.has_value());
+    AURRY_EXPECT_EQ(static_cast<int>(prev_bom->detected_encoding), static_cast<int>(FileEncoding::Utf8Bom));
+    AURRY_EXPECT_EQ(prev_bom->suggested_skip_rows, 2);
+    AURRY_EXPECT_TRUE(prev_bom->supports_external_view);
+    AURRY_EXPECT_EQ(prev_bom->protected_id_columns.size(), static_cast<size_t>(2));
+
+    // 托管入库
+    ImportRequest req_csv;
+    req_csv.path = utf8_bom_csv.string();
+    req_csv.target_name = "t_orders_bom";
+    req_csv.mode = ImportMode::ManagedTable;
+    auto imp_csv = ingest->import_data(req_csv);
+    AURRY_EXPECT_TRUE(imp_csv.has_value());
+    AURRY_EXPECT_EQ(imp_csv->row_count, static_cast<int64_t>(3));
+    AURRY_EXPECT_EQ(imp_csv->column_count, 5);
+
+    auto q_csv = engine->execute_sync(
+        "SELECT account_no, region_code, city, amount FROM \"t_orders_bom\" ORDER BY region_code");
+    AURRY_EXPECT_TRUE(q_csv.has_value());
+    AURRY_EXPECT_EQ(q_csv->rows.size(), static_cast<size_t>(3));
+    AURRY_EXPECT_EQ(q_csv->columns[0].duckdb_type, std::string("VARCHAR"));
+    AURRY_EXPECT_EQ(q_csv->columns[1].duckdb_type, std::string("VARCHAR"));
+    AURRY_EXPECT_EQ(q_csv->rows[0][0].text, std::string("110101199001011234"));
+    AURRY_EXPECT_EQ(q_csv->rows[0][1].text, std::string("000123"));
+    AURRY_EXPECT_EQ(q_csv->rows[0][2].text, std::string("北京"));
+
+    // 外部零拷贝链接视图（验证 types={'...':'VARCHAR'} 同样生效）
+    ImportRequest req_view = req_csv;
+    req_view.target_name = "v_orders_bom";
+    req_view.mode = ImportMode::ExternalView;
+    auto imp_view = ingest->import_data(req_view);
+    AURRY_EXPECT_TRUE(imp_view.has_value());
+    auto q_view = engine->execute_sync("SELECT account_no, region_code FROM \"v_orders_bom\" WHERE region_code = '010234'");
+    AURRY_EXPECT_TRUE(q_view.has_value());
+    AURRY_EXPECT_EQ(q_view->rows.size(), static_cast<size_t>(1));
+    AURRY_EXPECT_EQ(q_view->rows[0][0].text, std::string("6222021234567890123"));
+
+    // ------------------------------------------------------------------------
+    // 5.2 GB18030/GBK 中文 CSV 预览与托管流式转码入库
+    // ------------------------------------------------------------------------
+    fs::path gbk_csv = tmp / "records_gbk.csv";
+    {
+        std::string utf8_src =
+            "编码,省份,城市,数值\n"
+            "000301,江苏省,南京市,420.5\n"
+            "000302,浙江省,杭州市,915.0\n";
+        auto gb_data = EncodingDetector::transcode_from_utf8(utf8_src, FileEncoding::Gb18030);
+        AURRY_EXPECT_TRUE(gb_data.has_value());
+        write_bytes(gbk_csv, *gb_data);
+    }
+
+    auto prev_gbk = ingest->preview_file(gbk_csv.string());
+    AURRY_EXPECT_TRUE(prev_gbk.has_value());
+    AURRY_EXPECT_FALSE(prev_gbk->supports_external_view);
+    AURRY_EXPECT_EQ(prev_gbk->columns[0].name, std::string("编码"));
+    AURRY_EXPECT_EQ(prev_gbk->sample_rows[0][2].text, std::string("南京市"));
+
+    // 非 UTF-8 拒绝 ExternalView
+    ImportRequest req_gbk_view;
+    req_gbk_view.path = gbk_csv.string();
+    req_gbk_view.target_name = "v_gbk_should_fail";
+    req_gbk_view.mode = ImportMode::ExternalView;
+    auto bad_gbk_view = ingest->import_data(req_gbk_view);
+    AURRY_EXPECT_FALSE(bad_gbk_view.has_value());
+    AURRY_EXPECT_EQ(static_cast<int>(bad_gbk_view.error().code),
+                    static_cast<int>(ErrorCode::InvalidArgument));
+
+    // 托管流式入库
+    ImportRequest req_gbk;
+    req_gbk.path = gbk_csv.string();
+    req_gbk.target_name = "t_records_gbk";
+    req_gbk.mode = ImportMode::ManagedTable;
+    auto imp_gbk = ingest->import_data(req_gbk);
+    AURRY_EXPECT_TRUE(imp_gbk.has_value());
+    AURRY_EXPECT_EQ(imp_gbk->row_count, static_cast<int64_t>(2));
+
+    auto q_gbk = engine->execute_sync("SELECT \"编码\", \"城市\" FROM \"t_records_gbk\" ORDER BY \"编码\"");
+    AURRY_EXPECT_TRUE(q_gbk.has_value());
+    AURRY_EXPECT_EQ(q_gbk->rows.size(), static_cast<size_t>(2));
+    AURRY_EXPECT_EQ(q_gbk->rows[0][0].text, std::string("000301"));
+    AURRY_EXPECT_EQ(q_gbk->rows[0][1].text, std::string("南京市"));
+    AURRY_EXPECT_EQ(q_gbk->rows[1][1].text, std::string("杭州市"));
+
+    // ------------------------------------------------------------------------
+    // 5.3 UTF-16LE TSV 预览与托管导入
+    // ------------------------------------------------------------------------
+    fs::path u16_tsv = tmp / "items_utf16le.tsv";
+    {
+        std::string utf8_tsv =
+            "sku\t名称\t库存\n"
+            "009001\t无线键盘\t35\n"
+            "009002\t高刷显示器\t12\n";
+        auto u16 = EncodingDetector::transcode_from_utf8(utf8_tsv, FileEncoding::Utf16Le, true);
+        AURRY_EXPECT_TRUE(u16.has_value());
+        write_bytes(u16_tsv, *u16);
+    }
+
+    auto prev_tsv = ingest->preview_file(u16_tsv.string());
+    AURRY_EXPECT_TRUE(prev_tsv.has_value());
+    AURRY_EXPECT_EQ(static_cast<int>(prev_tsv->detected_encoding), static_cast<int>(FileEncoding::Utf16Le));
+    AURRY_EXPECT_EQ(prev_tsv->detected_delimiter, '\t');
+
+    ImportRequest req_tsv;
+    req_tsv.path = u16_tsv.string();
+    req_tsv.target_name = "t_items_u16";
+    req_tsv.mode = ImportMode::ManagedTable;
+    auto imp_tsv = ingest->import_data(req_tsv);
+    AURRY_EXPECT_TRUE(imp_tsv.has_value());
+    AURRY_EXPECT_EQ(imp_tsv->row_count, static_cast<int64_t>(2));
+
+    auto q_tsv = engine->execute_sync("SELECT sku, \"名称\", \"库存\" FROM \"t_items_u16\" ORDER BY sku");
+    AURRY_EXPECT_TRUE(q_tsv.has_value());
+    AURRY_EXPECT_EQ(q_tsv->rows[0][0].text, std::string("009001"));
+    AURRY_EXPECT_EQ(q_tsv->rows[0][1].text, std::string("无线键盘"));
+    AURRY_EXPECT_EQ(q_tsv->rows[1][2].text, std::string("12"));
+
+    // ------------------------------------------------------------------------
+    // 5.4 多工作表 .xlsx 通过 IIngestService + IRowAppender 导入 DuckDB
+    // ------------------------------------------------------------------------
+    fs::path xlsx_in = tmp / "multi_sheet.xlsx"; // 已在测试 3 中生成
+    auto prev_xlsx = ingest->preview_file(xlsx_in.string());
+    AURRY_EXPECT_TRUE(prev_xlsx.has_value());
+    AURRY_EXPECT_EQ(static_cast<int>(prev_xlsx->detected_format), static_cast<int>(SourceFormat::Xlsx));
+    AURRY_EXPECT_EQ(prev_xlsx->xlsx_sheets.size(), static_cast<size_t>(2));
+
+    ImportRequest req_xlsx;
+    req_xlsx.path = xlsx_in.string();
+    req_xlsx.target_name = "t_xlsx_sales";
+    req_xlsx.mode = ImportMode::ManagedTable;
+    req_xlsx.xlsx.sheet_name = "销售明细";
+    auto imp_xlsx = ingest->import_data(req_xlsx);
+    AURRY_EXPECT_TRUE(imp_xlsx.has_value());
+    AURRY_EXPECT_EQ(imp_xlsx->row_count, static_cast<int64_t>(2));
+    AURRY_EXPECT_EQ(imp_xlsx->column_count, 7);
+
+    auto q_xlsx = engine->execute_sync(
+        "SELECT \"编码\", \"长账号\", \"地区\", \"金额\", \"日期\", \"有效\" "
+        "FROM \"t_xlsx_sales\" ORDER BY \"编码\"");
+    AURRY_EXPECT_TRUE(q_xlsx.has_value());
+    AURRY_EXPECT_EQ(q_xlsx->rows.size(), static_cast<size_t>(2));
+    AURRY_EXPECT_EQ(q_xlsx->rows[0][0].text, std::string("000123"));
+    AURRY_EXPECT_EQ(q_xlsx->rows[0][1].text, std::string("110101199001011234"));
+    AURRY_EXPECT_EQ(q_xlsx->rows[0][2].text, std::string("华东<区>&\"测试\""));
+    AURRY_EXPECT_EQ(q_xlsx->rows[0][3].text, std::string("12345.67"));
+    AURRY_EXPECT_EQ(q_xlsx->rows[0][4].text, std::string("2025-03-14"));
+    AURRY_EXPECT_TRUE(q_xlsx->rows[1][2].is_null);
+    AURRY_EXPECT_TRUE(q_xlsx->rows[1][3].is_null);
+    AURRY_EXPECT_EQ(q_xlsx->rows[1][4].text, std::string("1900-02-28"));
+
+    // ------------------------------------------------------------------------
+    // 5.5 真实 SQLite 数据库（100% 离线 SQLite3::SQLite3）预览与流式入库
+    // ------------------------------------------------------------------------
+    fs::path sqlite_path = tmp / "source_data.sqlite";
+    {
+        sqlite3* db = nullptr;
+        AURRY_EXPECT_EQ(sqlite3_open(sqlite_path.string().c_str(), &db), SQLITE_OK);
+        const char* ddl =
+            "CREATE TABLE accounts (acc_id TEXT, code TEXT, owner TEXT, balance REAL, cnt INTEGER);"
+            "INSERT INTO accounts VALUES ('110101199001011234', '000456', '张三', 1024.5, 3);"
+            "INSERT INTO accounts VALUES ('6222021234567890123', '000789', NULL, 2048.25, 7);"
+            "CREATE TABLE regions (rid INTEGER, rname TEXT);"
+            "INSERT INTO regions VALUES (1, '华北'), (2, '西南');";
+        char* err = nullptr;
+        AURRY_EXPECT_EQ(sqlite3_exec(db, ddl, nullptr, nullptr, &err), SQLITE_OK);
+        if (err) sqlite3_free(err);
+        sqlite3_close(db);
+    }
+    const std::string sqlite_bytes_before = read_bytes(sqlite_path);
+
+    auto prev_sql = ingest->preview_file(sqlite_path.string());
+    AURRY_EXPECT_TRUE(prev_sql.has_value());
+    AURRY_EXPECT_EQ(static_cast<int>(prev_sql->detected_format), static_cast<int>(SourceFormat::Sqlite));
+    AURRY_EXPECT_EQ(prev_sql->sub_tables.size(), static_cast<size_t>(2));
+    AURRY_EXPECT_EQ(prev_sql->sub_tables[0], std::string("accounts"));
+    AURRY_EXPECT_EQ(prev_sql->sub_tables[1], std::string("regions"));
+
+    ImportRequest req_sql;
+    req_sql.path = sqlite_path.string();
+    req_sql.target_name = "t_sqlite_accounts";
+    req_sql.sub_table_name = "accounts";
+    req_sql.mode = ImportMode::ManagedTable;
+    auto imp_sql = ingest->import_data(req_sql);
+    AURRY_EXPECT_TRUE(imp_sql.has_value());
+    AURRY_EXPECT_EQ(imp_sql->row_count, static_cast<int64_t>(2));
+
+    auto q_sql = engine->execute_sync(
+        "SELECT acc_id, code, owner, balance, cnt FROM \"t_sqlite_accounts\" ORDER BY code");
+    AURRY_EXPECT_TRUE(q_sql.has_value());
+    AURRY_EXPECT_EQ(q_sql->rows.size(), static_cast<size_t>(2));
+    AURRY_EXPECT_EQ(q_sql->columns[0].duckdb_type, std::string("VARCHAR"));
+    AURRY_EXPECT_EQ(q_sql->columns[1].duckdb_type, std::string("VARCHAR"));
+    AURRY_EXPECT_EQ(q_sql->rows[0][0].text, std::string("110101199001011234"));
+    AURRY_EXPECT_EQ(q_sql->rows[0][1].text, std::string("000456"));
+    AURRY_EXPECT_EQ(q_sql->rows[0][2].text, std::string("张三"));
+    AURRY_EXPECT_TRUE(q_sql->rows[1][2].is_null);
+    // 验证 SQLite 源文件严格只读未变更
+    AURRY_EXPECT_EQ(read_bytes(sqlite_path), sqlite_bytes_before);
+
+    // ------------------------------------------------------------------------
+    // 5.6 外部 DuckDB 文件只读 ATTACH 预览与导入
+    // ------------------------------------------------------------------------
+    fs::path ext_ddb_path = tmp / "external_source.duckdb";
+    {
+        auto ext_engine = create_duckdb_engine();
+        AURRY_EXPECT_TRUE(ext_engine->open_scratch().has_value());
+        AURRY_EXPECT_TRUE(ext_engine->execute_ddl(
+            "CREATE TABLE ext_products AS SELECT 1 AS pid, '精密传感器' AS pname, 199.90 AS price "
+            "UNION ALL SELECT 2, '工业网关', 899.00").has_value());
+        AURRY_EXPECT_TRUE(ext_engine->save_as(ext_ddb_path.string()).has_value());
+        AURRY_EXPECT_TRUE(ext_engine->checkpoint().has_value());
+    }
+
+    auto prev_ddb = ingest->preview_file(ext_ddb_path.string());
+    AURRY_EXPECT_TRUE(prev_ddb.has_value());
+    AURRY_EXPECT_EQ(static_cast<int>(prev_ddb->detected_format), static_cast<int>(SourceFormat::DuckDb));
+    AURRY_EXPECT_EQ(prev_ddb->sub_tables.size(), static_cast<size_t>(1));
+    AURRY_EXPECT_EQ(prev_ddb->sub_tables[0], std::string("ext_products"));
+
+    ImportRequest req_ddb;
+    req_ddb.path = ext_ddb_path.string();
+    req_ddb.target_name = "t_from_ext_ddb";
+    req_ddb.sub_table_name = "ext_products";
+    req_ddb.mode = ImportMode::ManagedTable;
+    auto imp_ddb = ingest->import_data(req_ddb);
+    AURRY_EXPECT_TRUE(imp_ddb.has_value());
+    AURRY_EXPECT_EQ(imp_ddb->row_count, static_cast<int64_t>(2));
+
+    auto q_ddb = engine->execute_sync("SELECT pname FROM \"t_from_ext_ddb\" ORDER BY pid");
+    AURRY_EXPECT_TRUE(q_ddb.has_value());
+    AURRY_EXPECT_EQ(q_ddb->rows[0][0].text, std::string("精密传感器"));
+
+    // ------------------------------------------------------------------------
+    // 5.7 导出全格式测试（CSV UTF-8-BOM / CSV UTF-8 / CSV GB18030 / XLSX / Parquet / JSON / NDJSON / SQL）
+    // ------------------------------------------------------------------------
+    const std::string exp_sql = "SELECT * FROM \"t_orders_bom\" ORDER BY region_code;";
+
+    // (a) CSV UTF-8-BOM 导出
+    fs::path out_csv_bom = tmp / "export_utf8_bom.csv";
+    ExportRequest er_bom{exp_sql, out_csv_bom.string(), ExportFormat::CsvUtf8Bom, "", "", true};
+    auto r_bom = ingest->export_data(er_bom);
+    AURRY_EXPECT_TRUE(r_bom.has_value());
+    AURRY_EXPECT_EQ(r_bom->rows_exported, static_cast<int64_t>(3));
+    std::string bom_bytes = read_bytes(out_csv_bom);
+    AURRY_EXPECT_TRUE(bom_bytes.size() >= 3 &&
+                      static_cast<uint8_t>(bom_bytes[0]) == 0xEF &&
+                      static_cast<uint8_t>(bom_bytes[1]) == 0xBB &&
+                      static_cast<uint8_t>(bom_bytes[2]) == 0xBF);
+    AURRY_EXPECT_TRUE(bom_bytes.find("110101199001011234") != std::string::npos);
+    AURRY_EXPECT_TRUE(bom_bytes.find("000123") != std::string::npos);
+    AURRY_EXPECT_TRUE(bom_bytes.find("北京") != std::string::npos);
+
+    // (b) CSV 纯 UTF-8（无 BOM）导出
+    fs::path out_csv_utf8 = tmp / "export_utf8.csv";
+    ExportService exp_svc(engine.get());
+    auto r_u8 = exp_svc.export_csv_with_encoding(exp_sql, out_csv_utf8.string(), FileEncoding::Utf8);
+    AURRY_EXPECT_TRUE(r_u8.has_value());
+    AURRY_EXPECT_EQ(r_u8->rows_exported, static_cast<int64_t>(3));
+    std::string u8_bytes = read_bytes(out_csv_utf8);
+    AURRY_EXPECT_FALSE(u8_bytes.size() >= 3 && static_cast<uint8_t>(u8_bytes[0]) == 0xEF);
+
+    // (c) CSV GB18030/GBK 导出并往返验证
+    fs::path out_csv_gbk = tmp / "export_gbk.csv";
+    ExportRequest er_gbk{exp_sql, out_csv_gbk.string(), ExportFormat::CsvGbk, "", "", true};
+    auto r_gbk = ingest->export_data(er_gbk);
+    AURRY_EXPECT_TRUE(r_gbk.has_value());
+    AURRY_EXPECT_EQ(r_gbk->rows_exported, static_cast<int64_t>(3));
+    auto det_exp_gbk = EncodingDetector::detect_from_file(out_csv_gbk.string());
+    AURRY_EXPECT_TRUE(det_exp_gbk.has_value());
+    AURRY_EXPECT_EQ(static_cast<int>(det_exp_gbk->encoding), static_cast<int>(FileEncoding::Gb18030));
+    auto gbk_prev_back = ingest->preview_file(out_csv_gbk.string());
+    AURRY_EXPECT_TRUE(gbk_prev_back.has_value());
+    AURRY_EXPECT_EQ(gbk_prev_back->sample_rows[0][2].text, std::string("北京"));
+
+    // (d) XLSX 导出并往返读取验证长编码保真
+    fs::path out_xlsx = tmp / "export_result.xlsx";
+    ExportRequest er_xlsx{exp_sql, out_xlsx.string(), ExportFormat::Xlsx, "订单结果", "", true};
+    auto r_xlsx = ingest->export_data(er_xlsx);
+    AURRY_EXPECT_TRUE(r_xlsx.has_value());
+    AURRY_EXPECT_EQ(r_xlsx->rows_exported, static_cast<int64_t>(3));
+    auto r_xlsx_back = XlsxReader::open(out_xlsx.string());
+    AURRY_EXPECT_TRUE(r_xlsx_back.has_value());
+    AURRY_EXPECT_EQ(r_xlsx_back->sheets()[0].name, std::string("订单结果"));
+    auto p_xlsx_back = r_xlsx_back->preview_sheet();
+    AURRY_EXPECT_TRUE(p_xlsx_back.has_value());
+    AURRY_EXPECT_EQ(p_xlsx_back->sample_rows.size(), static_cast<size_t>(3));
+    AURRY_EXPECT_EQ(p_xlsx_back->sample_rows[0][0].text, std::string("110101199001011234"));
+    AURRY_EXPECT_EQ(p_xlsx_back->sample_rows[0][1].text, std::string("000123"));
+    AURRY_EXPECT_EQ(p_xlsx_back->sample_rows[0][2].text, std::string("北京"));
+
+    // (e) Parquet (ZSTD) 导出与往返导入（ExternalView + ManagedTable）
+    fs::path out_pq = tmp / "export_result.parquet";
+    ExportRequest er_pq{exp_sql, out_pq.string(), ExportFormat::Parquet, "", "", true};
+    auto r_pq = ingest->export_data(er_pq);
+    AURRY_EXPECT_TRUE(r_pq.has_value());
+    AURRY_EXPECT_EQ(r_pq->rows_exported, static_cast<int64_t>(3));
+    std::string pq_head = read_bytes(out_pq).substr(0, 4);
+    AURRY_EXPECT_EQ(pq_head, std::string("PAR1"));
+
+    auto prev_pq = ingest->preview_file(out_pq.string());
+    AURRY_EXPECT_TRUE(prev_pq.has_value());
+    AURRY_EXPECT_EQ(static_cast<int>(prev_pq->detected_format), static_cast<int>(SourceFormat::Parquet));
+    AURRY_EXPECT_TRUE(prev_pq->supports_external_view);
+    AURRY_EXPECT_EQ(prev_pq->sample_rows.size(), static_cast<size_t>(3));
+
+    ImportRequest req_pq_view;
+    req_pq_view.path = out_pq.string();
+    req_pq_view.target_name = "v_pq_roundtrip";
+    req_pq_view.mode = ImportMode::ExternalView;
+    auto imp_pq = ingest->import_data(req_pq_view);
+    AURRY_EXPECT_TRUE(imp_pq.has_value());
+    AURRY_EXPECT_EQ(imp_pq->row_count, static_cast<int64_t>(3));
+
+    // (f) JSON & NDJSON 导出与往返导入
+    fs::path out_json = tmp / "export_result.json";
+    ExportRequest er_json{exp_sql, out_json.string(), ExportFormat::Json, "", "", true};
+    auto r_json = ingest->export_data(er_json);
+    AURRY_EXPECT_TRUE(r_json.has_value());
+    AURRY_EXPECT_EQ(r_json->rows_exported, static_cast<int64_t>(3));
+    auto prev_json = ingest->preview_file(out_json.string());
+    AURRY_EXPECT_TRUE(prev_json.has_value());
+    AURRY_EXPECT_EQ(prev_json->sample_rows.size(), static_cast<size_t>(3));
+
+    fs::path out_ndjson = tmp / "export_result.ndjson";
+    ExportRequest er_ndjson{exp_sql, out_ndjson.string(), ExportFormat::Ndjson, "", "", true};
+    auto r_ndjson = ingest->export_data(er_ndjson);
+    AURRY_EXPECT_TRUE(r_ndjson.has_value());
+    AURRY_EXPECT_EQ(r_ndjson->rows_exported, static_cast<int64_t>(3));
+    ImportRequest req_ndjson;
+    req_ndjson.path = out_ndjson.string();
+    req_ndjson.target_name = "t_ndjson_roundtrip";
+    req_ndjson.mode = ImportMode::ManagedTable;
+    auto imp_ndjson = ingest->import_data(req_ndjson);
+    AURRY_EXPECT_TRUE(imp_ndjson.has_value());
+    AURRY_EXPECT_EQ(imp_ndjson->row_count, static_cast<int64_t>(3));
+
+    // (g) SQL 脚本导出
+    fs::path out_sql_path = tmp / "reproducible_query.sql";
+    auto r_sql = ingest->export_sql_script(out_sql_path.string(), "月度区域汇总", exp_sql);
+    AURRY_EXPECT_TRUE(r_sql.has_value());
+    std::string sql_content = read_bytes(out_sql_path);
+    AURRY_EXPECT_TRUE(sql_content.find("Aurry") != std::string::npos);
+    AURRY_EXPECT_TRUE(sql_content.find("月度区域汇总") != std::string::npos);
+    AURRY_EXPECT_TRUE(sql_content.find("SELECT * FROM \"t_orders_bom\"") != std::string::npos);
+    AURRY_EXPECT_TRUE(sql_content.find(";;") == std::string::npos);
+
+    // ------------------------------------------------------------------------
+    // 5.8 文件夹多文件批量合并（混合 UTF-8 + GB18030 + 异构列 UNION ALL BY NAME + _source_file）
+    // ------------------------------------------------------------------------
+    fs::path batch_dir = tmp / "batch_csvs";
+    fs::create_directories(batch_dir);
+    write_bytes(batch_dir / "01_jan.csv", "code,city,val\n0001,北京,100\n0002,上海,200\n");
+    {
+        auto gb = EncodingDetector::transcode_from_utf8("code,city,val\n0003,广州,300\n",
+                                                        FileEncoding::Gb18030);
+        AURRY_EXPECT_TRUE(gb.has_value());
+        write_bytes(batch_dir / "02_feb.csv", *gb);
+    }
+    // 第 3 个文件多出一列 note 且列序不同，验证 UNION ALL BY NAME
+    write_bytes(batch_dir / "03_mar.csv", "city,code,val,note\n深圳,0004,400,季度末\n");
+    // 隐藏文件与不匹配后缀应被忽略
+    write_bytes(batch_dir / ".hidden.csv", "a,b\n1,2\n");
+    write_bytes(batch_dir / "readme.md", "ignored\n");
+
+    FolderImportOptions fopts;
+    fopts.glob_pattern = "*.csv";
+    fopts.add_source_file_column = true;
+    fopts.union_by_name = true;
+
+    auto fprev = ingest->preview_folder(batch_dir.string(), fopts);
+    AURRY_EXPECT_TRUE(fprev.has_value());
+    AURRY_EXPECT_EQ(fprev->matched_files.size(), static_cast<size_t>(3));
+    bool has_src_col = false;
+    bool has_note_col = false;
+    for (const auto& c : fprev->unified_columns) {
+        if (c.name == "_source_file") has_src_col = true;
+        if (c.name == "note") has_note_col = true;
+    }
+    AURRY_EXPECT_TRUE(has_src_col);
+    AURRY_EXPECT_TRUE(has_note_col);
+
+    ImportRequest req_folder;
+    req_folder.path = batch_dir.string();
+    req_folder.target_name = "t_batch_merged";
+    req_folder.format = SourceFormat::FolderBatch;
+    req_folder.mode = ImportMode::ManagedTable;
+    req_folder.folder = fopts;
+    auto imp_folder = ingest->import_data(req_folder);
+    AURRY_EXPECT_TRUE(imp_folder.has_value());
+    AURRY_EXPECT_EQ(imp_folder->row_count, static_cast<int64_t>(4));
+
+    auto q_batch = engine->execute_sync(
+        "SELECT code, city, val, note, \"_source_file\" FROM \"t_batch_merged\" ORDER BY code");
+    AURRY_EXPECT_TRUE(q_batch.has_value());
+    AURRY_EXPECT_EQ(q_batch->rows.size(), static_cast<size_t>(4));
+    AURRY_EXPECT_EQ(q_batch->rows[0][0].text, std::string("0001"));
+    AURRY_EXPECT_EQ(q_batch->rows[0][4].text, std::string("01_jan.csv"));
+    AURRY_EXPECT_TRUE(q_batch->rows[0][3].is_null);
+    AURRY_EXPECT_EQ(q_batch->rows[2][1].text, std::string("广州"));
+    AURRY_EXPECT_EQ(q_batch->rows[2][4].text, std::string("02_feb.csv"));
+    AURRY_EXPECT_EQ(q_batch->rows[3][3].text, std::string("季度末"));
+    AURRY_EXPECT_EQ(q_batch->rows[3][4].text, std::string("03_mar.csv"));
+
+    // ------------------------------------------------------------------------
+    // 5.8b 文件夹多 .xlsx 批量合并（UNION ALL BY NAME + _source_file）
+    // ------------------------------------------------------------------------
+    fs::path batch_xlsx_dir = tmp / "batch_xlsx";
+    fs::create_directories(batch_xlsx_dir);
+    {
+        XlsxWriter w1((batch_xlsx_dir / "q1.xlsx").string());
+        std::vector<ColumnSchema> c1 = {
+            {"编号", "VARCHAR", LogicalCategory::Text, true, true},
+            {"数量", "BIGINT", LogicalCategory::Integer, true, false},
+        };
+        AURRY_EXPECT_TRUE(w1.begin_sheet("数据", c1).has_value());
+        AURRY_EXPECT_TRUE(w1.write_row({CellValue::from_text("00010"), CellValue::from_text("12")}).has_value());
+        AURRY_EXPECT_TRUE(w1.finish().has_value());
+
+        XlsxWriter w2((batch_xlsx_dir / "q2.xlsx").string());
+        std::vector<ColumnSchema> c2 = {
+            {"编号", "VARCHAR", LogicalCategory::Text, true, true},
+            {"数量", "BIGINT", LogicalCategory::Integer, true, false},
+            {"标签", "VARCHAR", LogicalCategory::Text, true, false},
+        };
+        AURRY_EXPECT_TRUE(w2.begin_sheet("数据", c2).has_value());
+        AURRY_EXPECT_TRUE(w2.write_row({CellValue::from_text("00020"), CellValue::from_text("25"),
+                                        CellValue::from_text("新增列")}).has_value());
+        AURRY_EXPECT_TRUE(w2.finish().has_value());
+    }
+    ImportRequest req_xlsx_folder;
+    req_xlsx_folder.path = batch_xlsx_dir.string();
+    req_xlsx_folder.target_name = "t_batch_xlsx";
+    req_xlsx_folder.format = SourceFormat::FolderBatch;
+    req_xlsx_folder.mode = ImportMode::ManagedTable;
+    req_xlsx_folder.folder.glob_pattern = "*.xlsx";
+    req_xlsx_folder.folder.add_source_file_column = true;
+    req_xlsx_folder.folder.union_by_name = true;
+    auto imp_xf = ingest->import_data(req_xlsx_folder);
+    AURRY_EXPECT_TRUE(imp_xf.has_value());
+    AURRY_EXPECT_EQ(imp_xf->row_count, static_cast<int64_t>(2));
+    auto q_xf = engine->execute_sync(
+        "SELECT \"编号\", \"数量\", \"标签\", \"_source_file\" FROM \"t_batch_xlsx\" ORDER BY \"编号\"");
+    AURRY_EXPECT_TRUE(q_xf.has_value());
+    AURRY_EXPECT_EQ(q_xf->rows.size(), static_cast<size_t>(2));
+    AURRY_EXPECT_EQ(q_xf->rows[0][0].text, std::string("00010"));
+    AURRY_EXPECT_TRUE(q_xf->rows[0][2].is_null);
+    AURRY_EXPECT_EQ(q_xf->rows[0][3].text, std::string("q1.xlsx"));
+    AURRY_EXPECT_EQ(q_xf->rows[1][2].text, std::string("新增列"));
+    AURRY_EXPECT_EQ(q_xf->rows[1][3].text, std::string("q2.xlsx"));
+
+    // ------------------------------------------------------------------------
+    // 5.9 冲突保护（replace_if_exists = false）与进度取消测试
+    // ------------------------------------------------------------------------
+    ImportRequest req_dup = req_csv;
+    req_dup.replace_if_exists = false;
+    auto dup_res = ingest->import_data(req_dup);
+    AURRY_EXPECT_FALSE(dup_res.has_value());
+    AURRY_EXPECT_EQ(static_cast<int>(dup_res.error().code),
+                    static_cast<int>(ErrorCode::AlreadyExists));
+
+    ImportRequest req_cancel = req_csv;
+    req_cancel.target_name = "t_should_cancel";
+    auto cancel_res = ingest->import_data(req_cancel, [](double, std::string_view) { return false; });
+    AURRY_EXPECT_FALSE(cancel_res.has_value());
+    AURRY_EXPECT_EQ(static_cast<int>(cancel_res.error().code),
+                    static_cast<int>(ErrorCode::Cancelled));
+
+    // ------------------------------------------------------------------------
+    // 5.10 零行结果集全格式导出健壮性验证
+    // ------------------------------------------------------------------------
+    const std::string empty_sql = "SELECT * FROM \"t_orders_bom\" WHERE 1 = 0";
+    auto e_bom = ingest->export_data(
+        ExportRequest{empty_sql, (tmp / "empty_bom.csv").string(), ExportFormat::CsvUtf8Bom, "", "", true});
+    AURRY_EXPECT_TRUE(e_bom.has_value());
+    AURRY_EXPECT_EQ(e_bom->rows_exported, static_cast<int64_t>(0));
+
+    auto e_gbk = ingest->export_data(
+        ExportRequest{empty_sql, (tmp / "empty_gbk.csv").string(), ExportFormat::CsvGbk, "", "", true});
+    AURRY_EXPECT_TRUE(e_gbk.has_value());
+    AURRY_EXPECT_EQ(e_gbk->rows_exported, static_cast<int64_t>(0));
+
+    auto e_xlsx = ingest->export_data(
+        ExportRequest{empty_sql, (tmp / "empty.xlsx").string(), ExportFormat::Xlsx, "空表", "", true});
+    AURRY_EXPECT_TRUE(e_xlsx.has_value());
+    AURRY_EXPECT_EQ(e_xlsx->rows_exported, static_cast<int64_t>(0));
+    auto r_empty_xlsx = XlsxReader::open((tmp / "empty.xlsx").string());
+    AURRY_EXPECT_TRUE(r_empty_xlsx.has_value());
+    auto p_empty_xlsx = r_empty_xlsx->preview_sheet();
+    AURRY_EXPECT_TRUE(p_empty_xlsx.has_value());
+    AURRY_EXPECT_EQ(p_empty_xlsx->columns.size(), static_cast<size_t>(5));
+    AURRY_EXPECT_EQ(p_empty_xlsx->sample_rows.size(), static_cast<size_t>(0));
+
+    auto e_pq = ingest->export_data(
+        ExportRequest{empty_sql, (tmp / "empty.parquet").string(), ExportFormat::Parquet, "", "", true});
+    AURRY_EXPECT_TRUE(e_pq.has_value());
+    AURRY_EXPECT_EQ(e_pq->rows_exported, static_cast<int64_t>(0));
+
+    auto e_json = ingest->export_data(
+        ExportRequest{empty_sql, (tmp / "empty.json").string(), ExportFormat::Json, "", "", true});
+    AURRY_EXPECT_TRUE(e_json.has_value());
+    AURRY_EXPECT_EQ(e_json->rows_exported, static_cast<int64_t>(0));
+
+    auto e_ndjson = ingest->export_data(
+        ExportRequest{empty_sql, (tmp / "empty.ndjson").string(), ExportFormat::Ndjson, "", "", true});
+    AURRY_EXPECT_TRUE(e_ndjson.has_value());
+    AURRY_EXPECT_EQ(e_ndjson->rows_exported, static_cast<int64_t>(0));
+}
+
+} // namespace
+
+int main() {
+    TempDirScope scope;
+    test_encoding_detector(scope.dir);
+    test_csv_sniffer();
+    test_xlsx_writer_reader_roundtrip(scope.dir);
+    test_xlsx_shared_strings_and_1904_dates(scope.dir);
+    test_full_ingest_and_export_with_real_engine(scope.dir);
     return aurry_test_summary("test_ingest");
 }

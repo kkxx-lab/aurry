@@ -1,12 +1,1171 @@
+#include "pipeline/diff_compiler.hpp"
+#include "pipeline/drill_compiler.hpp"
+#include "pipeline/pipeline_codec.hpp"
 #include "pipeline/pipeline_factory.hpp"
+#include "pipeline/sql_compiler.hpp"
+#include "pipeline/sql_formatter.hpp"
 #include "tests/test_harness.hpp"
 
-int main() {
-    auto compiler = aurry::create_pipeline_compiler();
+#include <string>
+#include <string_view>
+
+using namespace aurry;
+
+namespace {
+
+bool contains(std::string_view hay, std::string_view needle) {
+    return hay.find(needle) != std::string_view::npos;
+}
+
+// ============================================================================
+// 1. 空流水线、时间旅行、禁用步骤、标识符与注释安全转义
+// ============================================================================
+void test_empty_time_travel_and_quoting() {
+    auto compiler = create_pipeline_compiler();
     AURRY_EXPECT_TRUE(compiler != nullptr);
-    aurry::PipelineDef p;
-    p.source_relation = "orders";
+
+    // 空数据源校验
+    PipelineDef empty_src;
+    auto err_empty = compiler->compile(empty_src);
+    AURRY_EXPECT_FALSE(err_empty.has_value());
+    AURRY_EXPECT_TRUE(contains(err_empty.error().message, "数据源"));
+
+    // 空步骤流水线 + 含中文与双引号表名
+    PipelineDef p;
+    p.source_relation = "2025年\"销售\"明细";
+    auto r0 = compiler->compile(p);
+    AURRY_EXPECT_TRUE(r0.has_value());
+    AURRY_EXPECT_EQ(r0->final_cte_name, std::string("_src"));
+    AURRY_EXPECT_TRUE(r0->step_ctes.empty());
+    AURRY_EXPECT_TRUE(contains(r0->sql, "-- 数据源"));
+    AURRY_EXPECT_TRUE(contains(r0->sql, "\"2025年\"\"销售\"\"明细\""));
+    AURRY_EXPECT_TRUE(contains(r0->sql, "SELECT * FROM _src"));
+
+    // schema.table vs 文件名含点号
+    PipelineDef p_schema;
+    p_schema.source_relation = "main.orders_2025";
+    auto rs = compiler->compile(p_schema);
+    AURRY_EXPECT_TRUE(rs.has_value());
+    AURRY_EXPECT_TRUE(contains(rs->sql, "\"main\".\"orders_2025\""));
+
+    PipelineDef p_dotfile;
+    p_dotfile.source_relation = "sales_2025.csv";
+    auto rd = compiler->compile(p_dotfile);
+    AURRY_EXPECT_TRUE(rd.has_value());
+    AURRY_EXPECT_TRUE(contains(rd->sql, "\"sales_2025.csv\""));
+
+    // 时间旅行与禁用步骤跳过 + 注释换行清洗防注入
+    PipelineDef p_tt;
+    p_tt.source_relation = "orders";
+    {
+        FilterSpec fs;
+        fs.root = FilterNode::make_condition("amount", FilterOp::Gt, "100", "number");
+        p_tt.steps.push_back(PipelineStep{"s1", StepKind::Filter, "第一步\nDROP TABLE orders;--", true, fs});
+    }
+    {
+        FilterSpec fs;
+        fs.root = FilterNode::make_condition("region", FilterOp::Eq, "华东", "text");
+        p_tt.steps.push_back(PipelineStep{"s2", StepKind::Filter, "已禁用步骤", false, fs});
+    }
+    {
+        SortSliceSpec ss;
+        ss.sort_keys.push_back(SortSpec{"amount", false, false});
+        ss.slice_mode = SliceMode::LimitOffset;
+        ss.limit = 50;
+        p_tt.steps.push_back(PipelineStep{"s3", StepKind::SortSlice, "取前50", true, ss});
+    }
+
+    // up_to_step = -1 仅编译 _src
+    auto tt_src = compiler->compile(p_tt, -1);
+    AURRY_EXPECT_TRUE(tt_src.has_value());
+    AURRY_EXPECT_EQ(tt_src->final_cte_name, std::string("_src"));
+    AURRY_EXPECT_FALSE(contains(tt_src->sql, "step_1"));
+
+    // up_to_step = 0 仅到 step_1，且多行标签不会逃逸注释行
+    auto tt_0 = compiler->compile(p_tt, 0);
+    AURRY_EXPECT_TRUE(tt_0.has_value());
+    AURRY_EXPECT_EQ(tt_0->final_cte_name, std::string("step_1"));
+    AURRY_EXPECT_EQ(tt_0->step_ctes.size(), size_t{1});
+    AURRY_EXPECT_TRUE(contains(tt_0->sql, "-- 步骤 1 [条件筛选]: 第一步 DROP TABLE orders;--\nstep_1 AS"));
+
+    // 完整编译：跳过已禁用步骤 2，step_3 直接读取 step_1
+    auto tt_all = compiler->compile(p_tt);
+    AURRY_EXPECT_TRUE(tt_all.has_value());
+    AURRY_EXPECT_EQ(tt_all->final_cte_name, std::string("step_3"));
+    AURRY_EXPECT_EQ(tt_all->step_ctes.size(), size_t{2});
+    AURRY_EXPECT_FALSE(contains(tt_all->sql, "step_2"));
+    AURRY_EXPECT_TRUE(contains(tt_all->sql, "FROM step_1"));
+    AURRY_EXPECT_TRUE(contains(tt_all->sql, "SELECT * FROM step_3"));
+}
+
+// ============================================================================
+// 2. 原语 (1): ColumnOps — 全操作组合与链式子 CTE 防重复别名
+// ============================================================================
+void test_primitive_column_ops() {
+    auto compiler = create_pipeline_compiler();
+    PipelineDef p;
+    p.source_relation = "raw_orders";
+
+    ColumnOpsSpec co;
+    // 重命名 -> 链式冲突重命名 -> 类型转换 -> 空值填充 -> 左右裁剪 -> 正则替换 -> 大小写 -> 拆分 -> 投影
+    auto make_rename = [](std::string col, std::string new_name) {
+        ColumnAction a;
+        a.op = ColumnActionKind::Rename;
+        a.column = std::move(col);
+        a.new_name = std::move(new_name);
+        return a;
+    };
+    co.actions.push_back(make_rename("amt", "amount"));
+    co.actions.push_back(make_rename("amount", "总金额"));
+    ColumnAction cast_act;
+    cast_act.op = ColumnActionKind::Cast;
+    cast_act.column = "总金额";
+    cast_act.target_type = "DECIMAL(18,2)";
+    cast_act.safe_try_cast = true;
+    co.actions.push_back(cast_act);
+
+    ColumnAction fill_act;
+    fill_act.op = ColumnActionKind::FillNull;
+    fill_act.column = "总金额";
+    fill_act.fill_value = "0";
+    fill_act.value_type = "number";
+    co.actions.push_back(fill_act);
+
+    ColumnAction strict_cast;
+    strict_cast.op = ColumnActionKind::Cast;
+    strict_cast.column = "qty";
+    strict_cast.target_type = "BIGINT";
+    strict_cast.safe_try_cast = false;
+    co.actions.push_back(strict_cast);
+
+    ColumnAction trim_act;
+    trim_act.op = ColumnActionKind::Trim;
+    trim_act.column = "remark";
+    trim_act.trim_mode = "both";
+    co.actions.push_back(trim_act);
+
+    ColumnAction ltrim_act;
+    ltrim_act.op = ColumnActionKind::Trim;
+    ltrim_act.column = "code_a";
+    ltrim_act.trim_mode = "left";
+    co.actions.push_back(ltrim_act);
+
+    ColumnAction rtrim_act;
+    rtrim_act.op = ColumnActionKind::Trim;
+    rtrim_act.column = "code_b";
+    rtrim_act.trim_mode = "right";
+    co.actions.push_back(rtrim_act);
+
+    ColumnAction rx_act;
+    rx_act.op = ColumnActionKind::RegexReplace;
+    rx_act.column = "remark";
+    rx_act.pattern = "\\s+";
+    rx_act.replacement = " ";
+    rx_act.regex_global = true;
+    co.actions.push_back(rx_act);
+
+    ColumnAction upper_act;
+    upper_act.op = ColumnActionKind::Upper;
+    upper_act.column = "code_a";
+    co.actions.push_back(upper_act);
+
+    ColumnAction lower_act;
+    lower_act.op = ColumnActionKind::Lower;
+    lower_act.column = "code_b";
+    co.actions.push_back(lower_act);
+
+    ColumnAction split_act;
+    split_act.op = ColumnActionKind::Split;
+    split_act.column = "full_code";
+    split_act.delimiter = "-";
+    split_act.parts = {{1, "前缀编码"}, {2, "后缀编码"}};
+    co.actions.push_back(split_act);
+
+    co.hidden_columns = {"raw_note"};
+
+    p.steps.push_back(PipelineStep{"s1", StepKind::ColumnOps, "清洗列", true, co});
     auto res = compiler->compile(p);
     AURRY_EXPECT_TRUE(res.has_value());
+    AURRY_EXPECT_EQ(res->final_cte_name, std::string("step_1"));
+    AURRY_EXPECT_TRUE(contains(res->sql, "step_1_1 AS"));
+    AURRY_EXPECT_TRUE(contains(res->sql, "RENAME"));
+    AURRY_EXPECT_TRUE(contains(res->sql, "COALESCE(TRY_CAST(\"总金额\" AS DECIMAL(18,2)), 0) AS \"总金额\""));
+    AURRY_EXPECT_TRUE(contains(res->sql, "CAST(\"qty\" AS BIGINT) AS \"qty\""));
+    AURRY_EXPECT_TRUE(contains(res->sql, "REGEXP_REPLACE(CAST(TRIM(\"remark\") AS VARCHAR), '\\s+', ' ', 'g') AS \"remark\""));
+    AURRY_EXPECT_TRUE(contains(res->sql, "UPPER(LTRIM(\"code_a\")) AS \"code_a\""));
+    AURRY_EXPECT_TRUE(contains(res->sql, "LOWER(RTRIM(\"code_b\")) AS \"code_b\""));
+    AURRY_EXPECT_TRUE(contains(res->sql, "SPLIT_PART(CAST(\"full_code\" AS VARCHAR), '-', 1) AS \"前缀编码\""));
+    AURRY_EXPECT_TRUE(contains(res->sql, "EXCLUDE (\"raw_note\")"));
+
+    // selected_columns 显式列重排
+    ColumnOpsSpec sel_spec;
+    sel_spec.selected_columns = {"总金额", "前缀编码", "remark"};
+    p.steps.push_back(PipelineStep{"s2", StepKind::ColumnOps, "重排列序", true, sel_spec});
+    auto res2 = compiler->compile(p);
+    AURRY_EXPECT_TRUE(res2.has_value());
+    AURRY_EXPECT_TRUE(contains(res2->sql, "\"总金额\",\n        \"前缀编码\",\n        \"remark\""));
+
+    // 注入拦截：非法数据类型
+    PipelineDef bad_p;
+    bad_p.source_relation = "t";
+    ColumnOpsSpec bad_co;
+    ColumnAction bad_cast;
+    bad_cast.op = ColumnActionKind::Cast;
+    bad_cast.column = "x";
+    bad_cast.target_type = "INT; DROP TABLE t";
+    bad_co.actions.push_back(bad_cast);
+    bad_p.steps.push_back(PipelineStep{"b1", StepKind::ColumnOps, "", true, bad_co});
+    AURRY_EXPECT_FALSE(compiler->compile(bad_p).has_value());
+}
+
+// ============================================================================
+// 3. 原语 (2): Filter — 全部 20 运算符、递归嵌套、列间对比、LIKE 转义、大批量 IN
+// ============================================================================
+void test_primitive_filter_all_20_ops() {
+    auto compiler = create_pipeline_compiler();
+    PipelineDef p;
+    p.source_relation = "items";
+
+    FilterNode root = FilterNode::make_group(LogicOp::And, false);
+    root.children.push_back(FilterNode::make_condition("a", FilterOp::Eq, "O'Brien", "text"));
+    root.children.push_back(FilterNode::make_condition("b", FilterOp::Neq, "10", "number"));
+    root.children.push_back(FilterNode::make_condition("c", FilterOp::Gt, "2025-01-01", "date"));
+    root.children.push_back(FilterNode::make_condition("d", FilterOp::Gte, "2025-01-01 08:00:00", "timestamp"));
+    root.children.push_back(FilterNode::make_condition("e", FilterOp::Lt, "500", "number"));
+    root.children.push_back(FilterNode::make_condition("f", FilterOp::Lte, "true", "bool"));
+
+    auto bet = FilterNode::make_condition("g", FilterOp::Between, "10", "number");
+    bet.value2 = "99.5";
+    root.children.push_back(bet);
+
+    auto nbet = FilterNode::make_condition("h", FilterOp::NotBetween, "1", "number");
+    nbet.value2 = "5";
+    root.children.push_back(nbet);
+
+    // LIKE 通配符转义与大小写区分
+    auto c1 = FilterNode::make_condition("txt", FilterOp::Contains, "50%_a\\b", "text");
+    c1.case_sensitive = false; // ILIKE
+    root.children.push_back(c1);
+
+    auto c2 = FilterNode::make_condition("txt", FilterOp::NotContains, "test", "text");
+    c2.case_sensitive = true; // NOT LIKE
+    root.children.push_back(c2);
+
+    auto sw = FilterNode::make_condition("code", FilterOp::StartsWith, "A_1", "text");
+    sw.case_sensitive = true;
+    root.children.push_back(sw);
+
+    auto ew = FilterNode::make_condition("code", FilterOp::EndsWith, "%Z", "text");
+    ew.case_sensitive = false;
+    root.children.push_back(ew);
+
+    auto rx1 = FilterNode::make_condition("email", FilterOp::Regex, "^[a-z]+@", "text");
+    rx1.case_sensitive = false;
+    root.children.push_back(rx1);
+
+    auto rx2 = FilterNode::make_condition("email", FilterOp::NotRegex, "spam", "text");
+    rx2.case_sensitive = true;
+    root.children.push_back(rx2);
+
+    // 嵌套 OR + NOT 组：空值、空白、列间比较、大批量 IN/NOT IN
+    FilterNode sub_or = FilterNode::make_group(LogicOp::Or, true);
+    sub_or.children.push_back(FilterNode::make_condition("n1", FilterOp::IsNull));
+    sub_or.children.push_back(FilterNode::make_condition("n2", FilterOp::IsNotNull));
+    sub_or.children.push_back(FilterNode::make_condition("n3", FilterOp::IsBlank));
+    sub_or.children.push_back(FilterNode::make_condition("n4", FilterOp::IsNotBlank));
+
+    auto col_cmp = FilterNode::make_condition("actual", FilterOp::Gt, "budget");
+    col_cmp.compare_to_column = true;
+    sub_or.children.push_back(col_cmp);
+
+    FilterNode in_big;
+    in_big.is_group = false;
+    in_big.column = "account_no";
+    in_big.op = FilterOp::InList;
+    in_big.value_type = "text";
+    for (int i = 0; i < 60; ++i) {
+        in_big.values.push_back("00010000" + std::to_string(i));
+    }
+    sub_or.children.push_back(in_big);
+
+    FilterNode not_in;
+    not_in.is_group = false;
+    not_in.column = "status";
+    not_in.op = FilterOp::NotInList;
+    not_in.value_type = "text";
+    not_in.values = {"已关闭", "异常"};
+    sub_or.children.push_back(not_in);
+
+    root.children.push_back(sub_or);
+
+    p.steps.push_back(PipelineStep{"f1", StepKind::Filter, "全运算符组合", true, FilterSpec{root}});
+    auto res = compiler->compile(p);
+    AURRY_EXPECT_TRUE(res.has_value());
+    const std::string& sql = res->sql;
+
+    AURRY_EXPECT_TRUE(contains(sql, "\"a\" = 'O''Brien'"));
+    AURRY_EXPECT_TRUE(contains(sql, "\"b\" <> 10"));
+    AURRY_EXPECT_TRUE(contains(sql, "\"c\" > DATE '2025-01-01'"));
+    AURRY_EXPECT_TRUE(contains(sql, "\"d\" >= TIMESTAMP '2025-01-01 08:00:00'"));
+    AURRY_EXPECT_TRUE(contains(sql, "\"e\" < 500"));
+    AURRY_EXPECT_TRUE(contains(sql, "\"f\" <= TRUE"));
+    AURRY_EXPECT_TRUE(contains(sql, "\"g\" BETWEEN 10 AND 99.5"));
+    AURRY_EXPECT_TRUE(contains(sql, "\"h\" NOT BETWEEN 1 AND 5"));
+    AURRY_EXPECT_TRUE(contains(sql, "ILIKE '%50\\%\\_a\\\\b%' ESCAPE '\\'"));
+    AURRY_EXPECT_TRUE(contains(sql, "NOT LIKE '%test%' ESCAPE '\\'"));
+    AURRY_EXPECT_TRUE(contains(sql, "LIKE 'A\\_1%' ESCAPE '\\'"));
+    AURRY_EXPECT_TRUE(contains(sql, "ILIKE '%\\%Z' ESCAPE '\\'"));
+    AURRY_EXPECT_TRUE(contains(sql, "REGEXP_MATCHES(CAST(\"email\" AS VARCHAR), '^[a-z]+@', 'i')"));
+    AURRY_EXPECT_TRUE(contains(sql, "NOT REGEXP_MATCHES(CAST(\"email\" AS VARCHAR), 'spam')"));
+    AURRY_EXPECT_TRUE(contains(sql, "NOT ((\"n1\" IS NULL) OR (\"n2\" IS NOT NULL)"));
+    AURRY_EXPECT_TRUE(contains(sql, "TRIM(CAST(\"n3\" AS VARCHAR)) = ''"));
+    AURRY_EXPECT_TRUE(contains(sql, "TRIM(CAST(\"n4\" AS VARCHAR)) <> ''"));
+    AURRY_EXPECT_TRUE(contains(sql, "\"actual\" > \"budget\""));
+    AURRY_EXPECT_TRUE(contains(sql, "'0001000059'"));
+    AURRY_EXPECT_TRUE(contains(sql, "\"status\" NOT IN ('已关闭', '异常')"));
+
+    // 空 IN 列表应产生 FALSE，空 NOT IN 列表应产生 TRUE
+    FilterNode empty_in;
+    empty_in.column = "x";
+    empty_in.op = FilterOp::InList;
+    auto r_ein = pipeline::compile_filter_node(empty_in);
+    AURRY_EXPECT_TRUE(r_ein.has_value());
+    AURRY_EXPECT_EQ(*r_ein, std::string("FALSE"));
+
+    FilterNode empty_nin;
+    empty_nin.column = "x";
+    empty_nin.op = FilterOp::NotInList;
+    auto r_enin = pipeline::compile_filter_node(empty_nin);
+    AURRY_EXPECT_TRUE(r_enin.has_value());
+    AURRY_EXPECT_EQ(*r_enin, std::string("TRUE"));
+}
+
+// ============================================================================
+// 4. 原语 (3): ComputeWindow — CASE WHEN、表达式、全部 15 个窗口函数与覆盖
+// ============================================================================
+void test_primitive_compute_window_all_15() {
+    auto compiler = create_pipeline_compiler();
+    PipelineDef p;
+    p.source_relation = "sales";
+
+    ComputeWindowSpec cw;
+    // Expression + overwrite
+    ComputeItem expr_ov;
+    expr_ov.output_column = "amount";
+    expr_ov.overwrite = true;
+    expr_ov.mode = ComputeMode::Expression;
+    expr_ov.expression = "ROUND(\"amount\", 2)";
+    cw.items.push_back(expr_ov);
+
+    // CaseWhen 复用 FilterNode
+    ComputeItem cw_item;
+    cw_item.output_column = "金额分层";
+    cw_item.mode = ComputeMode::CaseWhen;
+    cw_item.case_branches.push_back(CaseWhenBranch{
+        FilterNode::make_condition("amount", FilterOp::Gte, "10000", "number"), "'高'"});
+    cw_item.case_branches.push_back(CaseWhenBranch{
+        FilterNode::make_condition("amount", FilterOp::Gte, "1000", "number"), "'中'"});
+    cw_item.else_expr = "'低'";
+    cw.items.push_back(cw_item);
+
+    // 全部 15 个窗口函数
+    auto add_win = [&](std::string out, WindowFunc fn, std::string col = "amount") {
+        ComputeItem w;
+        w.output_column = std::move(out);
+        w.mode = ComputeMode::Window;
+        w.window_func = fn;
+        w.target_column = std::move(col);
+        w.partition_by = {"region"};
+        w.order_by = {SortSpec{"dt", true, true}};
+        w.ntile_n = 4;
+        w.offset = 2;
+        w.default_expr = "0";
+        cw.items.push_back(std::move(w));
+    };
+
+    add_win("w_rn", WindowFunc::RowNumber, "");
+    add_win("w_rk", WindowFunc::Rank, "");
+    add_win("w_drk", WindowFunc::DenseRank, "");
+    add_win("w_nt", WindowFunc::Ntile, "");
+    add_win("w_sum", WindowFunc::Sum);
+    add_win("w_avg", WindowFunc::Avg);
+    add_win("w_cnt", WindowFunc::Count, "");
+    add_win("w_min", WindowFunc::Min);
+    add_win("w_max", WindowFunc::Max);
+    add_win("w_pct", WindowFunc::PctOfGroup);
+    add_win("w_run", WindowFunc::RunningSum);
+    add_win("w_lag", WindowFunc::Lag);
+    add_win("w_lead", WindowFunc::Lead);
+    add_win("w_fv", WindowFunc::FirstValue);
+    add_win("w_lv", WindowFunc::LastValue);
+
+    p.steps.push_back(PipelineStep{"c1", StepKind::ComputeWindow, "派生指标", true, cw});
+    auto res = compiler->compile(p);
+    AURRY_EXPECT_TRUE(res.has_value());
+    const std::string& sql = res->sql;
+
+    AURRY_EXPECT_TRUE(contains(sql, "* REPLACE ("));
+    AURRY_EXPECT_TRUE(contains(sql, "ROUND(\"amount\", 2) AS \"amount\""));
+    AURRY_EXPECT_TRUE(contains(sql, "CASE WHEN (\"amount\" >= 10000) THEN '高' WHEN (\"amount\" >= 1000) THEN '中' ELSE '低' END AS \"金额分层\""));
+    AURRY_EXPECT_TRUE(contains(sql, "ROW_NUMBER() OVER (PARTITION BY \"region\" ORDER BY \"dt\" ASC NULLS FIRST) AS \"w_rn\""));
+    AURRY_EXPECT_TRUE(contains(sql, "RANK() OVER ("));
+    AURRY_EXPECT_TRUE(contains(sql, "DENSE_RANK() OVER ("));
+    AURRY_EXPECT_TRUE(contains(sql, "NTILE(4) OVER ("));
+    AURRY_EXPECT_TRUE(contains(sql, "SUM(\"amount\") OVER ("));
+    AURRY_EXPECT_TRUE(contains(sql, "AVG(\"amount\") OVER ("));
+    AURRY_EXPECT_TRUE(contains(sql, "COUNT(*) OVER ("));
+    AURRY_EXPECT_TRUE(contains(sql, "MIN(\"amount\") OVER ("));
+    AURRY_EXPECT_TRUE(contains(sql, "MAX(\"amount\") OVER ("));
+    AURRY_EXPECT_TRUE(contains(sql, "CAST(\"amount\" AS DOUBLE) / NULLIF(CAST(SUM(\"amount\") OVER (PARTITION BY \"region\") AS DOUBLE), 0) AS \"w_pct\""));
+    AURRY_EXPECT_TRUE(contains(sql, "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS \"w_run\""));
+    AURRY_EXPECT_TRUE(contains(sql, "LAG(\"amount\", 2, 0) OVER ("));
+    AURRY_EXPECT_TRUE(contains(sql, "LEAD(\"amount\", 2, 0) OVER ("));
+    AURRY_EXPECT_TRUE(contains(sql, "FIRST_VALUE(\"amount\") OVER ("));
+    AURRY_EXPECT_TRUE(contains(sql, "LAST_VALUE(\"amount\") OVER (PARTITION BY \"region\" ORDER BY \"dt\" ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS \"w_lv\""));
+}
+
+// ============================================================================
+// 5. 原语 (4): AggregatePivot — 全部 11 聚合函数 + ROLLUP + HAVING + PIVOT + UNPIVOT
+// ============================================================================
+void test_primitive_aggregate_pivot() {
+    auto compiler = create_pipeline_compiler();
+    PipelineDef p;
+    p.source_relation = "sales";
+
+    AggregatePivotSpec agg;
+    agg.mode = AggregateMode::GroupBy;
+    agg.group_by = {"大区", "品类"};
+    agg.rollup = true;
+    agg.aggregations = {
+        {AggFunc::CountAll, "", "记录数"},
+        {AggFunc::Count, "amount", "非空数"},
+        {AggFunc::CountDistinct, "customer_id", "客户数"},
+        {AggFunc::Sum, "amount", "金额合计"},
+        {AggFunc::Avg, "amount", "均额"},
+        {AggFunc::Median, "amount", "中位数"},
+        {AggFunc::Min, "amount", "最小"},
+        {AggFunc::Max, "amount", "最大"},
+        {AggFunc::Stddev, "amount", "标准差"},
+        {AggFunc::Quantile, "amount", "P95", 0.95},
+        {AggFunc::StringAgg, "tag", "标签", 0.95, "|", true},
+    };
+    agg.having = FilterNode::make_condition("金额合计", FilterOp::Gt, "1000", "number");
+    p.steps.push_back(PipelineStep{"a1", StepKind::AggregatePivot, "多维汇总", true, agg});
+
+    auto res = compiler->compile(p);
+    AURRY_EXPECT_TRUE(res.has_value());
+    const std::string& sql = res->sql;
+    AURRY_EXPECT_TRUE(contains(sql, "GROUPING_ID(\"大区\", \"品类\") AS \"_rollup_level\""));
+    AURRY_EXPECT_TRUE(contains(sql, "GROUP BY ROLLUP(\"大区\", \"品类\")"));
+    AURRY_EXPECT_TRUE(contains(sql, "COUNT(*) AS \"记录数\""));
+    AURRY_EXPECT_TRUE(contains(sql, "COUNT(\"amount\") AS \"非空数\""));
+    AURRY_EXPECT_TRUE(contains(sql, "COUNT(DISTINCT \"customer_id\") AS \"客户数\""));
+    AURRY_EXPECT_TRUE(contains(sql, "MEDIAN(\"amount\") AS \"中位数\""));
+    AURRY_EXPECT_TRUE(contains(sql, "STDDEV_SAMP(\"amount\") AS \"标准差\""));
+    AURRY_EXPECT_TRUE(contains(sql, "QUANTILE_CONT(\"amount\", 0.95) AS \"P95\""));
+    AURRY_EXPECT_TRUE(contains(sql, "STRING_AGG(DISTINCT CAST(\"tag\" AS VARCHAR), '|') AS \"标签\""));
+    AURRY_EXPECT_TRUE(contains(sql, "HAVING (\"金额合计\" > 1000)"));
+
+    // PIVOT
+    PipelineDef pp;
+    pp.source_relation = "sales";
+    AggregatePivotSpec pv;
+    pv.mode = AggregateMode::Pivot;
+    pv.pivot.row_keys = {"大区"};
+    pv.pivot.pivot_column = "季度";
+    pv.pivot.value_column = "amount";
+    pv.pivot.agg_func = AggFunc::Sum;
+    pv.pivot.in_values = {"Q1", "Q2", "Q3", "Q4"};
+    pp.steps.push_back(PipelineStep{"pv1", StepKind::AggregatePivot, "透视", true, pv});
+    auto rpv = compiler->compile(pp);
+    AURRY_EXPECT_TRUE(rpv.has_value());
+    AURRY_EXPECT_TRUE(contains(rpv->sql, "PIVOT _src"));
+    AURRY_EXPECT_TRUE(contains(rpv->sql, "ON \"季度\" IN ('Q1', 'Q2', 'Q3', 'Q4')"));
+    AURRY_EXPECT_TRUE(contains(rpv->sql, "USING SUM(\"amount\")"));
+    AURRY_EXPECT_TRUE(contains(rpv->sql, "GROUP BY \"大区\""));
+
+    // UNPIVOT (INCLUDE NULLS = false & true)
+    PipelineDef pu;
+    pu.source_relation = "quarterly";
+    AggregatePivotSpec upv1;
+    upv1.mode = AggregateMode::Unpivot;
+    upv1.unpivot.unpivot_columns = {"q1", "q2"};
+    upv1.unpivot.name_column = "季度";
+    upv1.unpivot.value_column = "数值";
+    upv1.unpivot.include_nulls = false;
+    pu.steps.push_back(PipelineStep{"u1", StepKind::AggregatePivot, "逆透视", true, upv1});
+    auto ru1 = compiler->compile(pu);
+    AURRY_EXPECT_TRUE(ru1.has_value());
+    AURRY_EXPECT_TRUE(contains(ru1->sql, "UNPIVOT _src"));
+    AURRY_EXPECT_TRUE(contains(ru1->sql, "NAME \"季度\""));
+
+    upv1.unpivot.include_nulls = true;
+    pu.steps[0].spec = upv1;
+    auto ru2 = compiler->compile(pu);
+    AURRY_EXPECT_TRUE(ru2.has_value());
+    AURRY_EXPECT_TRUE(contains(ru2->sql, "UNPIVOT INCLUDE NULLS"));
+    AURRY_EXPECT_TRUE(contains(ru2->sql, "\"数值\" FOR \"季度\" IN (\"q1\", \"q2\")"));
+}
+
+// ============================================================================
+// 6. 原语 (5): JoinSetOp — 6 种关联 + 4 种集合运算
+// ============================================================================
+void test_primitive_join_set_op() {
+    auto compiler = create_pipeline_compiler();
+
+    // LEFT JOIN 全列自动加右前缀 + multi-key (null_safe & =)
+    {
+        PipelineDef p;
+        p.source_relation = "orders";
+        JoinSetOpSpec js;
+        js.mode = JoinSetMode::Join;
+        js.right_source = "dim_region";
+        js.join_type = JoinType::Left;
+        js.keys = {{"region_id", "id", false}, {"sub_code", "code", true}};
+        js.right_prefix = "右_";
+        p.steps.push_back(PipelineStep{"j1", StepKind::JoinSetOp, "关联地区表", true, js});
+        auto res = compiler->compile(p);
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_TRUE(contains(res->sql, "LEFT JOIN"));
+        AURRY_EXPECT_TRUE(contains(res->sql, "COLUMNS('(.*)') AS \"右_\\1\""));
+        AURRY_EXPECT_TRUE(contains(res->sql, "_l.\"region_id\" = _r.\"右_id\""));
+        AURRY_EXPECT_TRUE(contains(res->sql, "_l.\"sub_code\" IS NOT DISTINCT FROM _r.\"右_code\""));
+    }
+
+    // SEMI / ANTI JOIN 仅投影左表列
+    for (auto jt : {JoinType::Semi, JoinType::Anti}) {
+        PipelineDef p;
+        p.source_relation = "orders";
+        JoinSetOpSpec js;
+        js.mode = JoinSetMode::Join;
+        js.right_source = "whitelist";
+        js.join_type = jt;
+        js.keys = {{"id", "id", false}};
+        js.select_right_columns = {"should_not_appear"};
+        p.steps.push_back(PipelineStep{"j", StepKind::JoinSetOp, "", true, js});
+        auto res = compiler->compile(p);
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_TRUE(contains(res->sql, jt == JoinType::Semi ? "SEMI JOIN" : "ANTI JOIN"));
+        AURRY_EXPECT_FALSE(contains(res->sql, "should_not_appear"));
+        AURRY_EXPECT_FALSE(contains(res->sql, "_r.*"));
+    }
+
+    // 显式选择右表列 + FULL OUTER JOIN
+    {
+        PipelineDef p;
+        p.source_relation = "a";
+        JoinSetOpSpec js;
+        js.mode = JoinSetMode::Join;
+        js.right_source = "b";
+        js.join_type = JoinType::Full;
+        js.keys = {{"k", "k", true}};
+        js.right_prefix = "b_";
+        js.select_right_columns = {"val", "tag"};
+        p.steps.push_back(PipelineStep{"j", StepKind::JoinSetOp, "", true, js});
+        auto res = compiler->compile(p);
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_TRUE(contains(res->sql, "FULL OUTER JOIN"));
+        AURRY_EXPECT_TRUE(contains(res->sql, "_r.\"val\" AS \"b_val\""));
+        AURRY_EXPECT_TRUE(contains(res->sql, "_r.\"tag\" AS \"b_tag\""));
+    }
+
+    // 集合运算：UNION ALL BY NAME / UNION / INTERSECT / EXCEPT
+    {
+        PipelineDef p;
+        p.source_relation = "t_jan";
+        JoinSetOpSpec s1;
+        s1.mode = JoinSetMode::SetOp;
+        s1.right_source = "t_feb";
+        s1.set_op = SetOpType::UnionAll;
+        s1.by_name = true;
+        p.steps.push_back(PipelineStep{"u1", StepKind::JoinSetOp, "合并二月", true, s1});
+
+        JoinSetOpSpec s2 = s1;
+        s2.right_source = "t_exclude";
+        s2.set_op = SetOpType::Except;
+        s2.by_name = true; // DuckDB 2.0 仅 UNION 支持 BY NAME，EXCEPT 不应输出 BY NAME
+        p.steps.push_back(PipelineStep{"u2", StepKind::JoinSetOp, "剔除", true, s2});
+
+        auto res = compiler->compile(p);
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_TRUE(contains(res->sql, "UNION ALL BY NAME"));
+        AURRY_EXPECT_TRUE(contains(res->sql, "\n    EXCEPT\n"));
+        AURRY_EXPECT_FALSE(contains(res->sql, "EXCEPT BY NAME"));
+    }
+}
+
+// ============================================================================
+// 7. 原语 (6): DedupeSample — 去重、查重与可复现抽样
+// ============================================================================
+void test_primitive_dedupe_sample() {
+    auto compiler = create_pipeline_compiler();
+
+    // 去重 KeepWhich::Last（反转排序方向与 NULLS 位置）
+    {
+        PipelineDef p;
+        p.source_relation = "events";
+        DedupeSampleSpec ds;
+        ds.mode = DedupeSampleMode::Deduplicate;
+        ds.key_columns = {"order_id"};
+        ds.keep = KeepWhich::Last;
+        ds.order_by = {SortSpec{"ts", true, false}};
+        p.steps.push_back(PipelineStep{"d1", StepKind::DedupeSample, "留末条", true, ds});
+        auto res = compiler->compile(p);
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_TRUE(contains(res->sql, "QUALIFY ROW_NUMBER() OVER"));
+        AURRY_EXPECT_TRUE(contains(res->sql, "\"ts\" DESC NULLS FIRST"));
+    }
+
+    // 查重 IsolateOnly & FlagAll
+    {
+        PipelineDef p;
+        p.source_relation = "events";
+        DedupeSampleSpec ds;
+        ds.mode = DedupeSampleMode::FindDuplicates;
+        ds.key_columns = {"user_id", "day"};
+        ds.dup_output_mode = DupOutputMode::IsolateOnly;
+        ds.min_dup_count = 3;
+        p.steps.push_back(PipelineStep{"d1", StepKind::DedupeSample, "隔离重复", true, ds});
+        auto r1 = compiler->compile(p);
+        AURRY_EXPECT_TRUE(r1.has_value());
+        AURRY_EXPECT_TRUE(contains(r1->sql, "AS \"_dup_count\""));
+        AURRY_EXPECT_TRUE(contains(r1->sql, "AS \"_dup_group_id\""));
+        AURRY_EXPECT_TRUE(contains(r1->sql, "QUALIFY COUNT(*) OVER (PARTITION BY \"user_id\", \"day\") >= 3"));
+
+        ds.dup_output_mode = DupOutputMode::FlagAll;
+        p.steps[0].spec = ds;
+        auto r2 = compiler->compile(p);
+        AURRY_EXPECT_TRUE(r2.has_value());
+        AURRY_EXPECT_TRUE(contains(r2->sql, "AS \"_is_duplicate\""));
+        AURRY_EXPECT_FALSE(contains(r2->sql, "QUALIFY"));
+    }
+
+    // 抽样：Random(count & percent), Systematic, Stratified(count & percent)
+    {
+        PipelineDef p;
+        p.source_relation = "big_tbl";
+        DedupeSampleSpec s_cnt;
+        s_cnt.mode = DedupeSampleMode::Sample;
+        s_cnt.sample_method = SampleMethod::Random;
+        s_cnt.sample_size_mode = SampleSizeMode::Count;
+        s_cnt.sample_value = 250;
+        s_cnt.seed = 2025;
+        p.steps.push_back(PipelineStep{"sm1", StepKind::DedupeSample, "", true, s_cnt});
+        auto r1 = compiler->compile(p);
+        AURRY_EXPECT_TRUE(r1.has_value());
+        AURRY_EXPECT_TRUE(contains(r1->sql, "USING SAMPLE reservoir(250 ROWS) REPEATABLE (2025)"));
+
+        DedupeSampleSpec s_pct = s_cnt;
+        s_pct.sample_size_mode = SampleSizeMode::Percent;
+        s_pct.sample_value = 12.5;
+        p.steps[0].spec = s_pct;
+        auto r2 = compiler->compile(p);
+        AURRY_EXPECT_TRUE(r2.has_value());
+        AURRY_EXPECT_TRUE(contains(r2->sql, "USING SAMPLE bernoulli(12.5 PERCENT) REPEATABLE (2025)"));
+
+        DedupeSampleSpec s_sys = s_cnt;
+        s_sys.sample_method = SampleMethod::Systematic;
+        s_sys.sample_value = 10;
+        p.steps[0].spec = s_sys;
+        auto r3 = compiler->compile(p);
+        AURRY_EXPECT_TRUE(r3.has_value());
+        AURRY_EXPECT_TRUE(contains(r3->sql, "EXCLUDE (\"__aurry_rn\")"));
+        AURRY_EXPECT_TRUE(contains(r3->sql, "% 10) = 0"));
+
+        DedupeSampleSpec s_strat = s_cnt;
+        s_strat.sample_method = SampleMethod::Stratified;
+        s_strat.stratify_columns = {"region"};
+        s_strat.sample_size_mode = SampleSizeMode::Percent;
+        s_strat.sample_value = 20.0;
+        p.steps[0].spec = s_strat;
+        auto r4 = compiler->compile(p);
+        AURRY_EXPECT_TRUE(r4.has_value());
+        AURRY_EXPECT_TRUE(contains(r4->sql, "HASH(__aurry_row, 2025)"));
+        AURRY_EXPECT_TRUE(contains(r4->sql, "GREATEST(1, CAST(CEIL("));
+    }
+}
+
+// ============================================================================
+// 8. 原语 (7) SortSlice & 原语 (8) RawSql (_prev 词法级安全替换)
+// ============================================================================
+void test_primitive_sort_slice_and_raw_sql() {
+    auto compiler = create_pipeline_compiler();
+    PipelineDef p;
+    p.source_relation = "metrics";
+
+    SortSliceSpec ss;
+    ss.slice_mode = SliceMode::TopN;
+    ss.rank_column = "score";
+    ss.sort_keys = {SortSpec{"id", true, true}};
+    ss.limit = 10;
+    ss.offset = 5;
+    p.steps.push_back(PipelineStep{"s1", StepKind::SortSlice, "前10名", true, ss});
+
+    // RawSql 测试：必须仅替换独立标识符 _prev / _PREV，绝不破坏引号/双引号/美元引号/注释/成员名
+    RawSqlSpec raw;
+    raw.sql =
+        "-- 注释中的 _prev 不应被替换\n"
+        "/* 块注释中的 _PREV 也不应被替换 */\n"
+        "SELECT _prev.*, '_prev' AS s1, \"_prev\" AS s2, $$_prev$$ AS s3, t._prev AS s4\n"
+        "FROM _PREV\n"
+        "LEFT JOIN other_tbl AS t ON _Prev.id = t.id;";
+    p.steps.push_back(PipelineStep{"s2", StepKind::RawSql, "自定义过滤", true, raw});
+
+    auto res = compiler->compile(p);
+    AURRY_EXPECT_TRUE(res.has_value());
+    const std::string& sql = res->sql;
+
+    AURRY_EXPECT_TRUE(contains(sql, "ORDER BY \"score\" DESC NULLS LAST, \"id\" ASC NULLS FIRST"));
+    AURRY_EXPECT_TRUE(contains(sql, "LIMIT 10 OFFSET 5"));
+    AURRY_EXPECT_TRUE(contains(sql, "-- 注释中的 _prev 不应被替换"));
+    AURRY_EXPECT_TRUE(contains(sql, "/* 块注释中的 _PREV 也不应被替换 */"));
+    AURRY_EXPECT_TRUE(contains(sql, "'_prev' AS s1"));
+    AURRY_EXPECT_TRUE(contains(sql, "\"_prev\" AS s2"));
+    AURRY_EXPECT_TRUE(contains(sql, "$$_prev$$ AS s3"));
+    AURRY_EXPECT_TRUE(contains(sql, "t._prev AS s4"));
+    AURRY_EXPECT_TRUE(contains(sql, "SELECT step_1.*"));
+    AURRY_EXPECT_TRUE(contains(sql, "FROM step_1"));
+    AURRY_EXPECT_TRUE(contains(sql, "ON step_1.id = t.id"));
+    // 末尾分号已被安全剥离，不能出现在 CTE 括号内部
+    AURRY_EXPECT_FALSE(contains(sql, "t.id;"));
+}
+
+// ============================================================================
+// 9. DrillCompiler — 穿透明细（含 ROLLUP 真假空值区分）与维度层级下钻/上卷
+// ============================================================================
+void test_drill_compiler() {
+    auto compiler = create_pipeline_compiler();
+
+    PipelineDef p;
+    p.source_relation = "orders";
+    p.steps.push_back(PipelineStep{
+        "f1", StepKind::Filter, "有效记录", true,
+        FilterSpec{FilterNode::make_condition("amount", FilterOp::Gt, "0", "number")}});
+
+    AggregatePivotSpec agg;
+    agg.mode = AggregateMode::GroupBy;
+    agg.group_by = {"region", "category"};
+    agg.rollup = true;
+    agg.aggregations = {
+        {AggFunc::CountAll, "", "笔数"},
+        {AggFunc::Sum, "amount", "金额合计"},
+    };
+    agg.having = FilterNode::make_condition("笔数", FilterOp::Gte, "2", "number");
+    p.steps.push_back(PipelineStep{"a1", StepKind::AggregatePivot, "地区品类汇总", true, agg});
+
+    // 9.1 ROLLUP 小计行（_rollup_level = 1 表示 category 被上卷 -> 跳过 category，保留 region）
+    {
+        DrillThroughRequest req;
+        req.agg_step_index = 1;
+        req.group_filters = {
+            {"region", CellValue::from_text("华东")},
+            {"category", CellValue::null_val()},
+            {"_rollup_level", CellValue::from_text("1")},
+        };
+        auto res = compiler->compile_drill_through(p, req);
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_TRUE(contains(*res, "_pre_agg AS"));
+        AURRY_EXPECT_TRUE(contains(*res, "CAST(\"region\" AS VARCHAR) = '华东'"));
+        AURRY_EXPECT_FALSE(contains(*res, "\"category\" IS NULL"));
+        AURRY_EXPECT_FALSE(contains(*res, "_rollup_level"));
+    }
+
+    // 9.2 ROLLUP 正常明细行且 category 为真实 NULL（_rollup_level = 0 -> 必须生成 "category" IS NULL）
+    {
+        DrillThroughRequest req;
+        req.agg_step_index = 1;
+        req.group_filters = {
+            {"region", CellValue::from_text("华南")},
+            {"category", CellValue::null_val()},
+            {"_rollup_level", CellValue::from_text("0")},
+        };
+        auto res = compiler->compile_drill_through(p, req);
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_TRUE(contains(*res, "CAST(\"region\" AS VARCHAR) = '华南'"));
+        AURRY_EXPECT_TRUE(contains(*res, "\"category\" IS NULL"));
+    }
+
+    // 9.3 ROLLUP 总计行（_rollup_level = 3 -> 全部维度均被上卷，不附加 WHERE）
+    {
+        DrillThroughRequest req;
+        req.agg_step_index = 1;
+        req.group_filters = {
+            {"region", CellValue::null_val()},
+            {"category", CellValue::null_val()},
+            {"_rollup_level", CellValue::from_text("3")},
+        };
+        auto res = compiler->compile_drill_through(p, req);
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_TRUE(contains(*res, "SELECT *\nFROM _pre_agg"));
+        AURRY_EXPECT_FALSE(contains(*res, "\nWHERE "));
+    }
+
+    // 9.4 维度层级下钻（ColumnPath）
+    {
+        DimensionHierarchy h;
+        h.id = "h1";
+        h.name = "地区三级层级";
+        h.source_relation = "orders";
+        h.kind = HierarchyKind::ColumnPath;
+        h.levels = {
+            {"大区", "region", ""},
+            {"省份", "province", ""},
+            {"城市", "city", ""},
+        };
+
+        DrillState st;
+        st.active = true;
+        st.hierarchy_id = "h1";
+        st.current_level = 2; // 下钻到城市
+        st.path_filters = {
+            {0, "大区", "华东", false},
+            {1, "省份", "浙江", false},
+        };
+
+        auto res = compiler->compile_hierarchy_drill(p, 1, h, st);
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_TRUE(contains(*res, "_drill_filtered AS"));
+        AURRY_EXPECT_TRUE(contains(*res, "CAST(\"region\" AS VARCHAR) = '华东'"));
+        AURRY_EXPECT_TRUE(contains(*res, "CAST(\"province\" AS VARCHAR) = '浙江'"));
+        AURRY_EXPECT_TRUE(contains(*res, "\"city\" AS \"城市\""));
+        AURRY_EXPECT_TRUE(contains(*res, "SUM(\"amount\") AS \"金额合计\""));
+        AURRY_EXPECT_TRUE(contains(*res, "HAVING (\"笔数\" >= 2)"));
+    }
+
+    // 9.5 日期维度层级下钻（DatePart: year -> quarter -> month -> day）
+    {
+        DimensionHierarchy hd;
+        hd.id = "hd1";
+        hd.name = "下单日期层级";
+        hd.source_relation = "orders";
+        hd.kind = HierarchyKind::DatePart;
+        hd.date_column = "order_date";
+        hd.levels = {
+            {"年", "", "year"},
+            {"季度", "", "quarter"},
+            {"月", "", "month"},
+            {"日", "", "day"},
+        };
+
+        DrillState st;
+        st.active = true;
+        st.hierarchy_id = "hd1";
+        st.current_level = 2; // 下钻到月
+        st.path_filters = {
+            {0, "年", "2025", false},
+            {1, "季度", "2025-Q1", false},
+        };
+
+        auto res = compiler->compile_hierarchy_drill(p, 1, hd, st);
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_TRUE(contains(*res, "STRFTIME(CAST(\"order_date\" AS TIMESTAMP), '%Y') = '2025'"));
+        AURRY_EXPECT_TRUE(contains(*res, "QUARTER(CAST(\"order_date\" AS TIMESTAMP))"));
+        AURRY_EXPECT_TRUE(contains(*res, "STRFTIME(CAST(\"order_date\" AS TIMESTAMP), '%Y-%m') AS \"月\""));
+    }
+}
+
+// ============================================================================
+// 10. DiffCompiler — 通用表对比明细与汇总
+// ============================================================================
+void test_diff_compiler() {
+    auto compiler = create_pipeline_compiler();
+    TableDiffSpec spec;
+    spec.left_relation = "snapshot_jan";
+    spec.right_relation = "snapshot_feb";
+    spec.key_columns = {"record_id", "sub_id"};
+    spec.compare_columns = {"name", "amount", "status"};
+    spec.numeric_tolerance = 0.01;
+    spec.ignore_whitespace = true;
+    spec.ignore_case = true;
+    spec.status_filter = "变更";
+
+    auto diff_sql = compiler->compile_table_diff(spec);
+    AURRY_EXPECT_TRUE(diff_sql.has_value());
+    AURRY_EXPECT_TRUE(contains(*diff_sql, "FULL OUTER JOIN"));
+    AURRY_EXPECT_TRUE(contains(*diff_sql, "IS NOT DISTINCT FROM"));
+    AURRY_EXPECT_TRUE(contains(*diff_sql, "AS \"_diff_status\""));
+    AURRY_EXPECT_TRUE(contains(*diff_sql, "AS \"_changed_cols\""));
+    AURRY_EXPECT_TRUE(contains(*diff_sql, "COALESCE(_l.\"record_id\", _r.\"record_id\") AS \"record_id\""));
+    AURRY_EXPECT_TRUE(contains(*diff_sql, "_l.\"amount\" AS \"旧__amount\""));
+    AURRY_EXPECT_TRUE(contains(*diff_sql, "_r.\"amount\" AS \"新__amount\""));
+    AURRY_EXPECT_TRUE(contains(*diff_sql, "TRY_CAST(_l.\"amount\" AS DOUBLE)"));
+    AURRY_EXPECT_TRUE(contains(*diff_sql, "<= 0.01"));
+    AURRY_EXPECT_TRUE(contains(*diff_sql, "LOWER(TRIM(CAST("));
+    AURRY_EXPECT_TRUE(contains(*diff_sql, "WHERE \"_diff_status\" = '变更'"));
+
+    auto sum_sql = compiler->compile_table_diff_summary(spec);
+    AURRY_EXPECT_TRUE(sum_sql.has_value());
+    AURRY_EXPECT_TRUE(contains(*sum_sql, "GROUP BY \"_diff_status\""));
+    AURRY_EXPECT_TRUE(contains(*sum_sql, "COUNT(*) AS \"行数\""));
+    // 汇总不应受单状态过滤器限制
+    AURRY_EXPECT_FALSE(contains(*sum_sql, "WHERE \"_diff_status\" = '变更'"));
+
+    // 非法状态值报错
+    TableDiffSpec bad = spec;
+    bad.status_filter = "无效状态";
+    AURRY_EXPECT_FALSE(compiler->compile_table_diff(bad).has_value());
+}
+
+// ============================================================================
+// 11. PipelineCodec — 全对象无损 JSON 往返与严格校验
+// ============================================================================
+void test_pipeline_codec_roundtrip_and_validation() {
+    auto compiler = create_pipeline_compiler();
+
+    PipelineDef orig;
+    orig.version = 1;
+    orig.source_relation = "sales_2025";
+
+    // 涵盖全部 8 种步骤类型
+    ColumnOpsSpec s1;
+    s1.selected_columns = {"id", "amount"};
+    s1.hidden_columns = {"tmp"};
+    ColumnAction rn1;
+    rn1.op = ColumnActionKind::Rename;
+    rn1.column = "amt";
+    rn1.new_name = "amount";
+    s1.actions.push_back(rn1);
+    {
+        ColumnAction sp;
+        sp.op = ColumnActionKind::Split;
+        sp.column = "code";
+        sp.delimiter = "-";
+        sp.parts = {{1, "p1"}, {2, "p2"}};
+        s1.actions.push_back(sp);
+    }
+    orig.steps.push_back(PipelineStep{"stp_1", StepKind::ColumnOps, "列清洗", true, s1});
+
+    FilterNode fn = FilterNode::make_group(LogicOp::Or, true);
+    auto cond = FilterNode::make_condition("region", FilterOp::InList, "", "text");
+    cond.values = {"华东", "华南"};
+    fn.children.push_back(cond);
+    orig.steps.push_back(PipelineStep{"stp_2", StepKind::Filter, "筛选", true, FilterSpec{fn}});
+
+    ComputeWindowSpec s3;
+    ComputeItem ci;
+    ci.output_column = "rn";
+    ci.mode = ComputeMode::Window;
+    ci.window_func = WindowFunc::RunningSum;
+    ci.target_column = "amount";
+    ci.partition_by = {"region"};
+    ci.order_by = {SortSpec{"dt", false, true}};
+    ci.frame = WindowFrameMode::UnboundedPrecedingToCurrent;
+    s3.items.push_back(ci);
+    orig.steps.push_back(PipelineStep{"stp_3", StepKind::ComputeWindow, "窗口", true, s3});
+
+    AggregatePivotSpec s4;
+    s4.mode = AggregateMode::GroupBy;
+    s4.group_by = {"region"};
+    s4.rollup = true;
+    s4.aggregations = {{AggFunc::Quantile, "amount", "p90", 0.9}, {AggFunc::StringAgg, "tag", "tags", 0.95, ";", true}};
+    s4.having = FilterNode::make_condition("p90", FilterOp::Gt, "50", "number");
+    orig.steps.push_back(PipelineStep{"stp_4", StepKind::AggregatePivot, "汇总", false, s4});
+
+    JoinSetOpSpec s5;
+    s5.mode = JoinSetMode::Join;
+    s5.right_source = "dim_x";
+    s5.join_type = JoinType::Full;
+    s5.keys = {{"k1", "k2", true}};
+    s5.right_prefix = "r_";
+    s5.select_right_columns = {"label"};
+    orig.steps.push_back(PipelineStep{"stp_5", StepKind::JoinSetOp, "关联", true, s5});
+
+    DedupeSampleSpec s6;
+    s6.mode = DedupeSampleMode::Sample;
+    s6.sample_method = SampleMethod::Stratified;
+    s6.sample_size_mode = SampleSizeMode::Percent;
+    s6.sample_value = 15.5;
+    s6.seed = 777;
+    s6.stratify_columns = {"region"};
+    orig.steps.push_back(PipelineStep{"stp_6", StepKind::DedupeSample, "分层抽样", true, s6});
+
+    SortSliceSpec s7;
+    s7.sort_keys = {SortSpec{"amount", false, false}};
+    s7.slice_mode = SliceMode::TopN;
+    s7.limit = 20;
+    s7.offset = 2;
+    s7.rank_column = "amount";
+    orig.steps.push_back(PipelineStep{"stp_7", StepKind::SortSlice, "前20", true, s7});
+
+    orig.steps.push_back(PipelineStep{"stp_8", StepKind::RawSql, "自定义", true, RawSqlSpec{"SELECT * FROM _prev"}});
+
+    // 序列化 -> 字符串 -> 解析 -> 反序列化 -> 再次序列化，字节级完全一致
+    Json j1 = compiler->pipeline_to_json(orig);
+    std::string dump1 = j1.dump(2);
+    auto parsed_json = Json::parse(dump1);
+    AURRY_EXPECT_TRUE(parsed_json.has_value());
+    auto decoded = compiler->pipeline_from_json(*parsed_json);
+    AURRY_EXPECT_TRUE(decoded.has_value());
+    std::string dump2 = compiler->pipeline_to_json(*decoded).dump(2);
+    AURRY_EXPECT_EQ(dump1, dump2);
+
+    // DimensionHierarchy / DrillState / TableDiffSpec / ChartSpec / SheetViewState 往返
+    DimensionHierarchy h{"h1", "地区", "sales", HierarchyKind::ColumnPath, {{"大区", "region", ""}}, ""};
+    auto h2 = compiler->hierarchy_from_json(compiler->hierarchy_to_json(h));
+    AURRY_EXPECT_TRUE(h2.has_value());
+    AURRY_EXPECT_EQ(compiler->hierarchy_to_json(h).dump(), compiler->hierarchy_to_json(*h2).dump());
+
+    DrillState ds{true, "h1", 1, {{0, "大区", "华东", false}}};
+    auto ds2 = compiler->drill_state_from_json(compiler->drill_state_to_json(ds));
+    AURRY_EXPECT_TRUE(ds2.has_value());
+    AURRY_EXPECT_EQ(compiler->drill_state_to_json(ds).dump(), compiler->drill_state_to_json(*ds2).dump());
+
+    TableDiffSpec diff{"l", "r", {"id"}, {"amt"}, 0.05, true, true, "新增"};
+    auto diff2 = compiler->diff_spec_from_json(compiler->diff_spec_to_json(diff));
+    AURRY_EXPECT_TRUE(diff2.has_value());
+    AURRY_EXPECT_EQ(compiler->diff_spec_to_json(diff).dump(), compiler->diff_spec_to_json(*diff2).dump());
+
+    SheetViewState vs{2, 1, true, ChartSpec{ChartType::Boxplot, "region", "amount", "cat", "分布图"}};
+    auto vs2 = PipelineCodec::sheet_view_state_from_json(PipelineCodec::sheet_view_state_to_json(vs));
+    AURRY_EXPECT_TRUE(vs2.has_value());
+    AURRY_EXPECT_EQ(PipelineCodec::sheet_view_state_to_json(vs).dump(),
+                    PipelineCodec::sheet_view_state_to_json(*vs2).dump());
+
+    // 严格校验错误拦截
+    auto bad_ver = Json::parse(R"({"version":99,"source_relation":"t","steps":[]})");
+    AURRY_EXPECT_FALSE(compiler->pipeline_from_json(*bad_ver).has_value());
+
+    auto bad_kind = Json::parse(R"({"version":1,"source_relation":"t","steps":[{"kind":"unknown","spec":{}}]})");
+    AURRY_EXPECT_FALSE(compiler->pipeline_from_json(*bad_kind).has_value());
+
+    auto bad_op = Json::parse(R"({"node_type":"condition","column":"a","op":"hacked_op"})");
+    AURRY_EXPECT_FALSE(PipelineCodec::filter_node_from_json(*bad_op).has_value());
+
+    auto bad_chart = Json::parse(R"({"type":"pie_3d"})");
+    AURRY_EXPECT_FALSE(PipelineCodec::chart_spec_from_json(*bad_chart).has_value());
+}
+
+// ============================================================================
+// 12. SqlFormatter — 词法分析、格式化、多语句切分、参数绑定、智能补全上下文
+// ============================================================================
+void test_sql_formatter_and_lexer() {
+    auto compiler = create_pipeline_compiler();
+
+    // 12.1 格式化：保留字面量、双引号标识符、中文注释、一元负号、BETWEEN ... AND 不折行、幂等性
+    std::string raw_sql =
+        "-- 查询华东大区数据\n"
+        "select \"select\", 'select from where', -1, count(*) from sales where amount between 10 and 20 and region = '华东' /* 嵌套 /* 注释 */ 保留 */ order by amount desc;";
+    std::string fmt1 = compiler->format_sql(raw_sql);
+    AURRY_EXPECT_TRUE(contains(fmt1, "-- 查询华东大区数据"));
+    AURRY_EXPECT_TRUE(contains(fmt1, "SELECT \"select\""));
+    AURRY_EXPECT_TRUE(contains(fmt1, "'select from where'"));
+    AURRY_EXPECT_TRUE(contains(fmt1, "-1"));
+    AURRY_EXPECT_TRUE(contains(fmt1, "COUNT(*)"));
+    AURRY_EXPECT_TRUE(contains(fmt1, "BETWEEN 10 AND 20"));
+    AURRY_EXPECT_TRUE(contains(fmt1, "\n    AND region = '华东'"));
+    AURRY_EXPECT_TRUE(contains(fmt1, "/* 嵌套 /* 注释 */ 保留 */"));
+    AURRY_EXPECT_TRUE(contains(fmt1, "ORDER BY amount DESC;"));
+    // 幂等性校验
+    std::string fmt2 = compiler->format_sql(fmt1);
+    AURRY_EXPECT_EQ(fmt1, fmt2);
+
+    // 12.2 多语句切分（忽略引号/美元引号/注释内分号与空语句）
+    std::string multi =
+        " ; \n"
+        "-- 第一条\n"
+        "SELECT 'a;b' AS s1, \"c;d\" AS s2;\n"
+        "/* 含分号 ; 注释 */;\n"
+        "SELECT $$x;y$$ AS s3, $tag$m;n$tag$ AS s4;\n"
+        "-- 末尾纯注释不应产生空语句";
+    auto spans = SqlFormatter::split_statements_detailed(multi);
+    AURRY_EXPECT_EQ(spans.size(), size_t{2});
+    AURRY_EXPECT_TRUE(contains(spans[0].sql, "'a;b'"));
+    AURRY_EXPECT_EQ(spans[0].start_line, size_t{2});
+    AURRY_EXPECT_EQ(spans[0].end_line, size_t{3});
+    AURRY_EXPECT_TRUE(contains(spans[1].sql, "$$x;y$$"));
+    AURRY_EXPECT_TRUE(contains(spans[1].sql, "$tag$m;n$tag$"));
+    AURRY_EXPECT_EQ(spans[1].start_line, size_t{5});
+    AURRY_EXPECT_EQ(multi.substr(spans[1].start_offset, spans[1].end_offset - spans[1].start_offset),
+                    spans[1].sql);
+
+    // 12.3 $var 参数安全替换与提取
+    std::string param_sql =
+        "-- 注释中 $ignored\n"
+        "SELECT '$not_param', \"$also_not\", $$ $dollar_ignored $$, *\n"
+        "FROM $tbl\n"
+        "WHERE region = $region AND amount >= $min_amt AND dt >= $start_dt AND active = $flag AND $extra_cond";
+    auto extracted = SqlFormatter::extract_param_names(param_sql);
+    AURRY_EXPECT_EQ(extracted.size(), size_t{6});
+    AURRY_EXPECT_EQ(extracted[0], std::string("tbl"));
+    AURRY_EXPECT_EQ(extracted[1], std::string("region"));
+
+    std::vector<SqlParamDef> params = {
+        {"tbl", "ident", "销售\"表"},
+        {"region", "text", "O'Brien"},
+        {"min_amt", "number", "100.5"},
+        {"start_dt", "date", "2025-01-01"},
+        {"flag", "bool", "true"},
+        {"extra_cond", "raw", "status <> '删除'"},
+    };
+    auto sub = compiler->substitute_params(param_sql, params);
+    AURRY_EXPECT_TRUE(sub.has_value());
+    AURRY_EXPECT_TRUE(contains(*sub, "-- 注释中 $ignored"));
+    AURRY_EXPECT_TRUE(contains(*sub, "'$not_param'"));
+    AURRY_EXPECT_TRUE(contains(*sub, "\"$also_not\""));
+    AURRY_EXPECT_TRUE(contains(*sub, "$$ $dollar_ignored $$"));
+    AURRY_EXPECT_TRUE(contains(*sub, "FROM \"销售\"\"表\""));
+    AURRY_EXPECT_TRUE(contains(*sub, "region = 'O''Brien'"));
+    AURRY_EXPECT_TRUE(contains(*sub, "amount >= 100.5"));
+    AURRY_EXPECT_TRUE(contains(*sub, "dt >= DATE '2025-01-01'"));
+    AURRY_EXPECT_TRUE(contains(*sub, "active = TRUE"));
+    AURRY_EXPECT_TRUE(contains(*sub, "status <> '删除'"));
+
+    // 缺失参数报中文错误
+    auto sub_missing = compiler->substitute_params("SELECT * FROM t WHERE a = $missing_var", {});
+    AURRY_EXPECT_FALSE(sub_missing.has_value());
+    AURRY_EXPECT_TRUE(contains(sub_missing.error().message, "缺少 SQL 参数定义"));
+    AURRY_EXPECT_TRUE(contains(sub_missing.error().message, "$missing_var"));
+
+    // 数值参数防 SQL 注入拦截
+    auto sub_inj = compiler->substitute_params(
+        "SELECT * FROM t WHERE x = $n", {{"n", "number", "1 OR 1=1"}});
+    AURRY_EXPECT_FALSE(sub_inj.has_value());
+    AURRY_EXPECT_TRUE(contains(sub_inj.error().message, "格式无效"));
+
+    // 12.4 智能补全上下文分析
+    {
+        std::string s = "SELECT * FROM ord";
+        auto ctx = SqlFormatter::analyze_completion_context(s, s.size());
+        AURRY_EXPECT_EQ(static_cast<uint8_t>(ctx.kind), static_cast<uint8_t>(CompletionKind::TableOrView));
+        AURRY_EXPECT_EQ(ctx.prefix, std::string("ord"));
+        AURRY_EXPECT_EQ(ctx.replace_start, size_t{14});
+    }
+    {
+        std::string s = "SELECT o.am FROM orders AS o JOIN regions r ON o.rid = r.id";
+        auto ctx = SqlFormatter::analyze_completion_context(s, 11); // 光标位于 "o.am" 末尾
+        AURRY_EXPECT_EQ(static_cast<uint8_t>(ctx.kind), static_cast<uint8_t>(CompletionKind::ColumnOfTable));
+        AURRY_EXPECT_EQ(ctx.qualifier_alias, std::string("o"));
+        AURRY_EXPECT_EQ(ctx.qualifier_table, std::string("orders"));
+        AURRY_EXPECT_EQ(ctx.prefix, std::string("am"));
+    }
+    {
+        std::string s = "SELECT 'hello world' FROM t";
+        auto ctx = SqlFormatter::analyze_completion_context(s, 12); // 光标位于字符串内部
+        AURRY_EXPECT_TRUE(ctx.inside_string_or_comment);
+    }
+    {
+        std::string s = "SELECT sum";
+        auto ctx = SqlFormatter::analyze_completion_context(s, s.size());
+        AURRY_EXPECT_EQ(static_cast<uint8_t>(ctx.kind),
+                        static_cast<uint8_t>(CompletionKind::KeywordOrFunctionOrColumn));
+        AURRY_EXPECT_EQ(ctx.prefix, std::string("sum"));
+    }
+}
+
+} // namespace
+
+int main() {
+    test_empty_time_travel_and_quoting();
+    test_primitive_column_ops();
+    test_primitive_filter_all_20_ops();
+    test_primitive_compute_window_all_15();
+    test_primitive_aggregate_pivot();
+    test_primitive_join_set_op();
+    test_primitive_dedupe_sample();
+    test_primitive_sort_slice_and_raw_sql();
+    test_drill_compiler();
+    test_diff_compiler();
+    test_pipeline_codec_roundtrip_and_validation();
+    test_sql_formatter_and_lexer();
     return aurry_test_summary("test_pipeline");
 }
