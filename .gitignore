@@ -1,0 +1,16 @@
+# Build outputs & CMake artifacts
+build/
+out/
+.cache/
+compile_commands.json
+CMakeUserPresets.json
+
+# macOS Finder / metadata
+.DS_Store
+._*
+
+# Database & Aurry workspace files
+*.aurrydb
+*.aurrydb.*
+*.duckdb*
+*.wal
