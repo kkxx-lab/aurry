@@ -29,6 +29,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPixmap>
@@ -1450,18 +1451,11 @@ void testHarmonyInvariantsAndShowcase(IQueryEngine* engine,
     auto* viewModeSeg = topBar ? topBar->findChild<AurrySegmentedControl*>() : nullptr;
     auto* cmdPaletteBtn = topBar ? topBar->findChild<QPushButton*>(QStringLiteral("cmdPalettePill"))
                                  : nullptr;
-    QPushButton* importBtn = nullptr;
-    QPushButton* catalogToggleBtn = nullptr;
-    if (topRightZone) {
-        for (auto* b : topRightZone->findChildren<QPushButton*>()) {
-            if (b->text() == QStringLiteral("导入")) {
-                importBtn = b;
-            } else if (b->toolTip().contains(QStringLiteral("数据目录"))) {
-                catalogToggleBtn = b;
-            }
-        }
-    }
+    auto* statusBar = win.findChild<QWidget*>(QStringLiteral("studioStatusBar"));
+    auto* statusMetrics = win.findChild<QLabel*>(QStringLiteral("statusMetricsLabel"));
+
     QLabel* brandLogoLbl = nullptr;
+    QPushButton* workspacePillBtn = nullptr;
     if (topLeftZone) {
         for (auto* l : topLeftZone->findChildren<QLabel*>()) {
             if (!l->pixmap().isNull()) {
@@ -1469,33 +1463,97 @@ void testHarmonyInvariantsAndShowcase(IQueryEngine* engine,
                 break;
             }
         }
+        workspacePillBtn = topLeftZone->findChild<QPushButton*>(QStringLiteral("workspacePillBtn"));
     }
-    auto* statusBar = win.findChild<QWidget*>(QStringLiteral("studioStatusBar"));
-    auto* statusMetrics = win.findChild<QLabel*>(QStringLiteral("statusMetricsLabel"));
+
+    QPushButton* statusCatalogToggleBtn = nullptr;
+    if (statusBar) {
+        for (auto* b : statusBar->findChildren<QPushButton*>()) {
+            if (b->toolTip().contains(QStringLiteral("数据目录"))) {
+                statusCatalogToggleBtn = b;
+                break;
+            }
+        }
+    }
 
     AURRY_EXPECT_TRUE(topBar != nullptr);
     AURRY_EXPECT_TRUE(topLeftZone != nullptr);
+    AURRY_EXPECT_TRUE(topRightZone != nullptr);
     AURRY_EXPECT_TRUE(brandLogoLbl != nullptr);
-    AURRY_EXPECT_TRUE(catalogToggleBtn != nullptr);
-    // v5 D1: 最左上角 BrandMark 绝对主权（位于极左，且严格位于右侧目录切换键左侧）
-    if (brandLogoLbl && catalogToggleBtn) {
-        const int logoX = brandLogoLbl->mapTo(topBar, QPoint(0, 0)).x();
-        const int toggleX = catalogToggleBtn->mapTo(topBar, QPoint(0, 0)).x();
-        AURRY_EXPECT_TRUE(logoX <= 20);
-        AURRY_EXPECT_TRUE(logoX < toggleX);
-    }
+    AURRY_EXPECT_TRUE(workspacePillBtn != nullptr);
     AURRY_EXPECT_TRUE(viewModeSeg != nullptr);
     AURRY_EXPECT_TRUE(cmdPaletteBtn != nullptr);
-    AURRY_EXPECT_TRUE(importBtn != nullptr);
     AURRY_EXPECT_TRUE(statusBar != nullptr);
     AURRY_EXPECT_TRUE(statusMetrics != nullptr);
+    AURRY_EXPECT_TRUE(statusCatalogToggleBtn != nullptr);
+
+    // Search-only topBarRightZone: only cmdPalettePill and zero other buttons or separator widgets
+    if (topRightZone) {
+        const auto rightBtns = topRightZone->findChildren<QPushButton*>();
+        AURRY_EXPECT_EQ(rightBtns.size(), 1);
+        AURRY_EXPECT_TRUE(rightBtns.size() == 1 && rightBtns.front() == cmdPaletteBtn);
+        const auto directChildren = topRightZone->findChildren<QWidget*>(Qt::FindDirectChildrenOnly);
+        AURRY_EXPECT_EQ(directChildren.size(), 1);
+        AURRY_EXPECT_TRUE(directChildren.size() == 1 && directChildren.front() == cmdPaletteBtn);
+    }
+
+    // workspaceMenu contains relocated "导入数据…\t⌘I" action
+    if (workspacePillBtn && workspacePillBtn->menu()) {
+        bool hasImportAction = false;
+        for (QAction* act : workspacePillBtn->menu()->actions()) {
+            if (act && act->text().contains(QStringLiteral("导入数据"))) {
+                hasImportAction = true;
+                break;
+            }
+        }
+        AURRY_EXPECT_TRUE(hasImportAction);
+    }
+
+    // BrandMark top-left sovereignty and cmdPaletteBtn at far top-right
+    if (brandLogoLbl && cmdPaletteBtn) {
+        const int logoX = brandLogoLbl->mapTo(topBar, QPoint(0, 0)).x();
+        const int cmdX = cmdPaletteBtn->mapTo(topBar, QPoint(0, 0)).x();
+        AURRY_EXPECT_TRUE(logoX <= 20);
+        AURRY_EXPECT_TRUE(logoX < cmdX);
+    }
+
+    // Status bar catalog toggle opens/closes catalogPanel on Welcome, SQL Workbench, and Table Diff
+    if (statusCatalogToggleBtn) {
+        AURRY_EXPECT_TRUE(statusCatalogToggleBtn->isCheckable());
+        AURRY_EXPECT_EQ(statusCatalogToggleBtn->width(), 20);
+        AURRY_EXPECT_EQ(statusCatalogToggleBtn->height(), 20);
+        AURRY_EXPECT_FALSE(win.isCatalogVisible());
+        AURRY_EXPECT_FALSE(statusCatalogToggleBtn->isChecked());
+
+        statusCatalogToggleBtn->click();
+        pumpEventsMs(80);
+        AURRY_EXPECT_TRUE(win.isCatalogVisible());
+        AURRY_EXPECT_TRUE(statusCatalogToggleBtn->isChecked());
+
+        statusCatalogToggleBtn->click();
+        pumpEventsMs(80);
+        AURRY_EXPECT_FALSE(win.isCatalogVisible());
+        AURRY_EXPECT_FALSE(statusCatalogToggleBtn->isChecked());
+
+        win.switchViewMode(2);
+        pumpEventsMs(80);
+        AURRY_EXPECT_FALSE(win.isCatalogVisible());
+        statusCatalogToggleBtn->click();
+        pumpEventsMs(80);
+        AURRY_EXPECT_TRUE(win.isCatalogVisible());
+        AURRY_EXPECT_TRUE(statusCatalogToggleBtn->isChecked());
+        statusCatalogToggleBtn->click();
+        pumpEventsMs(80);
+        AURRY_EXPECT_FALSE(win.isCatalogVisible());
+        win.switchViewMode(0);
+        pumpEventsMs(80);
+    }
 
     auto verifyTopBarSymmetryAcrossModes = [&](int w, int h) {
         win.resize(w, h);
         win.switchViewMode(0);
         pumpEventsMs(120);
         const int baseCmdX = cmdPaletteBtn->mapTo(topBar, QPoint(0, 0)).x();
-        const int baseImpX = importBtn->mapTo(topBar, QPoint(0, 0)).x();
         for (int mode : {0, 1, 2, 0}) {
             win.switchViewMode(mode);
             pumpEventsMs(100);
@@ -1503,7 +1561,6 @@ void testHarmonyInvariantsAndShowcase(IQueryEngine* engine,
             const int barCenter = topBar->width() / 2;
             AURRY_EXPECT_TRUE(std::abs(segCenter - barCenter) <= 2);
             AURRY_EXPECT_EQ(cmdPaletteBtn->mapTo(topBar, QPoint(0, 0)).x(), baseCmdX);
-            AURRY_EXPECT_EQ(importBtn->mapTo(topBar, QPoint(0, 0)).x(), baseImpX);
         }
     };
 
@@ -1587,13 +1644,62 @@ void testHarmonyInvariantsAndShowcase(IQueryEngine* engine,
     AURRY_EXPECT_TRUE(std::abs(bottomYInWin(catHdr) - 91) <= 1);
     AURRY_EXPECT_TRUE(std::abs(bottomYInWin(ribbon) - 91) <= 1);
 
+    // Relocated catalogHeaderBar import (+) button
+    QPushButton* catImportBtn = nullptr;
+    if (catHdr) {
+        for (auto* b : catHdr->findChildren<QPushButton*>()) {
+            if (b->toolTip().contains(QStringLiteral("导入"))) {
+                catImportBtn = b;
+                break;
+            }
+        }
+    }
+    AURRY_EXPECT_TRUE(catImportBtn != nullptr);
+    if (catImportBtn) {
+        AURRY_EXPECT_EQ(catImportBtn->width(), 24);
+        AURRY_EXPECT_EQ(catImportBtn->height(), 24);
+    }
+
+    // Relocated PipelineRibbon inspector toggle button syncs with PipelinePanel & setInspectorVisible
+    QPushButton* ribbonInspectorBtn = nullptr;
+    if (ribbon) {
+        for (auto* b : ribbon->findChildren<QPushButton*>()) {
+            if (b->toolTip().contains(QStringLiteral("右侧检查器"))) {
+                ribbonInspectorBtn = b;
+                break;
+            }
+        }
+    }
+    AURRY_EXPECT_TRUE(ribbonInspectorBtn != nullptr);
+    if (ribbonInspectorBtn) {
+        AURRY_EXPECT_TRUE(ribbonInspectorBtn->isCheckable());
+        AURRY_EXPECT_FALSE(win.isInspectorVisible());
+        AURRY_EXPECT_FALSE(ribbonInspectorBtn->isChecked());
+
+        ribbonInspectorBtn->click();
+        pumpEventsMs(120);
+        AURRY_EXPECT_TRUE(win.isInspectorVisible());
+        AURRY_EXPECT_TRUE(ribbonInspectorBtn->isChecked());
+
+        ribbonInspectorBtn->click();
+        pumpEventsMs(100);
+        AURRY_EXPECT_FALSE(win.isInspectorVisible());
+        AURRY_EXPECT_FALSE(ribbonInspectorBtn->isChecked());
+    }
+
     win.setInspectorVisible(true);
     pumpEventsMs(140);
+    if (ribbonInspectorBtn) {
+        AURRY_EXPECT_TRUE(ribbonInspectorBtn->isChecked());
+    }
     auto* inspHdr = win.findChild<QWidget*>(QStringLiteral("inspectorTabHeader"));
     AURRY_EXPECT_TRUE(inspHdr != nullptr && inspHdr->isVisible());
     AURRY_EXPECT_TRUE(std::abs(bottomYInWin(inspHdr) - 91) <= 1);
     win.setInspectorVisible(false);
     pumpEventsMs(80);
+    if (ribbonInspectorBtn) {
+        AURRY_EXPECT_FALSE(ribbonInspectorBtn->isChecked());
+    }
 
     win.openStepEditorDrawer(StepKind::Filter, 0);
     pumpEventsMs(180);
