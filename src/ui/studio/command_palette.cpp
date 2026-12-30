@@ -6,14 +6,17 @@
 #include "ui/theme/aurry_icons.hpp"
 #include "ui/theme/theme_manager.hpp"
 
+#include <QApplication>
 #include <QEvent>
 #include <QFontMetrics>
 #include <QHBoxLayout>
+#include <QHideEvent>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QListWidgetItem>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QSignalBlocker>
@@ -295,21 +298,16 @@ public:
 } // namespace
 
 CommandPalette::CommandPalette(QWidget* parent)
-    : AurryDialogSheet(parent, /*dismissOnOutsideClick=*/true) {
-    setWindowTitle(QStringLiteral("命令面板"));
+    : QWidget(parent) {
     setObjectName(QStringLiteral("aurryCommandPalette"));
-    setModal(true);
-    setTopOffsetRatio(0.14);
+    setAttribute(Qt::WA_StyledBackground, false);
+    setAttribute(Qt::WA_TranslucentBackground, true);
 
-    // 620px Concentric 12px Heavy-Stock Floating Sheet + 14px shadow gutter on each side = 648px
-    // Exact height: 28 gutter + 50 search + 34 pill-scope + 8 list padding + 7 * 46 rows + 30 footer = 472px (zero sliced bottom row!)
-    setFixedWidth(648);
-    setMinimumHeight(472);
-    setMaximumHeight(472);
-    resize(648, 472);
+    // 560px Concentric 12px Inline Anchored Dropdown + 12px soft shadow gutter = 584px
+    resize(584, 464);
 
     auto* outer = new QVBoxLayout(this);
-    outer->setContentsMargins(14, 14, 14, 14);
+    outer->setContentsMargins(12, 12, 12, 12);
     outer->setSpacing(0);
 
     // 50px Search Bar (16px monochrome Search + 15px crisp borderless input + 11px mono ESC)
@@ -416,15 +414,16 @@ CommandPalette::CommandPalette(QWidget* parent)
     applyTheme();
 }
 
-CommandPalette::~CommandPalette() = default;
+CommandPalette::~CommandPalette() {
+    removeDismissFilters();
+}
 
-void CommandPalette::paintEvent(QPaintEvent* event) {
-    AurryDialogSheet::paintEvent(event);
-
+void CommandPalette::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
 
-    const QRectF cardRect = QRectF(rect()).adjusted(14.0, 14.0, -14.0, -14.0);
+    const QRectF cardRect = QRectF(rect()).adjusted(12.0, 12.0, -12.0, -12.0);
+    paintFloatingSheet(p, cardRect, 12.0, true, false);
 
     // Subtle bg_subtle rounded bottom strip for the 30px quiet footer inside 12px cardRect
     const auto& pal = ThemeManager::instance().palette();
@@ -450,6 +449,11 @@ void CommandPalette::paintEvent(QPaintEvent* event) {
     }
 }
 
+void CommandPalette::hideEvent(QHideEvent* event) {
+    removeDismissFilters();
+    QWidget::hideEvent(event);
+}
+
 void CommandPalette::setCommands(std::vector<PaletteCommand> commands) {
     commands_ = std::move(commands);
     rebuildList(searchEdit_->text());
@@ -471,12 +475,95 @@ QString CommandPalette::activeScopeFilter() const {
 }
 
 void CommandPalette::openPalette() {
+    openAnchoredTo(anchor_, hostWindow_ ? hostWindow_.data() : parentWidget());
+}
+
+void CommandPalette::openAnchoredTo(QWidget* anchor, QWidget* hostWindow) {
+    if (anchor) anchor_ = anchor;
+    if (hostWindow) {
+        hostWindow_ = hostWindow;
+    } else if (parentWidget()) {
+        hostWindow_ = parentWidget();
+    }
+    if (hostWindow_ && parentWidget() != hostWindow_) {
+        setParent(hostWindow_);
+    }
+
+    if (QWidget* fw = QApplication::focusWidget();
+        fw && fw != this && !isAncestorOf(fw)) {
+        previousFocus_ = fw;
+    }
+
     setScopeFilter({});
     searchEdit_->clear();
     rebuildList({});
-    positionOverParent();
-    searchEdit_->setFocus();
-    exec();
+    repositionToAnchor();
+    installDismissFilters();
+    show();
+    raise();
+    searchEdit_->setFocus(Qt::ShortcutFocusReason);
+}
+
+void CommandPalette::closePalette() {
+    removeDismissFilters();
+    const bool wasVisible = isVisible();
+    hide();
+    QPointer<QWidget> prev = previousFocus_;
+    previousFocus_.clear();
+    if (prev && prev->isVisible() && prev->isEnabled()) {
+        prev->setFocus(Qt::OtherFocusReason);
+    }
+    if (wasVisible) {
+        emit dismissed();
+    }
+}
+
+void CommandPalette::repositionToAnchor() {
+    QWidget* host = hostWindow_ ? hostWindow_.data() : parentWidget();
+    if (!host) {
+        resize(584, 464);
+        return;
+    }
+    const QRect hostRect = host->rect();
+    const int panelW = std::clamp(hostRect.width() - 24, 340, 584);
+    int topY = 48;
+    int leftX = hostRect.right() - panelW - 2;
+
+    if (anchor_ && anchor_->isVisible()) {
+        const QPoint anchorBL = anchor_->mapTo(host, QPoint(0, anchor_->height()));
+        const QPoint anchorBR = anchor_->mapTo(host, QPoint(anchor_->width(), anchor_->height()));
+        // Align card right edge (panel right - 12px shadow gutter) to anchor right edge
+        leftX = anchorBR.x() - (panelW - 12);
+        topY = anchorBL.y() - 6; // 6px visual gap between pill bottom and card top (12px gutter - 6px)
+    }
+
+    const int maxAvailH = std::max(280, hostRect.height() - topY - 12);
+    const int panelH = std::min(464, maxAvailH);
+    leftX = std::clamp(leftX, 4, std::max(4, hostRect.width() - panelW - 4));
+    topY = std::clamp(topY, 4, std::max(4, hostRect.height() - panelH - 4));
+    setGeometry(leftX, topY, panelW, panelH);
+}
+
+void CommandPalette::installDismissFilters() {
+    if (filtersInstalled_) return;
+    if (qApp) {
+        qApp->installEventFilter(this);
+    }
+    if (hostWindow_) {
+        hostWindow_->installEventFilter(this);
+    }
+    filtersInstalled_ = true;
+}
+
+void CommandPalette::removeDismissFilters() {
+    if (!filtersInstalled_) return;
+    if (qApp) {
+        qApp->removeEventFilter(this);
+    }
+    if (hostWindow_) {
+        hostWindow_->removeEventFilter(this);
+    }
+    filtersInstalled_ = false;
 }
 
 void CommandPalette::setFilterText(const QString& text) {
@@ -500,8 +587,11 @@ bool CommandPalette::triggerIndex(int row) {
     if (row < 0 || static_cast<size_t>(row) >= filteredIndices_.size()) {
         return false;
     }
-    const auto action = commands_[filteredIndices_[static_cast<size_t>(row)]].action;
-    accept();
+    const auto& cmd = commands_[filteredIndices_[static_cast<size_t>(row)]];
+    const QString cmdId = cmd.id;
+    const auto action = cmd.action;
+    closePalette();
+    emit commandTriggered(cmdId);
     if (action) {
         action();
     }
@@ -528,10 +618,30 @@ void CommandPalette::cycleScope(int delta) {
 }
 
 bool CommandPalette::eventFilter(QObject* watched, QEvent* event) {
-    if (event->type() == QEvent::KeyPress) {
+    if (hostWindow_ && watched == hostWindow_ && event->type() == QEvent::Resize) {
+        if (isVisible()) {
+            repositionToAnchor();
+        }
+        return false;
+    }
+
+    if (isVisible() && event->type() == QEvent::MouseButtonPress) {
+        if (auto* w = qobject_cast<QWidget*>(watched)) {
+            const bool insideSelf = (w == this || isAncestorOf(w));
+            const bool insideAnchor = (anchor_ && (w == anchor_ || anchor_->isAncestorOf(w)));
+            if (!insideSelf && !insideAnchor) {
+                // Non-blocking collapse: let the click pass through so the grid remains interactive!
+                closePalette();
+            }
+        }
+        return false;
+    }
+
+    if (event->type() == QEvent::KeyPress &&
+        (watched == searchEdit_ || watched == listWidget_ || watched == this)) {
         auto* ke = static_cast<QKeyEvent*>(event);
         if (ke->key() == Qt::Key_Escape) {
-            reject();
+            closePalette();
             return true;
         }
         if (ke->key() == Qt::Key_Tab) {
@@ -562,7 +672,7 @@ bool CommandPalette::eventFilter(QObject* watched, QEvent* event) {
             }
         }
     }
-    return AurryDialogSheet::eventFilter(watched, event);
+    return QWidget::eventFilter(watched, event);
 }
 
 void CommandPalette::rebuildList(const QString& query) {
@@ -633,7 +743,7 @@ void CommandPalette::applyTheme() {
     }
 
     QString qss = QStringLiteral(R"(
-QDialog#aurryCommandPalette { background: transparent; border: none; }
+QWidget#aurryCommandPalette { background: transparent; border: none; }
 QWidget#paletteSearchBar { background: transparent; border-bottom: 1px solid %BORDER_HAIRLINE%; }
 QWidget#paletteScopeWrap { background: transparent; }
 QLineEdit#paletteSearch { background: transparent; color: %TEXT_PRIMARY%; border: none; padding: 2px 0px; font-size: 15px; font-weight: 400; }

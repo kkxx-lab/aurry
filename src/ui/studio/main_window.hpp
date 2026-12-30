@@ -61,6 +61,14 @@ public:
     void closeStepEditorDrawer(bool forceDiscard = false);
     [[nodiscard]] bool isStepEditorDrawerOpen() const;
 
+    // 非模态维度层级停靠面板 & 内联/全画布工作流状态查询接口
+    void openHierarchyEditor();
+    void closeHierarchyEditor();
+    [[nodiscard]] bool isHierarchyEditorOpen() const;
+    [[nodiscard]] bool isCommandPaletteOpen() const;
+    [[nodiscard]] bool isImportPageOpen() const;
+    [[nodiscard]] bool isExportPageOpen() const;
+
     bool undoActiveSheet();
     bool redoActiveSheet();
     [[nodiscard]] bool canUndoActiveSheet() const;
@@ -69,6 +77,7 @@ public:
 protected:
     void dragEnterEvent(QDragEnterEvent* event) override;
     void dropEvent(QDropEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
 
 private:

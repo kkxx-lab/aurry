@@ -3,7 +3,6 @@
 #include "ui/theme/aurry_icons.hpp"
 
 #include <QColor>
-#include <QDialog>
 #include <QIcon>
 #include <QPoint>
 #include <QPointer>
@@ -121,7 +120,7 @@ private:
 // 52px typography-first floating sheet header (or 40px compact right-pane drawer header):
 // bare 16px monochrome glyph (ZERO 34x34 tinted icon box!), 16px/14px SemiBold title,
 // 12px muted subtitle (hidden in compact drawer mode), optional trailing widget,
-// 28x28 Qt::NoFocus borderless close button, 1px bottom hairline rule, drag-to-move frameless QDialog.
+// 28x28 Qt::NoFocus borderless close button, 1px bottom hairline rule.
 class AurrySheetHeader : public QWidget {
     Q_OBJECT
 
@@ -496,74 +495,5 @@ void showAnchoredConfirmPopover(QWidget* anchor,
                                 const QString& confirmLabel,
                                 bool destructive,
                                 std::function<void()> onConfirm);
-
-// ============================================================================
-// TIER 4 & 5 — AurryDimScrim, AurryDialogSheet & AurryConfirmSheet
-// ============================================================================
-class AurryDimScrim : public QWidget {
-    Q_OBJECT
-
-public:
-    explicit AurryDimScrim(QWidget* parent = nullptr);
-    [[nodiscard]] QColor scrimColor() const;
-
-protected:
-    void paintEvent(QPaintEvent* event) override;
-};
-
-class AurryDialogSheet : public QDialog {
-    Q_OBJECT
-
-public:
-    explicit AurryDialogSheet(QWidget* parent = nullptr, bool dismissOnOutsideClick = false);
-    ~AurryDialogSheet() override;
-
-    void setDismissOnOutsideClick(bool enabled);
-    void setTopOffsetRatio(qreal ratio); // -1.0 = vertical center (Tier 5); 0.14 = Spotlight (Tier 4)
-    void positionOverParent();           // centers + clamps to QScreen::availableGeometry()
-    void done(int r) override;
-
-protected:
-    void showEvent(QShowEvent* event) override;
-    void hideEvent(QHideEvent* event) override;
-    void paintEvent(QPaintEvent* event) override;
-    void mousePressEvent(QMouseEvent* event) override;
-    bool eventFilter(QObject* watched, QEvent* event) override;
-
-private:
-    void ensureScrim(bool visible);
-
-    QPointer<QWidget> scrim_;
-    QPointer<QWidget> scrimHost_;
-    QPointer<QWidget> previousFocus_;
-    bool dismissOnOutsideClick_ = false;
-    qreal topOffsetRatio_ = -1.0;
-};
-
-// Bespoke Kogei replacement for ANY remaining unanchored QMessageBox::question / critical
-class AurryConfirmSheet final : public AurryDialogSheet {
-    Q_OBJECT
-
-public:
-    enum class Tone : uint8_t { Info = 0, Warning, Destructive };
-
-    AurryConfirmSheet(Tone tone,
-                      const QString& title,
-                      const QString& message,
-                      const QString& confirmLabel,
-                      const QString& cancelLabel = QStringLiteral("取消"),
-                      QWidget* parent = nullptr);
-
-    static bool confirm(QWidget* parent, Tone tone, const QString& title,
-                        const QString& message, const QString& confirmLabel,
-                        const QString& cancelLabel = QStringLiteral("取消"));
-
-protected:
-    void showEvent(QShowEvent* event) override;
-
-private:
-    QPushButton* cancelBtn_ = nullptr;
-    QPushButton* primaryBtn_ = nullptr;
-};
 
 } // namespace aurry::ui

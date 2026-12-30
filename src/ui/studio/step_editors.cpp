@@ -55,43 +55,9 @@ namespace aurry::ui {
 
 namespace {
 
-constexpr int kSheetShadowGutter = 14;
-
-QRect availableScreenRectFor(QWidget* parent) {
-    QScreen* scr = nullptr;
-    if (parent && parent->window() && parent->window()->screen()) {
-        scr = parent->window()->screen();
-    }
-    if (!scr) scr = QGuiApplication::primaryScreen();
-    return scr ? scr->availableGeometry() : QRect(0, 0, 1440, 900);
-}
-
-void sizeStepDialogSheet(AurryDialogSheet* dlg, int cardWidth, int cardHeight, QWidget* parent) {
-    dlg->setObjectName(QStringLiteral("aurryStepSheet"));
-    const QRect avail = availableScreenRectFor(parent);
-    const int maxCardW = std::max(560, avail.width() - 32 - 2 * kSheetShadowGutter);
-    const int maxCardH = std::max(400, avail.height() - 32 - 2 * kSheetShadowGutter);
-    const int w = std::min(cardWidth, maxCardW) + 2 * kSheetShadowGutter;
-    const int h = std::min(cardHeight, maxCardH) + 2 * kSheetShadowGutter;
-    dlg->resize(w, h);
-}
-
-void disableDialogButtonAutoDefault(AurrySheetFooter* footer) {
-    if (!footer) return;
-    if (auto* p = footer->primaryButton()) {
-        p->setDefault(false);
-        p->setAutoDefault(false);
-    }
-    if (auto* c = footer->cancelButton()) {
-        c->setDefault(false);
-        c->setAutoDefault(false);
-    }
-}
-
 QString buildStepEditorQss() {
     const auto& p = ThemeManager::instance().palette();
     QString qss = QStringLiteral(R"(
-QDialog#aurryStepSheet { background: transparent; border: none; }
 QWidget#aurryStepEditor { background: transparent; }
 QWidget#stepBody { background: transparent; }
 QWidget#stepModeStrip { background: transparent; border-bottom: 1px solid %BORDER_HAIRLINE%; }
@@ -200,20 +166,6 @@ QLineEdit* makeCompactStepNameEdit(const QString& initial, QWidget* parent) {
     edit->setFixedHeight(26);
     edit->setFocusPolicy(Qt::ClickFocus);
     return edit;
-}
-
-QWidget* makeHeaderNameTrailing(QLineEdit* nameEdit, QWidget* parent) {
-    auto* host = new QWidget(parent);
-    auto* lay = new QHBoxLayout(host);
-    lay->setContentsMargins(0, 0, 4, 0);
-    lay->setSpacing(8);
-    auto* lbl = new QLabel(QStringLiteral("步骤名"), host);
-    lbl->setProperty("muted", true);
-    lbl->setFont(ThemeManager::instance().captionFont(12));
-    nameEdit->setFixedWidth(180);
-    lay->addWidget(lbl);
-    lay->addWidget(nameEdit);
-    return host;
 }
 
 // Quiet hairline-separated inline step name bar (used in SideDrawer mode; ClickFocus only!)
@@ -2046,6 +1998,10 @@ public:
         }
     }
 
+    void setStep(const PipelineStep& step) override {
+        if (const auto* s = std::get_if<ColumnOpsSpec>(&step.spec)) setSpec(*s);
+    }
+
     void setSpec(const ColumnOpsSpec& spec) {
         initializing_ = true;
         {
@@ -2500,6 +2456,10 @@ public:
         if (treeWidget_) treeWidget_->focusFirstInput();
     }
 
+    void setStep(const PipelineStep& step) override {
+        if (const auto* s = std::get_if<FilterSpec>(&step.spec)) setSpec(*s);
+    }
+
     void setSpec(const FilterSpec& spec) {
         initializing_ = true;
         treeWidget_->setFilterNode(spec.root);
@@ -2508,7 +2468,7 @@ public:
         setDirty(false);
     }
 
-    [[nodiscard]] QString liveSummaryText() const {
+    [[nodiscard]] QString liveSummaryText() const override {
         return summaryLabel_ ? summaryLabel_->text() : QString();
     }
 
@@ -3213,6 +3173,10 @@ public:
         }
     }
 
+    void setStep(const PipelineStep& step) override {
+        if (const auto* s = std::get_if<ComputeWindowSpec>(&step.spec)) setSpec(*s);
+    }
+
     void setSpec(const ComputeWindowSpec& spec) {
         initializing_ = true;
         outerStack_->setCurrentIndex(0);
@@ -3233,7 +3197,7 @@ public:
         setDirty(false);
     }
 
-    [[nodiscard]] QString windowPreviewSql() const {
+    [[nodiscard]] QString windowPreviewSql() const override {
         return winPreviewLabel_ ? winPreviewLabel_->text() : QString();
     }
 
@@ -3897,6 +3861,10 @@ public:
         else if (idx == 2 && unpivotColsList_) unpivotColsList_->setFocus(Qt::OtherFocusReason);
     }
 
+    void setStep(const PipelineStep& step) override {
+        if (const auto* s = std::get_if<AggregatePivotSpec>(&step.spec)) setSpec(*s);
+    }
+
     void setSpec(const AggregatePivotSpec& spec) {
         initializing_ = true;
         outerStack_->setCurrentIndex(0);
@@ -4491,6 +4459,10 @@ public:
         }
     }
 
+    void setStep(const PipelineStep& step) override {
+        if (const auto* s = std::get_if<JoinSetOpSpec>(&step.spec)) setSpec(*s);
+    }
+
     void setSpec(const JoinSetOpSpec& spec) {
         initializing_ = true;
         const int idx = static_cast<int>(spec.mode);
@@ -4522,12 +4494,12 @@ public:
         setDirty(false);
     }
 
-    void triggerPreflightNow() {
+    void triggerPreflightNow() override {
         if (preflightTimer_) preflightTimer_->stop();
         runPreflightAsync();
     }
 
-    [[nodiscard]] QString preflightSummaryText() const {
+    [[nodiscard]] QString preflightSummaryText() const override {
         return preflightGauge_ ? preflightGauge_->summaryText() : QString();
     }
 
@@ -5078,6 +5050,10 @@ public:
         else if (idx == 2 && sampleMethodCombo_) sampleMethodCombo_->setFocus(Qt::OtherFocusReason);
     }
 
+    void setStep(const PipelineStep& step) override {
+        if (const auto* s = std::get_if<DedupeSampleSpec>(&step.spec)) setSpec(*s);
+    }
+
     void setSpec(const DedupeSampleSpec& spec) {
         initializing_ = true;
         const int idx = static_cast<int>(spec.mode);
@@ -5409,6 +5385,10 @@ public:
         if (sortTable_) sortTable_->setFocus(Qt::OtherFocusReason);
     }
 
+    void setStep(const PipelineStep& step) override {
+        if (const auto* s = std::get_if<SortSliceSpec>(&step.spec)) setSpec(*s);
+    }
+
     void setSpec(const SortSliceSpec& spec) {
         initializing_ = true;
         sortTable_->setRowCount(0);
@@ -5688,6 +5668,10 @@ public:
         if (sqlEdit_) sqlEdit_->setFocus(Qt::OtherFocusReason);
     }
 
+    void setStep(const PipelineStep& step) override {
+        if (const auto* s = std::get_if<RawSqlSpec>(&step.spec)) setSpec(*s);
+    }
+
     void setSpec(const RawSqlSpec& spec) {
         initializing_ = true;
         sqlEdit_->setPlainText(studio::toQ(spec.sql));
@@ -5770,309 +5754,6 @@ std::unique_ptr<StepEditorWidget> createStepEditorWidget(StepKind kind,
             return std::make_unique<RawSqlStepEditor>(ctx, existing, layoutMode, parent);
     }
     return nullptr;
-}
-
-// ============================================================================
-// Thin AurryDialogSheet Wrapper Helpers & All 8 XxxStepDialog Classes
-// ============================================================================
-
-namespace {
-
-template <typename EditorT>
-void initStepDialogShell(AurryDialogSheet* dlg,
-                         EditorT* editor,
-                         IconId icon,
-                         int cardW,
-                         int cardH,
-                         AurrySheetHeader*& outHeader,
-                         AurrySheetFooter*& outFooter,
-                         QLineEdit** outHeaderLabelEdit,
-                         QWidget* parent) {
-    dlg->setWindowTitle(editor->headerTitle());
-    sizeStepDialogSheet(dlg, cardW, cardH, parent);
-
-    auto* outer = new QVBoxLayout(dlg);
-    outer->setContentsMargins(kSheetShadowGutter, kSheetShadowGutter,
-                              kSheetShadowGutter, kSheetShadowGutter);
-    outer->setSpacing(0);
-
-    outHeader = new AurrySheetHeader(icon, editor->headerTitle(), editor->headerSubtitle(), dlg);
-    if (outHeaderLabelEdit) {
-        auto* nameEdit = makeCompactStepNameEdit(editor->stepLabelText(), outHeader);
-        *outHeaderLabelEdit = nameEdit;
-        outHeader->setTrailingWidget(makeHeaderNameTrailing(nameEdit, outHeader));
-        QObject::connect(nameEdit, &QLineEdit::textChanged, dlg,
-                         [editor](const QString& txt) { editor->setStepLabelText(txt); });
-    }
-    outer->addWidget(outHeader);
-    outer->addWidget(editor, 1);
-
-    outFooter = new AurrySheetFooter(QStringLiteral("确定并应用"), QStringLiteral("取消"), dlg);
-    outFooter->setStatusText(editor->statusText());
-    disableDialogButtonAutoDefault(outFooter);
-    outer->addWidget(outFooter);
-
-    QObject::connect(outHeader, &AurrySheetHeader::closeRequested, dlg, &QDialog::reject);
-    QObject::connect(outFooter, &AurrySheetFooter::cancelRequested, dlg, &QDialog::reject);
-    QObject::connect(outFooter, &AurrySheetFooter::acceptRequested, dlg, &QDialog::accept);
-    QObject::connect(editor, &StepEditorWidget::submitRequested, dlg, &QDialog::accept);
-    QObject::connect(editor, &StepEditorWidget::statusTextChanged, outFooter,
-                     &AurrySheetFooter::setStatusText);
-
-    dlg->setStyleSheet(buildStepEditorQss());
-}
-
-} // namespace
-
-// (1) ColumnOpsStepDialog
-ColumnOpsStepDialog::ColumnOpsStepDialog(const StepEditorContext& ctx,
-                                         const PipelineStep* existing,
-                                         QWidget* parent)
-    : AurryDialogSheet(parent, /*dismissOnOutsideClick=*/false) {
-    editor_ = new ColumnOpsStepEditor(ctx, existing, EditorLayoutMode::FloatingSheet, this);
-    editor_->setInlineNameVisible(false);
-    initStepDialogShell(this, editor_, IconId::Columns, 840, 560,
-                        sheetHeader_, sheetFooter_, &headerLabelEdit_, parent);
-}
-
-PipelineStep ColumnOpsStepDialog::buildStep() const {
-    return editor_->buildStep();
-}
-
-void ColumnOpsStepDialog::setSpec(const ColumnOpsSpec& spec) {
-    editor_->setSpec(spec);
-}
-
-StepEditorWidget* ColumnOpsStepDialog::editorWidget() const noexcept {
-    return editor_;
-}
-
-// (2) FilterStepDialog
-FilterStepDialog::FilterStepDialog(const StepEditorContext& ctx,
-                                   const PipelineStep* existing,
-                                   QWidget* parent)
-    : AurryDialogSheet(parent, /*dismissOnOutsideClick=*/false) {
-    editor_ = new FilterStepEditor(ctx, existing, EditorLayoutMode::FloatingSheet, this);
-    editor_->setInlineNameVisible(false);
-    initStepDialogShell(this, editor_, IconId::Filter, 880, 468,
-                        sheetHeader_, sheetFooter_, &headerLabelEdit_, parent);
-}
-
-PipelineStep FilterStepDialog::buildStep() const {
-    return editor_->buildStep();
-}
-
-void FilterStepDialog::setSpec(const FilterSpec& spec) {
-    editor_->setSpec(spec);
-}
-
-QString FilterStepDialog::liveSummaryText() const {
-    return editor_->liveSummaryText();
-}
-
-StepEditorWidget* FilterStepDialog::editorWidget() const noexcept {
-    return editor_;
-}
-
-// (3) ComputeWindowStepDialog
-ComputeWindowStepDialog::ComputeWindowStepDialog(const StepEditorContext& ctx,
-                                                 const PipelineStep* existing,
-                                                 QWidget* parent)
-    : AurryDialogSheet(parent, /*dismissOnOutsideClick=*/false) {
-    editor_ = new ComputeWindowStepEditor(ctx, existing, EditorLayoutMode::FloatingSheet, this);
-    initStepDialogShell(this, editor_, IconId::Sigma, 900, 610,
-                        sheetHeader_, sheetFooter_, nullptr, parent);
-}
-
-PipelineStep ComputeWindowStepDialog::buildStep() const {
-    return editor_->buildStep();
-}
-
-void ComputeWindowStepDialog::setSpec(const ComputeWindowSpec& spec) {
-    editor_->setSpec(spec);
-}
-
-QString ComputeWindowStepDialog::windowPreviewSql() const {
-    return editor_->windowPreviewSql();
-}
-
-StepEditorWidget* ComputeWindowStepDialog::editorWidget() const noexcept {
-    return editor_;
-}
-
-// (4) AggregatePivotStepDialog
-AggregatePivotStepDialog::AggregatePivotStepDialog(const StepEditorContext& ctx,
-                                                   const PipelineStep* existing,
-                                                   QWidget* parent)
-    : AurryDialogSheet(parent, /*dismissOnOutsideClick=*/false) {
-    editor_ = new AggregatePivotStepEditor(ctx, existing, EditorLayoutMode::FloatingSheet, this);
-    initStepDialogShell(this, editor_, IconId::GroupPivot, 880, 566,
-                        sheetHeader_, sheetFooter_, nullptr, parent);
-}
-
-PipelineStep AggregatePivotStepDialog::buildStep() const {
-    return editor_->buildStep();
-}
-
-void AggregatePivotStepDialog::setSpec(const AggregatePivotSpec& spec) {
-    editor_->setSpec(spec);
-}
-
-StepEditorWidget* AggregatePivotStepDialog::editorWidget() const noexcept {
-    return editor_;
-}
-
-// (5) JoinSetOpStepDialog
-JoinSetOpStepDialog::JoinSetOpStepDialog(const StepEditorContext& ctx,
-                                         const PipelineStep* existing,
-                                         QWidget* parent)
-    : AurryDialogSheet(parent, /*dismissOnOutsideClick=*/false) {
-    editor_ = new JoinSetOpStepEditor(ctx, existing, EditorLayoutMode::FloatingSheet, this);
-    initStepDialogShell(this, editor_, IconId::LinkJoin, 900, 564,
-                        sheetHeader_, sheetFooter_, nullptr, parent);
-}
-
-JoinSetOpStepDialog::~JoinSetOpStepDialog() = default;
-
-PipelineStep JoinSetOpStepDialog::buildStep() const {
-    return editor_->buildStep();
-}
-
-void JoinSetOpStepDialog::setSpec(const JoinSetOpSpec& spec) {
-    editor_->setSpec(spec);
-}
-
-void JoinSetOpStepDialog::triggerPreflightNow() {
-    editor_->triggerPreflightNow();
-}
-
-QString JoinSetOpStepDialog::preflightSummaryText() const {
-    return editor_->preflightSummaryText();
-}
-
-StepEditorWidget* JoinSetOpStepDialog::editorWidget() const noexcept {
-    return editor_;
-}
-
-// (6) DedupeSampleStepDialog
-DedupeSampleStepDialog::DedupeSampleStepDialog(const StepEditorContext& ctx,
-                                               const PipelineStep* existing,
-                                               QWidget* parent)
-    : AurryDialogSheet(parent, /*dismissOnOutsideClick=*/false) {
-    editor_ = new DedupeSampleStepEditor(ctx, existing, EditorLayoutMode::FloatingSheet, this);
-    initStepDialogShell(this, editor_, IconId::Sparkles, 840, 536,
-                        sheetHeader_, sheetFooter_, nullptr, parent);
-}
-
-PipelineStep DedupeSampleStepDialog::buildStep() const {
-    return editor_->buildStep();
-}
-
-void DedupeSampleStepDialog::setSpec(const DedupeSampleSpec& spec) {
-    editor_->setSpec(spec);
-}
-
-StepEditorWidget* DedupeSampleStepDialog::editorWidget() const noexcept {
-    return editor_;
-}
-
-// (7) SortSliceStepDialog
-SortSliceStepDialog::SortSliceStepDialog(const StepEditorContext& ctx,
-                                         const PipelineStep* existing,
-                                         QWidget* parent)
-    : AurryDialogSheet(parent, /*dismissOnOutsideClick=*/false) {
-    editor_ = new SortSliceStepEditor(ctx, existing, EditorLayoutMode::FloatingSheet, this);
-    editor_->setInlineNameVisible(false);
-    initStepDialogShell(this, editor_, IconId::Sort, 760, 496,
-                        sheetHeader_, sheetFooter_, &headerLabelEdit_, parent);
-}
-
-PipelineStep SortSliceStepDialog::buildStep() const {
-    return editor_->buildStep();
-}
-
-void SortSliceStepDialog::setSpec(const SortSliceSpec& spec) {
-    editor_->setSpec(spec);
-}
-
-StepEditorWidget* SortSliceStepDialog::editorWidget() const noexcept {
-    return editor_;
-}
-
-// (8) RawSqlStepDialog
-RawSqlStepDialog::RawSqlStepDialog(const StepEditorContext& ctx,
-                                   const PipelineStep* existing,
-                                   QWidget* parent)
-    : AurryDialogSheet(parent, /*dismissOnOutsideClick=*/false) {
-    editor_ = new RawSqlStepEditor(ctx, existing, EditorLayoutMode::FloatingSheet, this);
-    editor_->setInlineNameVisible(false);
-    initStepDialogShell(this, editor_, IconId::Code, 780, 500,
-                        sheetHeader_, sheetFooter_, &headerLabelEdit_, parent);
-}
-
-PipelineStep RawSqlStepDialog::buildStep() const {
-    return editor_->buildStep();
-}
-
-void RawSqlStepDialog::setSpec(const RawSqlSpec& spec) {
-    editor_->setSpec(spec);
-}
-
-StepEditorWidget* RawSqlStepDialog::editorWidget() const noexcept {
-    return editor_;
-}
-
-// ============================================================================
-// editStepDialog 统一调度入口
-// ============================================================================
-
-std::optional<PipelineStep> editStepDialog(StepKind kind,
-                                           const PipelineStep* existing,
-                                           const StepEditorContext& ctx,
-                                           QWidget* parent) {
-    switch (kind) {
-        case StepKind::ColumnOps: {
-            ColumnOpsStepDialog dlg(ctx, existing, parent);
-            return dlg.exec() == QDialog::Accepted ? std::make_optional(dlg.buildStep())
-                                                   : std::nullopt;
-        }
-        case StepKind::Filter: {
-            FilterStepDialog dlg(ctx, existing, parent);
-            return dlg.exec() == QDialog::Accepted ? std::make_optional(dlg.buildStep())
-                                                   : std::nullopt;
-        }
-        case StepKind::ComputeWindow: {
-            ComputeWindowStepDialog dlg(ctx, existing, parent);
-            return dlg.exec() == QDialog::Accepted ? std::make_optional(dlg.buildStep())
-                                                   : std::nullopt;
-        }
-        case StepKind::AggregatePivot: {
-            AggregatePivotStepDialog dlg(ctx, existing, parent);
-            return dlg.exec() == QDialog::Accepted ? std::make_optional(dlg.buildStep())
-                                                   : std::nullopt;
-        }
-        case StepKind::JoinSetOp: {
-            JoinSetOpStepDialog dlg(ctx, existing, parent);
-            return dlg.exec() == QDialog::Accepted ? std::make_optional(dlg.buildStep())
-                                                   : std::nullopt;
-        }
-        case StepKind::DedupeSample: {
-            DedupeSampleStepDialog dlg(ctx, existing, parent);
-            return dlg.exec() == QDialog::Accepted ? std::make_optional(dlg.buildStep())
-                                                   : std::nullopt;
-        }
-        case StepKind::SortSlice: {
-            SortSliceStepDialog dlg(ctx, existing, parent);
-            return dlg.exec() == QDialog::Accepted ? std::make_optional(dlg.buildStep())
-                                                   : std::nullopt;
-        }
-        case StepKind::RawSql: {
-            RawSqlStepDialog dlg(ctx, existing, parent);
-            return dlg.exec() == QDialog::Accepted ? std::make_optional(dlg.buildStep())
-                                                   : std::nullopt;
-        }
-    }
-    return std::nullopt;
 }
 
 } // namespace aurry::ui
