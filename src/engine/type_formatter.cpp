@@ -5,9 +5,14 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <string>
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
 
 namespace aurry::engine_internal {
 namespace {
@@ -187,10 +192,30 @@ std::optional<double> parse_double_c_locale(std::string_view sv) noexcept {
         }
     }
     double v = 0.0;
+#if defined(_LIBCPP_VERSION) && _LIBCPP_VERSION < 200000
+    for (char ch : sv) {
+        if (!((ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '+' ||
+              ch == 'e' || ch == 'E')) {
+            return std::nullopt;
+        }
+    }
+    std::string tmp(sv);
+    errno = 0;
+    char* end = nullptr;
+#if defined(__APPLE__)
+    v = ::strtod_l(tmp.c_str(), &end, nullptr);
+#else
+    v = std::strtod(tmp.c_str(), &end);
+#endif
+    if (errno == ERANGE || end != tmp.c_str() + tmp.size() || !std::isfinite(v)) {
+        return std::nullopt;
+    }
+#else
     auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
     if (ec != std::errc{} || ptr != sv.data() + sv.size() || !std::isfinite(v)) {
         return std::nullopt;
     }
+#endif
     return v;
 }
 

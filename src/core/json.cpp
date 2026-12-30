@@ -1,8 +1,13 @@
 #include "core/json.hpp"
 
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
 
 namespace aurry {
 namespace {
@@ -200,10 +205,24 @@ private:
             }
         }
         double dv = 0.0;
+#if defined(_LIBCPP_VERSION) && _LIBCPP_VERSION < 200000
+        std::string tmp(token);
+        errno = 0;
+        char* end = nullptr;
+#if defined(__APPLE__)
+        dv = ::strtod_l(tmp.c_str(), &end, nullptr);
+#else
+        dv = std::strtod(tmp.c_str(), &end);
+#endif
+        if (errno == ERANGE || end != tmp.c_str() + tmp.size() || !std::isfinite(dv)) {
+            return Error::make(ErrorCode::ParseError, "JSON 浮点数解析失败");
+        }
+#else
         auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), dv);
         if (ec != std::errc{} || ptr != token.data() + token.size() || !std::isfinite(dv)) {
             return Error::make(ErrorCode::ParseError, "JSON 浮点数解析失败");
         }
+#endif
         return Json(dv);
     }
 

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -157,16 +158,22 @@ public:
 
     // 列画像、关联预检与执行计划分析
     virtual Result<std::vector<ColumnBriefProfile>> profile_columns_brief(
-        std::string_view sql, int32_t max_columns = 64) = 0;
+        std::string_view sql,
+        int32_t max_columns = 64,
+        std::optional<int64_t> known_total_rows = std::nullopt) = 0;
     virtual Result<std::vector<ColumnBriefProfile>> profile_columns_brief_subset(
         std::string_view sql,
         const std::vector<int32_t>& column_indices,
-        int32_t max_columns = 64) {
+        int32_t max_columns = 64,
+        std::optional<int64_t> known_total_rows = std::nullopt) {
         (void)column_indices;
-        return profile_columns_brief(sql, max_columns);
+        return profile_columns_brief(sql, max_columns, known_total_rows);
     }
     virtual Result<ColumnFullProfile> profile_column_full(
-        std::string_view sql, std::string_view column_name, int32_t top_n = 20) = 0;
+        std::string_view sql,
+        std::string_view column_name,
+        int32_t top_n = 20,
+        std::optional<int64_t> known_total_rows = std::nullopt) = 0;
     virtual Result<JoinPreflightReport> analyze_join(
         std::string_view left_sql, std::string_view right_relation,
         const std::vector<JoinKeyPair>& keys,
@@ -216,10 +223,11 @@ public:
         std::vector<int32_t> priority_columns,
         int32_t max_columns,
         std::function<void(std::vector<ColumnBriefProfile>, bool is_final)> on_batch,
-        std::function<void(Error)> on_error = nullptr) {
+        std::function<void(Error)> on_error = nullptr,
+        std::optional<int64_t> known_total_rows = std::nullopt) {
         (void)group_key;
         (void)priority_columns;
-        auto res = profile_columns_brief(sql, max_columns);
+        auto res = profile_columns_brief(sql, max_columns, known_total_rows);
         if (res.has_value()) {
             if (on_batch) on_batch(std::move(res.value()), true);
         } else if (on_error) {
@@ -233,9 +241,10 @@ public:
         std::string sql,
         std::string column_name,
         int32_t top_n,
-        std::function<void(Result<ColumnFullProfile>)> on_done) {
+        std::function<void(Result<ColumnFullProfile>)> on_done,
+        std::optional<int64_t> known_total_rows = std::nullopt) {
         (void)group_key;
-        auto res = profile_column_full(sql, column_name, top_n);
+        auto res = profile_column_full(sql, column_name, top_n, known_total_rows);
         if (on_done) on_done(std::move(res));
         return QueryHandle{};
     }

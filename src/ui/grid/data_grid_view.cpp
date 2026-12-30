@@ -1385,6 +1385,10 @@ struct DataGridView::Impl {
         const uint64_t gen = queryGeneration;
         const std::string sqlStd = model->currentSql().toStdString();
         std::vector<int32_t> priorityCols = collectViewportPriorityColumns();
+        std::optional<int64_t> knownTotalRows;
+        if (!model->isTotalRowCountApproximate() && model->totalRowCount() >= 0) {
+            knownTotalRows = model->totalRowCount();
+        }
 
         engine->submit_profile_columns_brief_stream(
             scope->channel("brief"),
@@ -1396,7 +1400,9 @@ struct DataGridView::Impl {
                 [this, gen](std::vector<ColumnBriefProfile>&& batch, bool&&) {
                     if (queryGeneration != gen || externalProfilesSet) return;
                     mergeBriefProfiles(batch);
-                }));
+                }),
+            nullptr,
+            knownTotalRows);
     }
 
     void openColumnProfile(int colIdx) {
@@ -1442,6 +1448,10 @@ struct DataGridView::Impl {
 
         const uint64_t fullGen = scope->nextGen("full");
         engine->cancel_prefix(scope->channel("full"));
+        std::optional<int64_t> knownTotalRows;
+        if (!model->isTotalRowCountApproximate() && model->totalRowCount() >= 0) {
+            knownTotalRows = model->totalRowCount();
+        }
 
         engine->submit_profile_column_full(
             scope->channel("full"),
@@ -1464,7 +1474,8 @@ struct DataGridView::Impl {
                         }
                         emit q->columnProfileFailed(colName, errMsg);
                     }
-                }));
+                }),
+            knownTotalRows);
     }
 
     void openLongText(int row, int col) {
