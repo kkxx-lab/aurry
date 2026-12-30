@@ -412,6 +412,7 @@ CommandPalette::CommandPalette(QWidget* parent)
     });
 
     applyTheme();
+    hide();
 }
 
 CommandPalette::~CommandPalette() {
