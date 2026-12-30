@@ -230,8 +230,8 @@ public:
     }
     Result<int64_t> count_rows(std::string_view) override { return kVirtualRows; }
 
-    Result<std::vector<ColumnBriefProfile>> profile_columns_brief(std::string_view,
-                                                                  int32_t) override {
+    Result<std::vector<ColumnBriefProfile>> profile_columns_brief(
+        std::string_view, int32_t, std::optional<int64_t> = std::nullopt) override {
         std::vector<ColumnBriefProfile> list;
 
         ColumnBriefProfile pId;
@@ -326,8 +326,9 @@ public:
         return list;
     }
 
-    Result<ColumnFullProfile> profile_column_full(std::string_view, std::string_view colName,
-                                                  int32_t) override {
+    Result<ColumnFullProfile> profile_column_full(
+        std::string_view, std::string_view colName, int32_t,
+        std::optional<int64_t> = std::nullopt) override {
         ColumnFullProfile fp;
         fp.column_name = std::string(colName);
         fp.duckdb_type = (colName == "成交金额") ? "DECIMAL(18,2)" : "VARCHAR";

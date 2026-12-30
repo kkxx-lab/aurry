@@ -13,7 +13,16 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
+
+namespace aurry::engine_internal {
+[[nodiscard]] std::vector<HistogramBin> populate_sparse_histogram_map_for_test(
+    const std::vector<std::pair<double, uint64_t>>& map_entries,
+    double min_v,
+    double max_v,
+    int32_t bins_count);
+} // namespace aurry::engine_internal
 
 namespace {
 
@@ -2178,6 +2187,291 @@ void test_ast_sql_classification_and_multistatement_writes(const std::string& tm
     }
 }
 
+// ============================================================================
+// 13. 1M+ 行 CTE/过滤流水线自适应草图 + 行数提示门控 + 折叠极值验证
+// ============================================================================
+void test_adaptive_sketch_on_1m_pipeline() {
+    EngineConfig cfg;
+    cfg.memory_limit = "2GB";
+    cfg.threads = 4;
+    auto engine = create_duckdb_engine(cfg);
+    AURRY_EXPECT_TRUE(engine->open_scratch().has_value());
+
+    AURRY_EXPECT_TRUE(engine->execute_ddl(
+        "CREATE TABLE pipe_src_1m2 AS "
+        "SELECT "
+        "  i::BIGINT AS id, "
+        "  ((i % 100000) * 0.25)::DOUBLE AS amount, "
+        "  'SKU_' || (i % 40000)::VARCHAR AS high_cat, "
+        "  'GRP_' || (i % 5)::VARCHAR AS low_cat "
+        "FROM range(1200000) t(i);"
+    ).has_value());
+
+    const std::string cte_sql =
+        "WITH filtered AS ("
+        "  SELECT id, amount, high_cat, low_cat FROM pipe_src_1m2 WHERE id >= 100000"
+        ") SELECT * FROM filtered";
+
+    // 1. 1.1M 行 CTE 流水线（无行数提示）：自动启用 HLL 与 APPROX_TOP_K
+    const auto t0 = std::chrono::steady_clock::now();
+    auto brief = engine->profile_columns_brief(cte_sql, 16);
+    const double brief_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    AURRY_EXPECT_TRUE(brief.has_value());
+    if (brief.has_value()) {
+        AURRY_EXPECT_EQ(brief->size(), static_cast<size_t>(4));
+        AURRY_EXPECT_TRUE((*brief)[0].is_approximate);
+        AURRY_EXPECT_EQ((*brief)[0].total_count, int64_t{1100000});
+        AURRY_EXPECT_EQ((*brief)[1].bins.size(), static_cast<size_t>(16));
+        int64_t hsum = 0;
+        for (const auto& b : (*brief)[1].bins) hsum += b.count;
+        AURRY_EXPECT_EQ(hsum, int64_t{1100000});
+        AURRY_EXPECT_TRUE((*brief)[2].is_approximate);
+        AURRY_EXPECT_FALSE((*brief)[2].bins.empty());
+        AURRY_EXPECT_FALSE((*brief)[3].bins.empty());
+        std::cout << "[profiler] 1.1M 行 CTE 流水线 Brief 画像: " << brief_ms << " ms\n";
+    }
+
+    // 2. 1.1M 行 CTE 流水线 Full 画像（数值列）：启用 T-Digest + HISTOGRAM
+    const auto t1 = std::chrono::steady_clock::now();
+    auto full_amt = engine->profile_column_full(cte_sql, "amount", 10);
+    const double full_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    AURRY_EXPECT_TRUE(full_amt.has_value());
+    if (full_amt.has_value()) {
+        AURRY_EXPECT_TRUE(full_amt->is_approximate);
+        AURRY_EXPECT_EQ(full_amt->total_count, int64_t{1100000});
+        AURRY_EXPECT_TRUE(full_amt->p05.has_value() && full_amt->p25.has_value() &&
+                          full_amt->median.has_value() && full_amt->p75.has_value() &&
+                          full_amt->p95.has_value());
+        AURRY_EXPECT_TRUE(*full_amt->p05 < *full_amt->p25 && *full_amt->p25 < *full_amt->median &&
+                          *full_amt->median < *full_amt->p75 && *full_amt->p75 < *full_amt->p95);
+        AURRY_EXPECT_EQ(full_amt->histogram.size(), static_cast<size_t>(20));
+        int64_t fsum = 0;
+        for (const auto& b : full_amt->histogram) fsum += b.count;
+        AURRY_EXPECT_EQ(fsum, int64_t{1100000});
+        std::cout << "[profiler] 1.1M 行 CTE 流水线 Full 画像: " << full_ms << " ms\n";
+    }
+
+    // 3. 唯一连续数值列折叠 MAX(q, 3)/MIN(q, 3) 极值验证（零额外 ext_sql 扫描）
+    auto full_id = engine->profile_column_full(
+        "SELECT i::BIGINT AS id FROM range(100) t(i)", "id", 10, int64_t{100});
+    AURRY_EXPECT_TRUE(full_id.has_value());
+    if (full_id.has_value()) {
+        AURRY_EXPECT_FALSE(full_id->is_approximate);
+        AURRY_EXPECT_EQ(full_id->distinct_count, int64_t{100});
+        AURRY_EXPECT_EQ(full_id->top_values.size(), static_cast<size_t>(6));
+        if (full_id->top_values.size() == 6) {
+            AURRY_EXPECT_EQ(full_id->top_values[0].value_text, std::string("99"));
+            AURRY_EXPECT_EQ(full_id->top_values[1].value_text, std::string("98"));
+            AURRY_EXPECT_EQ(full_id->top_values[2].value_text, std::string("97"));
+            AURRY_EXPECT_EQ(full_id->top_values[3].value_text, std::string("0"));
+            AURRY_EXPECT_EQ(full_id->top_values[4].value_text, std::string("1"));
+            AURRY_EXPECT_EQ(full_id->top_values[5].value_text, std::string("2"));
+        }
+    }
+
+    // 4. 已知小行数提示 (<500K) 在非基表 CTE 上保持精确模式；无提示时启用草图
+    const std::string small_cte =
+        "WITH s AS (SELECT i::BIGINT AS id, (i * 1.5)::DOUBLE AS v FROM range(500) t(i)) "
+        "SELECT * FROM s";
+    auto small_exact = engine->profile_columns_brief(small_cte, 8, int64_t{500});
+    AURRY_EXPECT_TRUE(small_exact.has_value());
+    if (small_exact.has_value()) {
+        AURRY_EXPECT_EQ(small_exact->size(), static_cast<size_t>(2));
+        AURRY_EXPECT_FALSE((*small_exact)[0].is_approximate);
+        AURRY_EXPECT_EQ((*small_exact)[0].distinct_count, int64_t{500});
+    }
+    auto small_no_hint = engine->profile_columns_brief(small_cte, 8);
+    AURRY_EXPECT_TRUE(small_no_hint.has_value());
+    if (small_no_hint.has_value()) {
+        AURRY_EXPECT_TRUE((*small_no_hint)[0].is_approximate);
+    }
+}
+
+// ============================================================================
+// 14. 100+ 宽表（混合数值与高基数文本列）分批合并扫描验证
+// ============================================================================
+void test_wide_table_100plus_columns() {
+    EngineConfig cfg;
+    cfg.memory_limit = "2GB";
+    cfg.threads = 4;
+    auto engine = create_duckdb_engine(cfg);
+    AURRY_EXPECT_TRUE(engine->open_scratch().has_value());
+
+    constexpr int kNumPairs = 52; // 104 列（52 数值 + 52 高基数文本）
+    std::string ddl = "CREATE TABLE wide_104_t AS SELECT ";
+    for (int i = 0; i < kNumPairs; ++i) {
+        if (i > 0) ddl += ", ";
+        ddl += "((r + " + std::to_string(i) + ") * 1.25)::DOUBLE AS n_" + std::to_string(i) + ", ";
+        ddl += "'T" + std::to_string(i) + "_' || (r % 900)::VARCHAR AS t_" + std::to_string(i);
+    }
+    ddl += " FROM range(1000) tbl(r);";
+    AURRY_EXPECT_TRUE(engine->execute_ddl(ddl).has_value());
+
+    auto brief = engine->profile_columns_brief("SELECT * FROM wide_104_t", 120);
+    AURRY_EXPECT_TRUE(brief.has_value());
+    if (brief.has_value()) {
+        AURRY_EXPECT_EQ(brief->size(), static_cast<size_t>(kNumPairs * 2));
+        for (size_t idx = 0; idx < brief->size(); ++idx) {
+            const auto& p = (*brief)[idx];
+            AURRY_EXPECT_EQ(p.total_count, int64_t{1000});
+            AURRY_EXPECT_FALSE(p.bins.empty());
+            if (idx % 2 == 0) {
+                AURRY_EXPECT_EQ(p.bins.size(), static_cast<size_t>(16));
+                int64_t sum = 0;
+                for (const auto& b : p.bins) sum += b.count;
+                AURRY_EXPECT_EQ(sum, int64_t{1000});
+            }
+        }
+    }
+
+    // 同步验证流式 2 阶段画像（使用共享 Pass 1 助手）覆盖全部 104 列
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    std::unordered_map<std::string, ColumnBriefProfile> streamed;
+    (void)engine->submit_profile_columns_brief_stream(
+        "wide_stream", "SELECT * FROM wide_104_t", {0, 1, 2, 3}, 120,
+        [&](std::vector<ColumnBriefProfile> batch, bool is_final) {
+            std::lock_guard<std::mutex> lk(mu);
+            for (auto& p : batch) {
+                streamed[p.column_name] = std::move(p);
+            }
+            if (is_final) {
+                done = true;
+                cv.notify_all();
+            }
+        },
+        [&](Error) {
+            std::lock_guard<std::mutex> lk(mu);
+            done = true;
+            cv.notify_all();
+        },
+        int64_t{1000});
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        AURRY_EXPECT_TRUE(cv.wait_for(lk, std::chrono::seconds(10), [&]() { return done; }));
+    }
+    AURRY_EXPECT_EQ(streamed.size(), static_cast<size_t>(kNumPairs * 2));
+    for (const auto& [name, p] : streamed) {
+        (void)name;
+        AURRY_EXPECT_EQ(p.total_count, int64_t{1000});
+        AURRY_EXPECT_FALSE(p.bins.empty());
+    }
+}
+
+// ============================================================================
+// 15. TIME / TIME_TZ / TIME_NS 直方图分箱与标签格式验证
+// ============================================================================
+void test_time_types_histograms() {
+    EngineConfig cfg;
+    auto engine = create_duckdb_engine(cfg);
+    AURRY_EXPECT_TRUE(engine->open_scratch().has_value());
+
+    AURRY_EXPECT_TRUE(engine->execute_ddl(
+        "CREATE TABLE time_types_t AS "
+        "SELECT "
+        "  CASE WHEN i < 24 THEN make_time(i, (i * 2) % 60, (i * 3) % 60) ELSE NULL END AS t_plain, "
+        "  CASE WHEN i < 24 THEN CAST(make_time(i, (i * 2) % 60, (i * 3) % 60)::VARCHAR || '+00' AS TIMETZ) ELSE NULL END AS t_tz, "
+        "  CASE WHEN i < 24 THEN CAST(make_time(i, (i * 2) % 60, (i * 3) % 60) AS TIME_NS) ELSE NULL END AS t_ns "
+        "FROM range(26) tbl(i);"
+    ).has_value());
+
+    auto is_valid_time_edge = [](const std::string& s) -> bool {
+        if (s.size() != 8 || s[2] != ':' || s[5] != ':') return false;
+        for (size_t i : {size_t{0}, size_t{1}, size_t{3}, size_t{4}, size_t{6}, size_t{7}}) {
+            if (s[i] < '0' || s[i] > '9') return false;
+        }
+        const int h = (s[0] - '0') * 10 + (s[1] - '0');
+        const int m = (s[3] - '0') * 10 + (s[4] - '0');
+        const int sec = (s[6] - '0') * 10 + (s[7] - '0');
+        return h >= 0 && h <= 24 && m >= 0 && m <= 59 && sec >= 0 && sec <= 59;
+    };
+
+    auto brief = engine->profile_columns_brief("SELECT * FROM time_types_t", 8);
+    AURRY_EXPECT_TRUE(brief.has_value());
+    if (brief.has_value()) {
+        AURRY_EXPECT_EQ(brief->size(), static_cast<size_t>(3));
+        for (const auto& p : *brief) {
+            AURRY_EXPECT_EQ(p.total_count, int64_t{26});
+            AURRY_EXPECT_EQ(p.null_count, int64_t{2});
+            AURRY_EXPECT_EQ(p.bins.size(), static_cast<size_t>(16));
+            int64_t sum = 0;
+            for (const auto& b : p.bins) {
+                sum += b.count;
+                AURRY_EXPECT_TRUE(is_valid_time_edge(b.min_val));
+                AURRY_EXPECT_TRUE(is_valid_time_edge(b.max_val));
+                AURRY_EXPECT_EQ(b.label, b.min_val + " ~ " + b.max_val);
+            }
+            AURRY_EXPECT_EQ(sum, int64_t{24});
+        }
+    }
+
+    for (const char* col : {"t_plain", "t_tz", "t_ns"}) {
+        auto full = engine->profile_column_full("SELECT * FROM time_types_t", col, 10);
+        AURRY_EXPECT_TRUE(full.has_value());
+        if (full.has_value()) {
+            AURRY_EXPECT_EQ(full->non_null_count, int64_t{24});
+            AURRY_EXPECT_EQ(full->null_count, int64_t{2});
+            AURRY_EXPECT_EQ(full->histogram.size(), static_cast<size_t>(20));
+            int64_t sum = 0;
+            for (const auto& b : full->histogram) {
+                sum += b.count;
+                AURRY_EXPECT_TRUE(is_valid_time_edge(b.min_val));
+                AURRY_EXPECT_TRUE(is_valid_time_edge(b.max_val));
+            }
+            AURRY_EXPECT_EQ(sum, int64_t{24});
+            // 24 个唯一时间值 + 2 个 NULL -> 折叠极值应返回 6 条极值 + 1 条 NULL
+            AURRY_EXPECT_EQ(full->top_values.size(), static_cast<size_t>(7));
+        }
+    }
+}
+
+// ============================================================================
+// 16. populate_histogram_from_map 稀疏直方图 MAP 键索引映射单元测试
+// ============================================================================
+void test_sparse_histogram_map_mapping() {
+    // 1. 直接单元测试：仅包含稀疏键 10.0(bin 0)、60.0(bin 5)、160.0(bin 15)，省略所有中间空桶
+    auto bins = aurry::engine_internal::populate_sparse_histogram_map_for_test(
+        {{10.0, 5}, {60.0, 3}, {160.0, 7}}, 0.0, 160.0, 16);
+    AURRY_EXPECT_EQ(bins.size(), static_cast<size_t>(16));
+    for (size_t i = 0; i < bins.size(); ++i) {
+        if (i == 0) {
+            AURRY_EXPECT_EQ(bins[i].count, int64_t{5});
+        } else if (i == 5) {
+            AURRY_EXPECT_EQ(bins[i].count, int64_t{3});
+        } else if (i == 15) {
+            AURRY_EXPECT_EQ(bins[i].count, int64_t{7});
+        } else {
+            AURRY_EXPECT_EQ(bins[i].count, int64_t{0});
+        }
+    }
+
+    // 2. 端到端稀疏分布 SQL 验证
+    EngineConfig cfg;
+    auto engine = create_duckdb_engine(cfg);
+    AURRY_EXPECT_TRUE(engine->open_scratch().has_value());
+    AURRY_EXPECT_TRUE(engine->execute_ddl(
+        "CREATE TABLE sparse_hist_t (v DOUBLE); "
+        "INSERT INTO sparse_hist_t VALUES (0.0), (1.0), (55.0), (159.0), (160.0);"
+    ).has_value());
+    auto brief = engine->profile_columns_brief("SELECT * FROM sparse_hist_t", 4);
+    AURRY_EXPECT_TRUE(brief.has_value());
+    if (brief.has_value() && !brief->empty()) {
+        const auto& h = (*brief)[0].bins;
+        AURRY_EXPECT_EQ(h.size(), static_cast<size_t>(16));
+        AURRY_EXPECT_EQ(h[0].count, int64_t{2});
+        AURRY_EXPECT_EQ(h[5].count, int64_t{1});
+        AURRY_EXPECT_EQ(h[15].count, int64_t{2});
+        for (size_t i = 0; i < h.size(); ++i) {
+            if (i != 0 && i != 5 && i != 15) {
+                AURRY_EXPECT_EQ(h[i].count, int64_t{0});
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2196,6 +2490,10 @@ int main() {
     test_v5_duckdb_superpowers_track_b(tmp_dir);
     test_memo_pinning_eviction_and_concurrency();
     test_ast_sql_classification_and_multistatement_writes(tmp_dir);
+    test_adaptive_sketch_on_1m_pipeline();
+    test_wide_table_100plus_columns();
+    test_time_types_histograms();
+    test_sparse_histogram_map_mapping();
 
     std::error_code ec;
     fs::remove_all(tmp_dir, ec);
