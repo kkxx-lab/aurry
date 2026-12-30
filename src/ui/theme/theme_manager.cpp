@@ -256,7 +256,7 @@ void AurryCraftStyle::drawPrimitive(PrimitiveElement element, const QStyleOption
         case PE_IndicatorArrowUp:
         case PE_IndicatorArrowLeft:
         case PE_IndicatorArrowRight: {
-            QColor fg = !enabled ? pal.text_faint
+            QColor fg = !enabled ? pal.text_disabled
                                  : (widgetHasPrimaryChrome(widget)
                                         ? pal.primary_fg
                                         : ((hovered || sunken) ? pal.text_primary
@@ -271,7 +271,7 @@ void AurryCraftStyle::drawPrimitive(PrimitiveElement element, const QStyleOption
 
         case PE_IndicatorSpinUp:
         case PE_IndicatorSpinDown: {
-            const QColor fg = !enabled ? pal.text_faint
+            const QColor fg = !enabled ? pal.text_disabled
                                        : ((hovered || sunken) ? pal.text_primary
                                                               : pal.text_secondary);
             drawChevronPath(*painter, QRectF(option->rect), fg,
@@ -283,7 +283,7 @@ void AurryCraftStyle::drawPrimitive(PrimitiveElement element, const QStyleOption
             const auto* hdrOpt = qstyleoption_cast<const QStyleOptionHeader*>(option);
             const bool isUp = hdrOpt && (hdrOpt->sortIndicator == QStyleOptionHeader::SortUp);
             drawChevronPath(*painter, QRectF(option->rect),
-                            enabled ? pal.accent : pal.text_faint, isUp ? 1 : 0, 1.5, 8.0);
+                            enabled ? pal.accent : pal.text_disabled, isUp ? 1 : 0, 1.5, 8.0);
             return;
         }
 
@@ -297,7 +297,7 @@ void AurryCraftStyle::drawPrimitive(PrimitiveElement element, const QStyleOption
             check.lineTo(r.left() + r.width() * 0.84, r.top() + r.height() * 0.24);
             painter->save();
             painter->setRenderHint(QPainter::Antialiasing, true);
-            painter->setPen(QPen(enabled ? pal.accent : pal.text_faint, 1.75, Qt::SolidLine,
+            painter->setPen(QPen(enabled ? pal.accent : pal.text_disabled, 1.75, Qt::SolidLine,
                                  Qt::RoundCap, Qt::RoundJoin));
             painter->setBrush(Qt::NoBrush);
             painter->drawPath(check);
@@ -415,7 +415,7 @@ void AurryCraftStyle::drawComplexControl(ComplexControl control,
         }
 
         const QColor arrowCol =
-            !enabled ? pal.text_faint
+            !enabled ? pal.text_disabled
                      : ((hovered || popupOpen) ? pal.text_primary : pal.text_secondary);
         drawChevronPath(*painter, QRectF(arrowRect), arrowCol, 0, 1.5, 8.6);
         painter->restore();
@@ -474,11 +474,11 @@ void AurryCraftStyle::drawComplexControl(ComplexControl control,
         }
 
         drawChevronPath(*painter, QRectF(upRect).translated(0.0, 0.5),
-                        !upEnabled ? pal.text_faint
+                        !upEnabled ? pal.text_disabled
                                    : (upHover ? pal.text_primary : pal.text_secondary),
                         1, 1.35, 6.8);
         drawChevronPath(*painter, QRectF(dnRect).translated(0.0, -0.5),
-                        !dnEnabled ? pal.text_faint
+                        !dnEnabled ? pal.text_disabled
                                    : (dnHover ? pal.text_primary : pal.text_secondary),
                         0, 1.35, 6.8);
 
@@ -538,15 +538,16 @@ void ThemeManager::applyToApplication(QApplication* app) {
     appPal.setColor(QPalette::Highlight, p.bg_selection);
     appPal.setColor(QPalette::HighlightedText, p.text_primary);
     appPal.setColor(QPalette::PlaceholderText, p.text_muted);
-    appPal.setColor(QPalette::Disabled, QPalette::Text, p.text_faint);
-    appPal.setColor(QPalette::Disabled, QPalette::ButtonText, p.text_faint);
+    appPal.setColor(QPalette::Disabled, QPalette::Text, p.text_disabled);
+    appPal.setColor(QPalette::Disabled, QPalette::ButtonText, p.text_disabled);
     app->setPalette(appPal);
     app->setFont(uiFont(13));
     app->setStyleSheet(buildStylesheet());
 }
 
 const ThemePalette& ThemeManager::palette() const noexcept {
-    // Immutable Financial Times Origami O3 Core Light palette (100% WCAG AA >= 4.5:1 text & semantic contrast)
+    // Immutable Financial Times Origami O3 Core Light palette
+    // Verified WCAG 2.1 AA >= 4.78:1 minimum active text contrast floor (o3-black-60 on o3-wheat)
     static const ThemePalette kO3Palette{
         .bg_canvas = o3::toColor(o3::kPaper),
         .bg_surface = o3::toColor(o3::kWhite),
@@ -579,6 +580,7 @@ const ThemePalette& ThemeManager::palette() const noexcept {
         .grid_line = o3::toColor(o3::kBlack10),
         .specular_top = o3::toColor(o3::kSpecularTop),
         .text_faint = o3::toColor(o3::kBlack60),
+        .text_disabled = o3::toColor(o3::kBlack60),
         .primary_bg = o3::toColor(o3::kSlate),
         .primary_hover = o3::toColor(o3::kBlack90),
         .primary_fg = o3::toColor(o3::kWhite),
@@ -759,7 +761,7 @@ QMenu::item:selected {
     color: %TEXT_PRIMARY%;
 }
 QMenu::item:disabled {
-    color: %TEXT_FAINT%;
+    color: %TEXT_DISABLED%;
 }
 QMenu::separator {
     height: 1px;
@@ -865,7 +867,7 @@ QHeaderView::section:vertical {
     padding: 0px 8px 0px 4px;
     font-family: "JetBrains Mono", "IBM Plex Sans SC", "Inter";
     font-size: 11px;
-    color: %TEXT_FAINT%;
+    color: %TEXT_MUTED%;
     border: none;
     border-right: 1px solid %BORDER_HAIRLINE%;
     border-bottom: 1px solid %GRID_LINE%;
@@ -907,7 +909,7 @@ QPushButton:pressed {
     background-color: %BG_PRESSED%;
 }
 QPushButton:disabled {
-    color: %TEXT_FAINT%;
+    color: %TEXT_DISABLED%;
     background-color: transparent;
 }
 QPushButton:checked {
@@ -931,7 +933,7 @@ QPushButton[variant="outline"]:pressed, QPushButton[variant="secondary"]:pressed
 QPushButton[variant="outline"]:disabled, QPushButton[variant="secondary"]:disabled {
     background-color: %BG_SUBTLE%;
     border-color: %BORDER_HAIRLINE%;
-    color: %TEXT_FAINT%;
+    color: %TEXT_DISABLED%;
 }
 QPushButton[variant="primary"], QPushButton[variant="accent"], QPushButton[accent="true"] {
     background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
@@ -952,7 +954,7 @@ QPushButton[variant="primary"]:pressed, QPushButton[variant="accent"]:pressed, Q
 QPushButton[variant="primary"]:disabled, QPushButton[variant="accent"]:disabled, QPushButton[accent="true"]:disabled {
     background-color: %BG_RECESSED%;
     border-color: %BORDER_HAIRLINE%;
-    color: %TEXT_FAINT%;
+    color: %TEXT_DISABLED%;
 }
 QPushButton[variant="ghost"] {
     background-color: transparent;
@@ -998,7 +1000,7 @@ QPushButton[variant="danger-primary"]:pressed {
 QPushButton[variant="danger-primary"]:disabled {
     background-color: %BG_RECESSED%;
     border-color: %BORDER_HAIRLINE%;
-    color: %TEXT_FAINT%;
+    color: %TEXT_DISABLED%;
 }
 
 /* ==================== Unified 28px Inputs & Editors (7px Concentric · AurryCraftStyle Optical Focus) ==================== */
@@ -1037,7 +1039,7 @@ QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus {
 }
 QLineEdit:disabled, QPlainTextEdit:disabled, QTextEdit:disabled {
     background-color: %BG_SUBTLE%;
-    color: %TEXT_FAINT%;
+    color: %TEXT_DISABLED%;
     border-color: %BORDER_HAIRLINE%;
 }
 QComboBox QAbstractItemView {
@@ -1059,7 +1061,7 @@ QCheckBox, QRadioButton {
     font-size: 13px;
 }
 QCheckBox:disabled, QRadioButton:disabled {
-    color: %TEXT_FAINT%;
+    color: %TEXT_DISABLED%;
 }
 
 /* ==================== 6px Floating Overlay ScrollBars ==================== */
@@ -1172,6 +1174,7 @@ QScrollArea {
     qss.replace(QStringLiteral("%TEXT_SECONDARY%"), p.text_secondary.name());
     qss.replace(QStringLiteral("%TEXT_MUTED%"), p.text_muted.name());
     qss.replace(QStringLiteral("%TEXT_FAINT%"), p.text_faint.name());
+    qss.replace(QStringLiteral("%TEXT_DISABLED%"), p.text_disabled.name());
     qss.replace(QStringLiteral("%ACCENT%"), p.accent.name());
     qss.replace(QStringLiteral("%ACCENT_HOVER%"), p.accent_hover.name());
     qss.replace(QStringLiteral("%ACCENT_SUBTLE%"), p.accent_subtle.name());

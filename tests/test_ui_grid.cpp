@@ -50,6 +50,7 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -61,6 +62,81 @@ namespace {
 
 using namespace aurry;
 using namespace aurry::ui;
+
+constexpr double wcagExp(double x) noexcept {
+    // Pure-arithmetic constexpr exp(x) via range halving + 20-term Taylor series
+    const double y = x / 16.0;
+    double sum = 1.0;
+    double term = 1.0;
+    for (int i = 1; i <= 20; ++i) {
+        term *= y / static_cast<double>(i);
+        sum += term;
+    }
+    for (int i = 0; i < 4; ++i) {
+        sum *= sum;
+    }
+    return sum;
+}
+
+constexpr double wcagLn(double x) noexcept {
+    // Range reduction to [sqrt(0.5), sqrt(2)] using ln(2), then atanh series
+    constexpr double kLn2 = 0.693147180559945309417232121458176568;
+    int k = 0;
+    double m = x;
+    while (m < 0.7071067811865475) {
+        m *= 2.0;
+        --k;
+    }
+    while (m > 1.4142135623730951) {
+        m *= 0.5;
+        ++k;
+    }
+    const double t = (m - 1.0) / (m + 1.0);
+    const double t2 = t * t;
+    double term = t;
+    double sum = 0.0;
+    for (int i = 1; i <= 25; i += 2) {
+        sum += term / static_cast<double>(i);
+        term *= t2;
+    }
+    return 2.0 * sum + static_cast<double>(k) * kLn2;
+}
+
+constexpr double wcagChannelToLinear(uint8_t channel) noexcept {
+    const double c = static_cast<double>(channel) / 255.0;
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return wcagExp(2.4 * wcagLn((c + 0.055) / 1.055));
+}
+
+constexpr double wcagRelativeLuminance(uint8_t r, uint8_t g, uint8_t b) noexcept {
+    return 0.2126 * wcagChannelToLinear(r) +
+           0.7152 * wcagChannelToLinear(g) +
+           0.0722 * wcagChannelToLinear(b);
+}
+
+constexpr double wcagContrastRatio(uint8_t fgR, uint8_t fgG, uint8_t fgB,
+                                   uint8_t bgR, uint8_t bgG, uint8_t bgB) noexcept {
+    const double l1 = wcagRelativeLuminance(fgR, fgG, fgB);
+    const double l2 = wcagRelativeLuminance(bgR, bgG, bgB);
+    const double lighter = (l1 > l2) ? l1 : l2;
+    const double darker = (l1 > l2) ? l2 : l1;
+    return (lighter + 0.05) / (darker + 0.05);
+}
+
+inline double wcagContrastRatio(const QColor& fg, const QColor& bg) noexcept {
+    return wcagContrastRatio(static_cast<uint8_t>(fg.red()),
+                             static_cast<uint8_t>(fg.green()),
+                             static_cast<uint8_t>(fg.blue()),
+                             static_cast<uint8_t>(bg.red()),
+                             static_cast<uint8_t>(bg.green()),
+                             static_cast<uint8_t>(bg.blue()));
+}
+
+static_assert(wcagContrastRatio(0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF) > 20.99);
+static_assert(wcagContrastRatio(0x66, 0x60, 0x5C, 0xFF, 0xFF, 0xFF) > 6.18);
+static_assert(wcagContrastRatio(0x66, 0x60, 0x5C, 0xF2, 0xDF, 0xCE) > 4.77);
 
 bool waitUntil(const std::function<bool()>& pred, int timeoutMs = 4000) {
     QElapsedTimer timer;
@@ -708,6 +784,7 @@ int main(int argc, char* argv[]) {
         AURRY_EXPECT_EQ(p.text_secondary.name().toUpper().toStdString(), std::string("#4D4845"));
         AURRY_EXPECT_EQ(p.text_muted.name().toUpper().toStdString(), std::string("#66605C"));
         AURRY_EXPECT_EQ(p.text_faint.name().toUpper().toStdString(), std::string("#66605C"));
+        AURRY_EXPECT_EQ(p.text_disabled.name().toUpper().toStdString(), std::string("#66605C"));
         AURRY_EXPECT_EQ(p.accent.name().toUpper().toStdString(), std::string("#0D7680"));
         AURRY_EXPECT_EQ(p.accent_hover.name().toUpper().toStdString(), std::string("#0A5E66"));
         AURRY_EXPECT_EQ(p.accent_subtle.name().toUpper().toStdString(), std::string("#E7F5F6"));
@@ -744,6 +821,56 @@ int main(int argc, char* argv[]) {
         AURRY_EXPECT_EQ(p.chart_series[3].name().toUpper().toStdString(), std::string("#990F3D"));
         AURRY_EXPECT_EQ(p.chart_series[4].name().toUpper().toStdString(), std::string("#593380"));
         AURRY_EXPECT_EQ(p.chart_series[5].name().toUpper().toStdString(), std::string("#00994D"));
+
+        // Automated WCAG 2.1 AA contrast contract (>= 4.5:1 text/pill/tooltip, >= 3.0:1 non-text)
+        const QColor lightSurfaces[] = {
+            p.bg_surface,
+            p.bg_canvas,
+            p.bg_subtle,
+            p.bg_recessed,
+            p.bg_hover,
+            p.bg_popover,
+        };
+        const QColor activeTextAndSemanticInks[] = {
+            p.text_primary,
+            p.text_secondary,
+            p.text_muted,
+            p.text_faint,
+            p.semantic_added,
+            p.semantic_changed,
+            p.semantic_removed,
+            p.sql_function,
+        };
+        for (const QColor& fg : activeTextAndSemanticInks) {
+            for (const QColor& bg : lightSurfaces) {
+                AURRY_EXPECT_TRUE(wcagContrastRatio(fg, bg) >= 4.5);
+            }
+        }
+        // Accent ink on canonical light text surfaces and accent tint
+        const QColor accentSurfaces[] = {
+            p.bg_surface,
+            p.bg_canvas,
+            p.bg_subtle,
+            p.bg_popover,
+            p.accent_subtle,
+        };
+        for (const QColor& bg : accentSurfaces) {
+            AURRY_EXPECT_TRUE(wcagContrastRatio(p.accent, bg) >= 4.5);
+            AURRY_EXPECT_TRUE(wcagContrastRatio(p.accent_hover, bg) >= 4.5);
+        }
+        // Pill, tooltip, and CTA token pairs
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.text_muted, p.bg_recessed) >= 4.5); // NULL pill & kbd badge
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.text_muted, p.bg_popover) >= 4.5);  // Header profile tooltip
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.semantic_added, p.semantic_added_bg) >= 4.5);
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.semantic_changed, p.semantic_changed_bg) >= 4.5);
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.semantic_removed, p.semantic_removed_bg) >= 4.5);
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.primary_fg, p.primary_bg) >= 4.5);
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.danger_primary_fg, p.danger_primary_bg) >= 4.5);
+        // Non-text sparkline indicators (>= 3.0:1 WCAG 2.1 non-text contrast)
+        for (const QColor& bg : lightSurfaces) {
+            AURRY_EXPECT_TRUE(wcagContrastRatio(p.sparkline_bar, bg) >= 3.0);
+            AURRY_EXPECT_TRUE(wcagContrastRatio(p.sparkline_bar_hover, bg) >= 3.0);
+        }
     }
 
     // Verify all existing + v3 + 5 new v4 vector icons render crisp 2x HiDPI

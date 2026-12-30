@@ -105,14 +105,10 @@ void drawNullPill(QPainter* painter, const QRect& contentRect, int align,
 
     painter->setRenderHint(QPainter::Antialiasing, true);
     painter->setPen(Qt::NoPen);
-    QColor pillBg = p.text_primary;
-    pillBg.setAlphaF(0.05);
-    painter->setBrush(pillBg);
+    painter->setBrush(p.bg_recessed);
     painter->drawRoundedRect(pillRect, 4.0, 4.0);
 
-    QColor pillFg = p.text_primary;
-    pillFg.setAlphaF(0.48);
-    painter->setPen(pillFg);
+    painter->setPen(p.text_muted);
     painter->drawText(pillRect, Qt::AlignCenter, u"NULL"_s);
 }
 
@@ -1757,7 +1753,7 @@ void GridCellDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
         const QString rawChanged = snap.displayText ? snap.displayText->trimmed() : QString();
         if (snap.isNull || rawChanged.isEmpty()) {
             painter->setFont(uiFont_);
-            painter->setPen(p.text_faint);
+            painter->setPen(p.text_muted);
             painter->drawText(contentRect, Qt::AlignLeft | Qt::AlignVCenter, u"—"_s);
             painter->restore();
             return;
