@@ -66,13 +66,19 @@ public:
 
     // 列画像、关联预检与执行计划
     Result<std::vector<ColumnBriefProfile>> profile_columns_brief(
-        std::string_view sql, int32_t max_columns = 64) override;
+        std::string_view sql,
+        int32_t max_columns = 64,
+        std::optional<int64_t> known_total_rows = std::nullopt) override;
     Result<std::vector<ColumnBriefProfile>> profile_columns_brief_subset(
         std::string_view sql,
         const std::vector<int32_t>& column_indices,
-        int32_t max_columns = 64) override;
+        int32_t max_columns = 64,
+        std::optional<int64_t> known_total_rows = std::nullopt) override;
     Result<ColumnFullProfile> profile_column_full(
-        std::string_view sql, std::string_view column_name, int32_t top_n = 20) override;
+        std::string_view sql,
+        std::string_view column_name,
+        int32_t top_n = 20,
+        std::optional<int64_t> known_total_rows = std::nullopt) override;
     Result<JoinPreflightReport> analyze_join(
         std::string_view left_sql, std::string_view right_relation,
         const std::vector<JoinKeyPair>& keys) override;
@@ -101,14 +107,16 @@ public:
         std::vector<int32_t> priority_columns,
         int32_t max_columns,
         std::function<void(std::vector<ColumnBriefProfile>, bool is_final)> on_batch,
-        std::function<void(Error)> on_error = nullptr) override;
+        std::function<void(Error)> on_error = nullptr,
+        std::optional<int64_t> known_total_rows = std::nullopt) override;
 
     QueryHandle submit_profile_column_full(
         std::string group_key,
         std::string sql,
         std::string column_name,
         int32_t top_n,
-        std::function<void(Result<ColumnFullProfile>)> on_done) override;
+        std::function<void(Result<ColumnFullProfile>)> on_done,
+        std::optional<int64_t> known_total_rows = std::nullopt) override;
 
     QueryHandle submit_analyze_join(
         std::string group_key,
@@ -133,11 +141,18 @@ public:
     // 共享内存目录 __aurry_memo 流水线前缀列式物化缓存
     [[nodiscard]] std::optional<std::string> lookup_prefix_memo(
         std::string_view prefix_sql) const override;
+    [[nodiscard]] std::optional<PrefixMemoPin> pin_prefix_memo(
+        std::string_view prefix_sql) override;
     Result<std::string> ensure_prefix_memo_sync(std::string_view prefix_sql) override;
+    Result<PrefixMemoPin> ensure_prefix_memo_pinned_sync(std::string_view prefix_sql) override;
     QueryHandle submit_ensure_prefix_memo(
         std::string group_key,
         std::string prefix_sql,
         std::function<void(Result<std::string>)> on_done) override;
+    QueryHandle submit_ensure_prefix_memo_pinned(
+        std::string group_key,
+        std::string prefix_sql,
+        std::function<void(Result<PrefixMemoPin>)> on_done) override;
     void clear_prefix_memos() override;
 
     // DuckDB 原生 autocomplete 补全与完整词法表
@@ -175,8 +190,12 @@ private:
     struct MemoEntry {
         uint64_t hash = 0;
         uint64_t epoch = 0;
-        std::string table_name;    // m_<hex16>
-        std::string qualified_ref; // "__aurry_memo"."m_<hex16>"
+        uint64_t seq = 0;
+        std::string prefix_sql;
+        std::string table_name;    // m_<hex16>_<seq>
+        std::string qualified_ref; // "__aurry_memo"."m_<hex16>_<seq>"
+        size_t active_readers = 0;
+        bool retired = false;
     };
 
     void populate_db_config(duckdb::DBConfig& cfg) const;
@@ -184,7 +203,12 @@ private:
     Result<std::string> ensure_prefix_memo_on_connection(
         duckdb::Connection& conn,
         std::string_view prefix_sql,
-        const std::shared_ptr<CancelSlot>& slot);
+        const std::shared_ptr<CancelSlot>& slot,
+        bool pin_result = false);
+    PrefixMemoPin make_memo_pin(std::string qualified_ref);
+    void release_memo_pin(const std::string& qualified_ref);
+    void flush_deferred_memo_drops_locked(duckdb::Connection& conn);
+    void erase_memo_index_locked(uint64_t hash, std::list<MemoEntry>::iterator entry_it);
     void mark_dirty();
     void teardown_locked();
 
@@ -197,13 +221,17 @@ private:
 
     // 严格全局锁序：db_lifecycle_mutex_ -> write_mutex_ / memo_ddl_mutex_ -> memo_mutex_ / info_mutex_
     mutable std::shared_mutex db_lifecycle_mutex_;
-    std::mutex write_mutex_;
+    std::timed_mutex write_mutex_;
     std::mutex memo_ddl_mutex_;
     mutable std::mutex memo_mutex_;
     mutable std::mutex info_mutex_;
 
     std::list<MemoEntry> memo_lru_;
-    std::unordered_map<uint64_t, std::list<MemoEntry>::iterator> memo_index_;
+    std::unordered_multimap<uint64_t, std::list<MemoEntry>::iterator> memo_index_;
+    std::unordered_map<std::string, MemoEntry> retired_memos_;
+    std::vector<std::string> deferred_drop_queue_;
+    std::atomic<uint64_t> memo_seq_{0};
+    std::shared_ptr<int> memo_lifetime_guard_ = std::make_shared<int>(0);
 
     std::unique_ptr<duckdb::DuckDB> db_;
     std::unique_ptr<engine_internal::QueryExecutor> executor_;

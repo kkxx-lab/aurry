@@ -1094,6 +1094,7 @@ struct MainWindow::Impl {
     int64_t drawerBaseRows = -1;
     int drawerBaseCols = 0;
     QString drawerPreviewSql;
+    std::optional<PrefixMemoPin> drawerMemoPin;
     std::string drawerMemoRelation;
     int drawerMemoStepIndex = -1;
     QString drawerMemoPrefixSql;
@@ -1107,6 +1108,7 @@ struct MainWindow::Impl {
         if (livePreviewTimer) livePreviewTimer->stop();
         if (progressPollTimer) progressPollTimer->stop();
         if (livePreviewScope) livePreviewScope->cancelAll();
+        drawerMemoPin.reset();
     }
 
     SheetDef* activeSheet() {
@@ -1630,6 +1632,7 @@ struct MainWindow::Impl {
                 }
             }
         }
+        drawerMemoPin.reset();
         if (stepDrawerHost) {
             stepDrawerHost->setLivePreviewBadgeVisible(false);
         }
@@ -1661,25 +1664,27 @@ struct MainWindow::Impl {
                 prefixComp.has_value() && !prefixComp->sql.empty()) {
                 drawerMemoStepIndex = prevIdx;
                 drawerMemoPrefixSql = studio::toQ(prefixComp->sql);
-                if (auto cachedMemo = engine->lookup_prefix_memo(prefixComp->sql);
-                    cachedMemo.has_value()) {
-                    drawerMemoRelation = *cachedMemo;
+                if (auto cachedPin = engine->pin_prefix_memo(prefixComp->sql);
+                    cachedPin.has_value()) {
+                    drawerMemoRelation = cachedPin->relation();
+                    drawerMemoPin = std::move(*cachedPin);
                 } else if (livePreviewScope) {
                     const uint64_t gen = livePreviewScope->nextGen("memo");
                     const std::string expectedSheetId = sheet->id;
                     const int expectedMemoIdx = prevIdx;
-                    (void)engine->submit_ensure_prefix_memo(
+                    (void)engine->submit_ensure_prefix_memo_pinned(
                         livePreviewScope->channel("memo"),
                         prefixComp->sql,
-                        livePreviewScope->bind<Result<std::string>>(
+                        livePreviewScope->bind<Result<PrefixMemoPin>>(
                             "memo", gen,
-                            [this, expectedSheetId, expectedMemoIdx](Result<std::string> res) {
+                            [this, expectedSheetId, expectedMemoIdx](Result<PrefixMemoPin> res) {
                                 if (!drawerOpen || drawerTargetSheetId != expectedSheetId ||
                                     drawerMemoStepIndex != expectedMemoIdx) {
                                     return;
                                 }
                                 if (res.has_value()) {
-                                    drawerMemoRelation = std::move(res.value());
+                                    drawerMemoRelation = res.value().relation();
+                                    drawerMemoPin = std::move(res.value());
                                 }
                             }));
                 }
@@ -5122,9 +5127,20 @@ void MainWindow::openImportWizard(const QString& initialPath) {
         if (!primaryRel.isEmpty()) {
             createSheetFromRelation(primaryRel);
         }
-        if (res.created_relations.size() > 1) {
+        if (res.created_relations.size() > 1 && res.rejected_row_count > 0) {
+            d_->showTransientStatus(
+                QStringLiteral("已批量导入 %1 张数据表，%2 行异常数据已写入拒收表 %3")
+                    .arg(res.created_relations.size())
+                    .arg(res.rejected_row_count)
+                    .arg(studio::toQ(res.rejects_table_name)));
+        } else if (res.created_relations.size() > 1) {
             d_->showTransientStatus(
                 QStringLiteral("已批量导入 %1 张数据表").arg(res.created_relations.size()));
+        } else if (res.rejected_row_count > 0) {
+            d_->showTransientStatus(
+                QStringLiteral("导入完成，已将 %1 行异常数据写入拒收表 %2")
+                    .arg(res.rejected_row_count)
+                    .arg(studio::toQ(res.rejects_table_name)));
         }
     });
     dlg.exec();
@@ -5144,6 +5160,12 @@ void MainWindow::openClipboardImportWizard(const QString& initialText) {
                                                   : QString());
         if (!primaryRel.isEmpty()) {
             createSheetFromRelation(primaryRel);
+        }
+        if (res.rejected_row_count > 0) {
+            d_->showTransientStatus(
+                QStringLiteral("导入完成，已将 %1 行异常数据写入拒收表 %2")
+                    .arg(res.rejected_row_count)
+                    .arg(studio::toQ(res.rejects_table_name)));
         }
     });
     dlg.exec();

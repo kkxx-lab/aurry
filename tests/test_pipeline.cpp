@@ -1010,7 +1010,15 @@ void test_pipeline_codec_roundtrip_and_validation() {
     AURRY_EXPECT_TRUE(ds2.has_value());
     AURRY_EXPECT_EQ(compiler->drill_state_to_json(ds).dump(), compiler->drill_state_to_json(*ds2).dump());
 
-    TableDiffSpec diff{"l", "r", {"id"}, {"amt"}, 0.05, true, true, "新增"};
+    TableDiffSpec diff;
+    diff.left_relation = "l";
+    diff.right_relation = "r";
+    diff.key_columns = {"id"};
+    diff.compare_columns = {"amt"};
+    diff.numeric_tolerance = 0.05;
+    diff.ignore_whitespace = true;
+    diff.ignore_case = true;
+    diff.status_filter = "新增";
     auto diff2 = compiler->diff_spec_from_json(compiler->diff_spec_to_json(diff));
     AURRY_EXPECT_TRUE(diff2.has_value());
     AURRY_EXPECT_EQ(compiler->diff_spec_to_json(diff).dump(), compiler->diff_spec_to_json(*diff2).dump());
@@ -1670,7 +1678,7 @@ void test_v5_duckdb_superpowers() {
         AURRY_EXPECT_FALSE(contains(*memo_drill, "big_ledger"));
     }
 
-    // 14.4 宽表 DiffCompiler（64-bit HASH 短路 + 汇总零 CONCAT_WS + 单次列求值）
+    // 14.4 宽表 DiffCompiler（移除物理类型 HASH 短路，统一谓词 + 出现序号 + 显式列投影 + 汇总零 CONCAT_WS）
     {
         TableDiffSpec wide;
         wide.left_relation = "snap_a";
@@ -1681,23 +1689,30 @@ void test_v5_duckdb_superpowers() {
 
         auto det_sql = compiler->compile_table_diff(wide);
         AURRY_EXPECT_TRUE(det_sql.has_value());
-        AURRY_EXPECT_TRUE(contains(*det_sql, "HASH(\"c1\", \"c2\", \"c3\", \"c4\", \"c5\", \"c6\")"));
-        AURRY_EXPECT_TRUE(contains(*det_sql, "_l.\"__aurry_l_hash\" = _r.\"__aurry_r_hash\""));
+        AURRY_EXPECT_FALSE(contains(*det_sql, "HASH("));
+        AURRY_EXPECT_FALSE(contains(*det_sql, "__aurry_l_hash"));
+        AURRY_EXPECT_FALSE(contains(*det_sql, ",\n        *\n"));
+        AURRY_EXPECT_TRUE(contains(*det_sql, "ROW_NUMBER() OVER (PARTITION BY \"id\" ORDER BY \"c1\", \"c2\", \"c3\", \"c4\", \"c5\", \"c6\") AS \"__aurry_occ\""));
+        AURRY_EXPECT_TRUE(contains(*det_sql, "_l.\"__aurry_occ\" = _r.\"__aurry_occ\""));
         AURRY_EXPECT_TRUE(contains(*det_sql, "_diff_raw AS ("));
         AURRY_EXPECT_TRUE(contains(*det_sql, "WHEN \"_changed_cols\" <> '' THEN '变更'"));
 
         auto sum_sql = compiler->compile_table_diff_summary(wide);
         AURRY_EXPECT_TRUE(sum_sql.has_value());
-        AURRY_EXPECT_TRUE(contains(*sum_sql, "_l.\"__aurry_l_hash\" <> _r.\"__aurry_r_hash\" THEN '变更'"));
+        AURRY_EXPECT_FALSE(contains(*sum_sql, "HASH("));
+        AURRY_EXPECT_FALSE(contains(*sum_sql, "__aurry_l_hash"));
         AURRY_EXPECT_FALSE(contains(*sum_sql, "CONCAT_WS"));
         AURRY_EXPECT_FALSE(contains(*sum_sql, "旧__c1"));
+        AURRY_EXPECT_TRUE(contains(*sum_sql, "ROW_NUMBER() OVER (PARTITION BY \"id\" ORDER BY \"c1\", \"c2\", \"c3\", \"c4\", \"c5\", \"c6\") AS \"__aurry_occ\""));
+        AURRY_EXPECT_TRUE(contains(*sum_sql, "_l.\"__aurry_occ\" = _r.\"__aurry_occ\""));
 
-        // 有容差时禁用 HASH 短路（防止微小浮点差异误报）
+        // 有容差时同样保持汇总零 CONCAT_WS 且零 HASH
         wide.numeric_tolerance = 0.01;
         auto tol_sum = compiler->compile_table_diff_summary(wide);
         AURRY_EXPECT_TRUE(tol_sum.has_value());
         AURRY_EXPECT_FALSE(contains(*tol_sum, "HASH("));
         AURRY_EXPECT_FALSE(contains(*tol_sum, "CONCAT_WS"));
+        AURRY_EXPECT_TRUE(contains(*tol_sum, "typeof(_l.\"c1\")"));
     }
 
     // 14.5 SqlFormatter 识别 ASOF LEFT JOIN 为独立连接子句
@@ -1706,6 +1721,131 @@ void test_v5_duckdb_superpowers() {
             "select l.id, r.rate from trades l asof left join fx_rates r on l.ccy = r.ccy and l.ts >= r.ts;");
         AURRY_EXPECT_TRUE(contains(fmt, "\nASOF LEFT JOIN fx_rates"));
         AURRY_EXPECT_EQ(fmt, compiler->format_sql(fmt));
+    }
+}
+
+void test_diff_compiler_unified_predicates_occurrence_and_tolerance() {
+    auto compiler = create_pipeline_compiler();
+
+    // 1. Schema-aware typed tolerance: Integer/Decimal -> DECIMAL(38, 10), Float -> DOUBLE, Text -> exact base_eq
+    {
+        TableDiffSpec spec;
+        spec.left_relation = "t_left";
+        spec.right_relation = "t_right";
+        spec.key_columns = {"id"};
+        spec.compare_columns = {"big_id", "amount", "ratio", "code"};
+        spec.numeric_tolerance = 0.01;
+        spec.left_schema = {
+            {"id", "INTEGER", LogicalCategory::Integer, false, false},
+            {"big_id", "BIGINT", LogicalCategory::Integer, true, false},
+            {"amount", "DECIMAL(18,2)", LogicalCategory::Decimal, true, false},
+            {"ratio", "DOUBLE", LogicalCategory::Float, true, false},
+            {"code", "VARCHAR", LogicalCategory::Text, true, true},
+        };
+        spec.right_schema = {
+            {"id", "BIGINT", LogicalCategory::Integer, false, false},
+            {"big_id", "BIGINT", LogicalCategory::Integer, true, false},
+            {"amount", "DECIMAL(18,4)", LogicalCategory::Decimal, true, false},
+            {"ratio", "DOUBLE", LogicalCategory::Float, true, false},
+            {"code", "VARCHAR", LogicalCategory::Text, true, true},
+        };
+
+        auto det = compiler->compile_table_diff(spec);
+        AURRY_EXPECT_TRUE(det.has_value());
+        AURRY_EXPECT_TRUE(contains(*det, "TRY_CAST(_l.\"big_id\" AS DECIMAL(38, 10))"));
+        AURRY_EXPECT_TRUE(contains(*det, "TRY_CAST(_l.\"amount\" AS DECIMAL(38, 10))"));
+        AURRY_EXPECT_TRUE(contains(*det, "TRY_CAST(_l.\"ratio\" AS DOUBLE)"));
+        AURRY_EXPECT_FALSE(contains(*det, "TRY_CAST(_l.\"ratio\" AS DECIMAL(38, 10))"));
+        AURRY_EXPECT_FALSE(contains(*det, "TRY_CAST(_l.\"code\" AS"));
+        AURRY_EXPECT_FALSE(contains(*det, "typeof("));
+
+        auto sum = compiler->compile_table_diff_summary(spec);
+        AURRY_EXPECT_TRUE(sum.has_value());
+        AURRY_EXPECT_TRUE(contains(*sum, "TRY_CAST(_l.\"big_id\" AS DECIMAL(38, 10))"));
+        AURRY_EXPECT_FALSE(contains(*sum, "TRY_CAST(_l.\"code\" AS"));
+        AURRY_EXPECT_FALSE(contains(*sum, "CONCAT_WS"));
+    }
+
+    // 2. Empty compare_columns contract: auto-resolve with schemas, fail fast without schemas, allow explicit key-only
+    {
+        TableDiffSpec no_cols;
+        no_cols.left_relation = "a";
+        no_cols.right_relation = "b";
+        no_cols.key_columns = {"id"};
+
+        auto err_det = compiler->compile_table_diff(no_cols);
+        AURRY_EXPECT_FALSE(err_det.has_value());
+        AURRY_EXPECT_TRUE(err_det.error().code == ErrorCode::InvalidArgument);
+
+        auto err_sum = compiler->compile_table_diff_summary(no_cols);
+        AURRY_EXPECT_FALSE(err_sum.has_value());
+        AURRY_EXPECT_TRUE(err_sum.error().code == ErrorCode::InvalidArgument);
+
+        // Supply schemas -> automatically resolves common non-key columns in left order
+        TableDiffSpec with_schemas = no_cols;
+        with_schemas.left_schema = {
+            {"id", "INTEGER", LogicalCategory::Integer, false, false},
+            {"only_left", "VARCHAR", LogicalCategory::Text, true, false},
+            {"val_a", "DOUBLE", LogicalCategory::Float, true, false},
+            {"val_b", "VARCHAR", LogicalCategory::Text, true, false},
+        };
+        with_schemas.right_schema = {
+            {"id", "INTEGER", LogicalCategory::Integer, false, false},
+            {"val_b", "VARCHAR", LogicalCategory::Text, true, false},
+            {"only_right", "INTEGER", LogicalCategory::Integer, true, false},
+            {"val_a", "DOUBLE", LogicalCategory::Float, true, false},
+        };
+        auto resolved_det = compiler->compile_table_diff(with_schemas);
+        AURRY_EXPECT_TRUE(resolved_det.has_value());
+        AURRY_EXPECT_TRUE(contains(*resolved_det, "_l.\"val_a\" AS \"旧__val_a\""));
+        AURRY_EXPECT_TRUE(contains(*resolved_det, "_l.\"val_b\" AS \"旧__val_b\""));
+        AURRY_EXPECT_FALSE(contains(*resolved_det, "only_left"));
+        AURRY_EXPECT_FALSE(contains(*resolved_det, "only_right"));
+
+        // Explicit key-only opt-in
+        TableDiffSpec key_only = no_cols;
+        key_only.allow_key_only_diff = true;
+        auto ko_det = compiler->compile_table_diff(key_only);
+        AURRY_EXPECT_TRUE(ko_det.has_value());
+        AURRY_EXPECT_TRUE(contains(*ko_det, "ORDER BY 1"));
+    }
+
+    // 3. Collision-safe internal aliases when user columns match __aurry_l_exists / __aurry_r_exists / __aurry_occ
+    {
+        TableDiffSpec col_clash;
+        col_clash.left_relation = "clash_l";
+        col_clash.right_relation = "clash_r";
+        col_clash.key_columns = {"__aurry_l_exists"};
+        col_clash.compare_columns = {"__aurry_r_exists", "__aurry_occ"};
+
+        auto det = compiler->compile_table_diff(col_clash);
+        AURRY_EXPECT_TRUE(det.has_value());
+        AURRY_EXPECT_TRUE(contains(*det, "1 AS \"__aurry_l_exists_1\""));
+        AURRY_EXPECT_TRUE(contains(*det, "1 AS \"__aurry_r_exists_1\""));
+        AURRY_EXPECT_TRUE(contains(*det, "AS \"__aurry_occ_1\""));
+        AURRY_EXPECT_TRUE(contains(*det, "_l.\"__aurry_occ_1\" = _r.\"__aurry_occ_1\""));
+        AURRY_EXPECT_TRUE(contains(*det, "* EXCLUDE (\"__aurry_l_exists_1\", \"__aurry_r_exists_1\")"));
+
+        auto sum = compiler->compile_table_diff_summary(col_clash);
+        AURRY_EXPECT_TRUE(sum.has_value());
+        AURRY_EXPECT_TRUE(contains(*sum, "1 AS \"__aurry_l_exists_1\""));
+        AURRY_EXPECT_TRUE(contains(*sum, "1 AS \"__aurry_r_exists_1\""));
+        AURRY_EXPECT_TRUE(contains(*sum, "AS \"__aurry_occ_1\""));
+    }
+
+    // 4. PipelineCodec backward compatibility with legacy JSON (without allow_key_only_diff)
+    {
+        auto parsed_legacy = Json::parse(
+            R"({"left_relation":"a","right_relation":"b","key_columns":["id"],"compare_columns":["v"],"numeric_tolerance":0.01,"ignore_whitespace":false,"ignore_case":false,"status_filter":""})");
+        AURRY_EXPECT_TRUE(parsed_legacy.has_value());
+        auto spec_res = compiler->diff_spec_from_json(*parsed_legacy);
+        AURRY_EXPECT_TRUE(spec_res.has_value());
+        AURRY_EXPECT_FALSE(spec_res->allow_key_only_diff);
+
+        spec_res->allow_key_only_diff = true;
+        auto roundtrip = compiler->diff_spec_from_json(compiler->diff_spec_to_json(*spec_res));
+        AURRY_EXPECT_TRUE(roundtrip.has_value());
+        AURRY_EXPECT_TRUE(roundtrip->allow_key_only_diff);
     }
 }
 
@@ -1726,5 +1866,6 @@ int main() {
     test_sql_formatter_and_lexer();
     test_v4_sliding_window_smart_cast_non_equi_and_roundtrip();
     test_v5_duckdb_superpowers();
+    test_diff_compiler_unified_predicates_occurrence_and_tolerance();
     return aurry_test_summary("test_pipeline");
 }

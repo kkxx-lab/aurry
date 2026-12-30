@@ -469,11 +469,14 @@ struct TableDiffSpec {
     std::string left_relation;
     std::string right_relation;
     std::vector<std::string> key_columns;
-    std::vector<std::string> compare_columns; // 为空时自动取两表共同非键列
+    std::vector<std::string> compare_columns; // 为空时需提供 left_schema/right_schema 自动解析共同非键列，或显式启用 allow_key_only_diff
     double numeric_tolerance = 0.0;
     bool ignore_whitespace = false;
     bool ignore_case = false;
     std::string status_filter; // 可选: ""(全部) | "新增" | "删除" | "变更" | "一致"
+    std::vector<ColumnSchema> left_schema;  // 可选：左表列类型元数据（用于容差类型感知与空 compare_columns 自动解析）
+    std::vector<ColumnSchema> right_schema; // 可选：右表列类型元数据
+    bool allow_key_only_diff = false;       // 显式允许仅按主键对比（compare_columns 为空且无共同非键列时）
 };
 
 struct TableDiffSummary {

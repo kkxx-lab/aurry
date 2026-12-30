@@ -31,6 +31,13 @@ bool is_unsigned_duckdb_type(std::string_view type_name) {
            type_name == "UBIGINT" || type_name == "UHUGEINT";
 }
 
+bool is_time_duckdb_type(std::string_view type_name) {
+    return equals_ci(type_name, "TIME") || equals_ci(type_name, "TIME_NS") ||
+           equals_ci(type_name, "TIME_TZ") || equals_ci(type_name, "TIMETZ") ||
+           equals_ci(type_name, "TIME WITH TIME ZONE") ||
+           equals_ci(type_name, "TIME WITHOUT TIME ZONE");
+}
+
 bool is_histogram_category(LogicalCategory cat) noexcept {
     return is_numeric_category(cat) || cat == LogicalCategory::Date ||
            cat == LogicalCategory::Timestamp;
@@ -49,25 +56,37 @@ std::string format_edge_number(double v) {
     return std::format("{:.2f}", v);
 }
 
-std::string format_bin_edge(LogicalCategory cat, double v) {
+std::string format_bin_edge(LogicalCategory cat, std::string_view duckdb_type, double v) {
     if (cat == LogicalCategory::Date) {
         int32_t days = static_cast<int32_t>(std::llround(v));
         return duckdb::Date::ToString(duckdb::date_t(days));
     }
     if (cat == LogicalCategory::Timestamp) {
+        if (is_time_duckdb_type(duckdb_type)) {
+            const int64_t secs =
+                std::clamp<int64_t>(static_cast<int64_t>(std::llround(v)), 0, 86400);
+            const int64_t h = secs / 3600;
+            const int64_t m = (secs % 3600) / 60;
+            const int64_t s = secs % 60;
+            return std::format("{:02d}:{:02d}:{:02d}", h, m, s);
+        }
         int64_t secs = static_cast<int64_t>(std::llround(v));
         return duckdb::Timestamp::ToString(duckdb::Timestamp::FromEpochSeconds(secs));
     }
     return format_edge_number(v);
 }
 
-// 构造用于分箱的数值表达式（将数值/日期/时间戳统一映射为 DOUBLE 标尺）
+// 构造用于分箱的数值表达式（将数值/日期/时间/时间戳统一映射为 DOUBLE 标尺）
 std::string build_scale_expr(const ColumnSchema& col) {
     const std::string q = quote_ident(col.name);
     if (col.category == LogicalCategory::Date) {
         return "CAST(DATEDIFF('day', DATE '1970-01-01', " + q + ") AS DOUBLE)";
     }
     if (col.category == LogicalCategory::Timestamp) {
+        if (is_time_duckdb_type(col.duckdb_type)) {
+            return "(CAST(DATEDIFF('microsecond', TIME '00:00:00', TRY_CAST(" + q +
+                   " AS TIME)) AS DOUBLE) / 1000000.0)";
+        }
         return "CAST(EPOCH(TRY_CAST(" + q + " AS TIMESTAMP)) AS DOUBLE)";
     }
     return "CASE WHEN isfinite(TRY_CAST(" + q + " AS DOUBLE)) THEN TRY_CAST(" + q +
@@ -75,7 +94,7 @@ std::string build_scale_expr(const ColumnSchema& col) {
 }
 
 // 构建精确分箱范围标签（bins_count 个等宽桶）
-std::vector<HistogramBin> init_equiwidth_bins(LogicalCategory cat,
+std::vector<HistogramBin> init_equiwidth_bins(const ColumnSchema& col,
                                               double min_v,
                                               double max_v,
                                               int32_t bins_count) {
@@ -85,8 +104,8 @@ std::vector<HistogramBin> init_equiwidth_bins(LogicalCategory cat,
     for (int32_t b = 0; b < bins_count; ++b) {
         const double lo = min_v + width * static_cast<double>(b);
         const double hi = (b + 1 == bins_count) ? max_v : (min_v + width * static_cast<double>(b + 1));
-        bins[static_cast<size_t>(b)].min_val = format_bin_edge(cat, lo);
-        bins[static_cast<size_t>(b)].max_val = format_bin_edge(cat, hi);
+        bins[static_cast<size_t>(b)].min_val = format_bin_edge(col.category, col.duckdb_type, lo);
+        bins[static_cast<size_t>(b)].max_val = format_bin_edge(col.category, col.duckdb_type, hi);
         bins[static_cast<size_t>(b)].label =
             bins[static_cast<size_t>(b)].min_val + " ~ " + bins[static_cast<size_t>(b)].max_val;
         bins[static_cast<size_t>(b)].count = 0;
@@ -197,10 +216,11 @@ std::optional<SimpleRelationRef> detect_simple_table_query(std::string_view clea
     return ref;
 }
 
-// 若查询为纯基表（或 __aurry_memo 物化表），以 O(1) 元数据级速度获取精确行数并标记 is_base_table
+// 若查询为纯基表（或 __aurry_memo 物化表），以 O(1) 元数据级速度标记 is_base_table 并可选获取精确行数
 std::optional<int64_t> try_fast_table_row_count(duckdb::Connection& conn,
                                                 std::string_view clean_sql,
-                                                bool& is_base_table) {
+                                                bool& is_base_table,
+                                                bool need_row_count = true) {
     is_base_table = false;
     auto ref = detect_simple_table_query(clean_sql);
     if (!ref.has_value()) {
@@ -228,6 +248,9 @@ std::optional<int64_t> try_fast_table_row_count(duckdb::Connection& conn,
             return std::nullopt; // 可能是 VIEW 而非基表
         }
         is_base_table = true;
+        if (!need_row_count) {
+            return std::nullopt;
+        }
 
         std::string qref = ref->catalog.empty()
                                ? quote_ident(ref->table)
@@ -243,23 +266,20 @@ std::optional<int64_t> try_fast_table_row_count(duckdb::Connection& conn,
     return std::nullopt;
 }
 
-void populate_histogram_from_map(const duckdb::Value& map_val, std::vector<HistogramBin>& bins) {
-    if (map_val.IsNull() || bins.empty() ||
-        map_val.type().id() != duckdb::LogicalTypeId::MAP) {
-        return;
+// 自适应草图门控：
+//   1. 已知行数提示 >= 500K -> 开启草图；< 500K -> 保持精确
+//   2. 纯基表元数据行数 >= 500K -> 开启草图；< 500K -> 保持精确
+//   3. 非基表查询（CTE/WHERE/JOIN/视图/外部文件）在无已知小行数提示时默认开启草图
+bool should_use_adaptive_sketch(std::optional<int64_t> known_total_rows,
+                                std::optional<int64_t> fast_rows,
+                                bool is_base_table) noexcept {
+    if (known_total_rows.has_value() && *known_total_rows >= 0) {
+        return *known_total_rows >= kSketchRowThreshold;
     }
-    const auto& entries = duckdb::MapValue::GetChildren(map_val);
-    for (size_t idx = 0; idx < entries.size(); ++idx) {
-        if (entries[idx].IsNull() ||
-            entries[idx].type().id() != duckdb::LogicalTypeId::STRUCT) {
-            continue;
-        }
-        const auto& kv = duckdb::StructValue::GetChildren(entries[idx]);
-        if (kv.size() < 2 || kv[1].IsNull()) continue;
-        const int64_t cnt = static_cast<int64_t>(kv[1].GetValue<uint64_t>());
-        const size_t target_bin = std::min(idx, bins.size() - 1);
-        bins[target_bin].count += cnt;
+    if (fast_rows.has_value()) {
+        return *fast_rows >= kSketchRowThreshold;
     }
+    return !is_base_table;
 }
 
 struct BriefScaleBounds {
@@ -269,6 +289,108 @@ struct BriefScaleBounds {
     std::string min_text;
     std::string max_text;
 };
+
+struct BriefPass1Result {
+    int64_t total_count = 0;
+    bool has_row = false;
+    bool is_base_table = false;
+    bool use_sketch = false;
+};
+
+// 共享 Pass 1 / Stage 1 单次全列统计扫描（消除批处理与流式入口的重复 SQL 与结果提取）
+Result<BriefPass1Result> run_brief_pass1(
+    duckdb::Connection& conn,
+    const std::string& clean_sql,
+    const std::vector<ColumnSchema>& schemas,
+    std::optional<int64_t> known_total_rows,
+    std::vector<ColumnBriefProfile>& profiles,
+    std::vector<BriefScaleBounds>& bounds,
+    const std::shared_ptr<CancelSlot>& cancel_slot) {
+    const size_t num_cols = schemas.size();
+    BriefPass1Result out;
+    const bool has_known_hint = known_total_rows.has_value() && *known_total_rows >= 0;
+    const auto fast_rows =
+        try_fast_table_row_count(conn, clean_sql, out.is_base_table, !has_known_hint);
+    out.use_sketch = should_use_adaptive_sketch(known_total_rows, fast_rows, out.is_base_table);
+
+    if (slot_cancelled(cancel_slot)) {
+        return Error::make(ErrorCode::Cancelled, "查询已被取消");
+    }
+
+    std::ostringstream pass1;
+    pass1 << "WITH _src AS (\n" << clean_sql << "\n)\nSELECT COUNT(*)::BIGINT AS _total";
+    for (size_t i = 0; i < num_cols; ++i) {
+        const std::string q = quote_ident(schemas[i].name);
+        pass1 << ",\n  COUNT(*) FILTER (WHERE " << q << " IS NULL)::BIGINT AS _null_" << i;
+        if (out.use_sketch) {
+            pass1 << ",\n  APPROX_COUNT_DISTINCT(" << q << ")::BIGINT AS _dist_" << i;
+        } else {
+            pass1 << ",\n  COUNT(DISTINCT " << q << ")::BIGINT AS _dist_" << i;
+        }
+        if (is_histogram_category(schemas[i].category)) {
+            const std::string sc = build_scale_expr(schemas[i]);
+            pass1 << ",\n  MIN(" << sc << ") AS _min_" << i
+                  << ",\n  MAX(" << sc << ") AS _max_" << i
+                  << ",\n  MIN(" << q << ") AS _mintxt_" << i
+                  << ",\n  MAX(" << q << ") AS _maxtxt_" << i;
+        }
+    }
+    pass1 << "\nFROM _src";
+
+    try {
+        auto res1 = conn.Query(pass1.str());
+        if (slot_cancelled(cancel_slot)) {
+            return Error::make(ErrorCode::Cancelled, "查询已被取消");
+        }
+        if (!res1) {
+            return Error::make(ErrorCode::InternalError, "列画像统计未返回结果");
+        }
+        if (res1->HasError()) {
+            return translate_duckdb_error(res1->GetErrorObject());
+        }
+        auto chunk = res1->Fetch();
+        if (!chunk || chunk->size() == 0) {
+            return out;
+        }
+
+        out.has_row = true;
+        out.total_count = chunk->GetValue(0, 0).GetValue<int64_t>();
+        duckdb::idx_t col_cursor = 1;
+        for (size_t i = 0; i < num_cols; ++i) {
+            profiles[i].total_count = out.total_count;
+            profiles[i].null_count = chunk->GetValue(col_cursor++, 0).GetValue<int64_t>();
+            profiles[i].distinct_count = chunk->GetValue(col_cursor++, 0).GetValue<int64_t>();
+            profiles[i].is_approximate = out.use_sketch;
+
+            if (is_histogram_category(schemas[i].category)) {
+                auto vmin = chunk->GetValue(col_cursor++, 0);
+                auto vmax = chunk->GetValue(col_cursor++, 0);
+                auto vmintxt = chunk->GetValue(col_cursor++, 0);
+                auto vmaxtxt = chunk->GetValue(col_cursor++, 0);
+                if (!vmin.IsNull() && !vmax.IsNull()) {
+                    const double lo = vmin.GetValue<double>();
+                    const double hi = vmax.GetValue<double>();
+                    if (std::isfinite(lo) && std::isfinite(hi)) {
+                        bounds[i].has_bounds = true;
+                        bounds[i].min_v = lo;
+                        bounds[i].max_v = hi;
+                        bounds[i].min_text = format_duckdb_value(vmintxt).text;
+                        bounds[i].max_text = format_duckdb_value(vmaxtxt).text;
+                        profiles[i].min_num = lo;
+                        profiles[i].max_num = hi;
+                    }
+                }
+            }
+        }
+    } catch (const std::exception& ex) {
+        if (slot_cancelled(cancel_slot)) {
+            return Error::make(ErrorCode::Cancelled, "查询已被取消");
+        }
+        return translate_duckdb_error(ex.what());
+    }
+
+    return out;
+}
 
 // 执行单批列的直方图 (单扫原生 HISTOGRAM + equi_width_bins) / 分类 Top-6 (支持高基数 APPROX_TOP_K)
 Result<void> fill_brief_bins_batch(
@@ -317,7 +439,7 @@ Result<void> fill_brief_bins_batch(
                 continue;
             }
             profiles[i].bins =
-                init_equiwidth_bins(schemas[i].category, bounds[i].min_v, bounds[i].max_v, kBriefBins);
+                init_equiwidth_bins(schemas[i], bounds[i].min_v, bounds[i].max_v, kBriefBins);
             hist_col_indices.push_back(i);
         } else if (use_sketch && profiles[i].distinct_count > kHighCardThreshold) {
             high_card_cat_indices.push_back(i);
@@ -333,40 +455,71 @@ Result<void> fill_brief_bins_batch(
         }
     }
 
-    // 1. 数值/日期/时间戳列：所有列在 ONE SINGLE SCAN 内通过 DuckDB 原生 HISTOGRAM(sc, equi_width_bins(...)) 完成！
-    if (!hist_col_indices.empty()) {
+    struct CandidateRef {
+        size_t col_idx;
+        std::string label;
+    };
+    std::vector<CandidateRef> candidates;
+
+    // 1. 合并单扫：同一批次内将数值/时间 HISTOGRAM(...) 与高基数分类 APPROX_TOP_K(...) 合并为单行聚合扫描
+    if (!hist_col_indices.empty() || !high_card_cat_indices.empty()) {
         if (slot_cancelled(cancel_slot)) {
             return Error::make(ErrorCode::Cancelled, "查询已被取消");
         }
-        std::ostringstream qnum;
-        qnum << "WITH _src AS (\n" << clean_sql << "\n)\nSELECT ";
+        std::ostringstream qagg;
+        qagg << "WITH _src AS (\n" << clean_sql << "\n)\nSELECT ";
+        size_t select_idx = 0;
         for (size_t k = 0; k < hist_col_indices.size(); ++k) {
             const size_t ci = hist_col_indices[k];
-            if (k > 0) qnum << ",\n  ";
+            if (select_idx++ > 0) qagg << ",\n  ";
             const std::string sc = build_scale_expr(schemas[ci]);
             const std::string lo_s = format_double_sql_literal(bounds[ci].min_v);
             const std::string hi_s = format_double_sql_literal(bounds[ci].max_v);
-            qnum << "HISTOGRAM(" << sc << ", equi_width_bins((" << lo_s << ")::DOUBLE, ("
+            qagg << "HISTOGRAM(" << sc << ", equi_width_bins((" << lo_s << ")::DOUBLE, ("
                  << hi_s << ")::DOUBLE, " << kBriefBins << ", false)) AS _h_" << k;
         }
-        qnum << "\nFROM _src";
+        for (size_t k = 0; k < high_card_cat_indices.size(); ++k) {
+            const size_t ci = high_card_cat_indices[k];
+            if (select_idx++ > 0) qagg << ",\n  ";
+            qagg << "APPROX_TOP_K(CAST(" << quote_ident(schemas[ci].name) << " AS VARCHAR), "
+                 << kBriefTopK << ") AS _tk_" << k;
+        }
+        qagg << "\nFROM _src";
 
         try {
-            auto r = conn.Query(qnum.str());
+            auto r = conn.Query(qagg.str());
             if (slot_cancelled(cancel_slot)) {
                 return Error::make(ErrorCode::Cancelled, "查询已被取消");
             }
             if (!r) {
-                return Error::make(ErrorCode::InternalError, "数值分箱画像未返回结果");
+                return Error::make(ErrorCode::InternalError, "分箱与高频草图画像未返回结果");
             }
             if (r->HasError()) {
                 return translate_duckdb_error(r->GetErrorObject());
             }
             if (auto chunk = r->Fetch(); chunk && chunk->size() > 0) {
+                duckdb::idx_t cursor = 0;
                 for (size_t k = 0; k < hist_col_indices.size(); ++k) {
                     const size_t ci = hist_col_indices[k];
                     populate_histogram_from_map(
-                        chunk->GetValue(static_cast<duckdb::idx_t>(k), 0), profiles[ci].bins);
+                        chunk->GetValue(cursor++, 0),
+                        profiles[ci].bins,
+                        bounds[ci].min_v,
+                        bounds[ci].max_v);
+                }
+                for (size_t k = 0; k < high_card_cat_indices.size(); ++k) {
+                    const size_t ci = high_card_cat_indices[k];
+                    profiles[ci].is_approximate = true;
+                    auto lv = chunk->GetValue(cursor++, 0);
+                    if (lv.IsNull() || lv.type().id() != duckdb::LogicalTypeId::LIST) continue;
+                    std::unordered_set<std::string> seen_lbl;
+                    for (const auto& item : duckdb::ListValue::GetChildren(lv)) {
+                        if (item.IsNull()) continue;
+                        std::string lbl = format_duckdb_value(item).text;
+                        if (seen_lbl.insert(lbl).second) {
+                            candidates.push_back(CandidateRef{ci, std::move(lbl)});
+                        }
+                    }
                 }
             }
         } catch (const std::exception& ex) {
@@ -427,52 +580,46 @@ Result<void> fill_brief_bins_batch(
         }
     }
 
-    // 3. >=500K 行且高基数 (>10K) 分类列：单扫 APPROX_TOP_K 重击者 + 一次轻量过滤精确计数（避免巨型字符串哈希表）
-    if (!high_card_cat_indices.empty()) {
+    // 3. 高基数分类列 APPROX_TOP_K 候选集精确过滤计数
+    if (!candidates.empty()) {
         if (slot_cancelled(cancel_slot)) {
             return Error::make(ErrorCode::Cancelled, "查询已被取消");
         }
-        std::ostringstream qtopk;
-        qtopk << "WITH _src AS (\n" << clean_sql << "\n)\nSELECT ";
-        for (size_t k = 0; k < high_card_cat_indices.size(); ++k) {
-            const size_t ci = high_card_cat_indices[k];
-            if (k > 0) qtopk << ", ";
-            qtopk << "APPROX_TOP_K(CAST(" << quote_ident(schemas[ci].name) << " AS VARCHAR), "
-                  << kBriefTopK << ") AS _tk_" << k;
+        std::ostringstream qcnt;
+        qcnt << "WITH _src AS (\n" << clean_sql << "\n)\nSELECT ";
+        for (size_t j = 0; j < candidates.size(); ++j) {
+            if (j > 0) qcnt << ",\n  ";
+            const std::string q = quote_ident(schemas[candidates[j].col_idx].name);
+            qcnt << "COUNT(*) FILTER (WHERE CAST(" << q << " AS VARCHAR) = "
+                 << quote_literal(candidates[j].label) << ")::BIGINT AS _c_" << j;
         }
-        qtopk << "\nFROM _src";
-
-        struct CandidateRef {
-            size_t col_idx;
-            std::string label;
-        };
-        std::vector<CandidateRef> candidates;
+        qcnt << "\nFROM _src";
         try {
-            auto r = conn.Query(qtopk.str());
+            auto cr = conn.Query(qcnt.str());
             if (slot_cancelled(cancel_slot)) {
                 return Error::make(ErrorCode::Cancelled, "查询已被取消");
             }
-            if (!r) {
-                return Error::make(ErrorCode::InternalError, "高基数高频值草图未返回结果");
-            }
-            if (r->HasError()) {
-                return translate_duckdb_error(r->GetErrorObject());
-            }
-            if (auto chunk = r->Fetch(); chunk && chunk->size() > 0) {
-                for (size_t k = 0; k < high_card_cat_indices.size(); ++k) {
-                    const size_t ci = high_card_cat_indices[k];
-                    profiles[ci].is_approximate = true;
-                    auto lv = chunk->GetValue(static_cast<duckdb::idx_t>(k), 0);
-                    if (lv.IsNull() || lv.type().id() != duckdb::LogicalTypeId::LIST) continue;
-                    std::unordered_set<std::string> seen_lbl;
-                    for (const auto& item : duckdb::ListValue::GetChildren(lv)) {
-                        if (item.IsNull()) continue;
-                        std::string lbl = format_duckdb_value(item).text;
-                        if (seen_lbl.insert(lbl).second) {
-                            candidates.push_back(CandidateRef{ci, std::move(lbl)});
-                        }
+            if (cr && !cr->HasError()) {
+                if (auto chunk = cr->Fetch(); chunk && chunk->size() > 0) {
+                    for (size_t j = 0; j < candidates.size(); ++j) {
+                        const int64_t cnt =
+                            chunk->GetValue(static_cast<duckdb::idx_t>(j), 0).GetValue<int64_t>();
+                        if (cnt <= 0) continue;
+                        HistogramBin bin;
+                        bin.label = candidates[j].label;
+                        bin.min_val = candidates[j].label;
+                        bin.max_val = candidates[j].label;
+                        bin.count = cnt;
+                        profiles[candidates[j].col_idx].bins.push_back(std::move(bin));
                     }
                 }
+            }
+            for (size_t ci : high_card_cat_indices) {
+                auto& bvec = profiles[ci].bins;
+                std::sort(bvec.begin(), bvec.end(), [](const HistogramBin& a, const HistogramBin& b) {
+                    if (a.count != b.count) return a.count > b.count;
+                    return a.label < b.label;
+                });
             }
         } catch (const std::exception& ex) {
             if (slot_cancelled(cancel_slot)) {
@@ -480,60 +627,72 @@ Result<void> fill_brief_bins_batch(
             }
             return translate_duckdb_error(ex.what());
         }
-
-        if (!candidates.empty()) {
-            if (slot_cancelled(cancel_slot)) {
-                return Error::make(ErrorCode::Cancelled, "查询已被取消");
-            }
-            std::ostringstream qcnt;
-            qcnt << "WITH _src AS (\n" << clean_sql << "\n)\nSELECT ";
-            for (size_t j = 0; j < candidates.size(); ++j) {
-                if (j > 0) qcnt << ",\n  ";
-                const std::string q = quote_ident(schemas[candidates[j].col_idx].name);
-                qcnt << "COUNT(*) FILTER (WHERE CAST(" << q << " AS VARCHAR) = "
-                     << quote_literal(candidates[j].label) << ")::BIGINT AS _c_" << j;
-            }
-            qcnt << "\nFROM _src";
-            try {
-                auto cr = conn.Query(qcnt.str());
-                if (slot_cancelled(cancel_slot)) {
-                    return Error::make(ErrorCode::Cancelled, "查询已被取消");
-                }
-                if (cr && !cr->HasError()) {
-                    if (auto chunk = cr->Fetch(); chunk && chunk->size() > 0) {
-                        for (size_t j = 0; j < candidates.size(); ++j) {
-                            const int64_t cnt =
-                                chunk->GetValue(static_cast<duckdb::idx_t>(j), 0).GetValue<int64_t>();
-                            if (cnt <= 0) continue;
-                            HistogramBin bin;
-                            bin.label = candidates[j].label;
-                            bin.min_val = candidates[j].label;
-                            bin.max_val = candidates[j].label;
-                            bin.count = cnt;
-                            profiles[candidates[j].col_idx].bins.push_back(std::move(bin));
-                        }
-                    }
-                }
-                for (size_t ci : high_card_cat_indices) {
-                    auto& bvec = profiles[ci].bins;
-                    std::sort(bvec.begin(), bvec.end(), [](const HistogramBin& a, const HistogramBin& b) {
-                        if (a.count != b.count) return a.count > b.count;
-                        return a.label < b.label;
-                    });
-                }
-            } catch (const std::exception& ex) {
-                if (slot_cancelled(cancel_slot)) {
-                    return Error::make(ErrorCode::Cancelled, "查询已被取消");
-                }
-                return translate_duckdb_error(ex.what());
-            }
-        }
     }
 
     return Result<void>::ok();
 }
 
 } // namespace
+
+void populate_histogram_from_map(const duckdb::Value& map_val,
+                                 std::vector<HistogramBin>& bins,
+                                 double min_v,
+                                 double max_v) {
+    if (map_val.IsNull() || bins.empty() ||
+        map_val.type().id() != duckdb::LogicalTypeId::MAP) {
+        return;
+    }
+    const double span = max_v - min_v;
+    const double width = span / static_cast<double>(bins.size());
+    const bool valid_scale = std::isfinite(min_v) && std::isfinite(max_v) &&
+                             std::isfinite(width) && (width > 0.0);
+    const int64_t max_bin_idx = static_cast<int64_t>(bins.size()) - 1;
+    const auto& entries = duckdb::MapValue::GetChildren(map_val);
+    for (size_t idx = 0; idx < entries.size(); ++idx) {
+        if (entries[idx].IsNull() ||
+            entries[idx].type().id() != duckdb::LogicalTypeId::STRUCT) {
+            continue;
+        }
+        const auto& kv = duckdb::StructValue::GetChildren(entries[idx]);
+        if (kv.size() < 2 || kv[0].IsNull() || kv[1].IsNull()) continue;
+        const int64_t cnt = static_cast<int64_t>(kv[1].GetValue<uint64_t>());
+        size_t target_bin = std::min(idx, bins.size() - 1);
+        if (valid_scale) {
+            const double key_val = kv[0].GetValue<double>();
+            if (!std::isfinite(key_val)) continue;
+            // equi_width_bins(min_v, max_v, N, false) 返回各分箱上界 min_v + (b + 1) * width
+            const int64_t raw_idx =
+                static_cast<int64_t>(std::llround((key_val - min_v) / width)) - 1;
+            target_bin = static_cast<size_t>(std::clamp<int64_t>(raw_idx, 0, max_bin_idx));
+        }
+        bins[target_bin].count += cnt;
+    }
+}
+
+std::vector<HistogramBin> populate_sparse_histogram_map_for_test(
+    const std::vector<std::pair<double, uint64_t>>& map_entries,
+    double min_v,
+    double max_v,
+    int32_t bins_count) {
+    ColumnSchema col;
+    col.name = "_test";
+    col.category = LogicalCategory::Float;
+    col.duckdb_type = "DOUBLE";
+    auto bins = init_equiwidth_bins(col, min_v, max_v, bins_count);
+    duckdb::vector<duckdb::Value> keys;
+    duckdb::vector<duckdb::Value> vals;
+    keys.reserve(map_entries.size());
+    vals.reserve(map_entries.size());
+    for (const auto& [k, v] : map_entries) {
+        keys.push_back(duckdb::Value::DOUBLE(k));
+        vals.push_back(duckdb::Value::UBIGINT(v));
+    }
+    auto map_val =
+        duckdb::Value::MAP(duckdb::LogicalType::DOUBLE, duckdb::LogicalType::UBIGINT,
+                           std::move(keys), std::move(vals));
+    populate_histogram_from_map(map_val, bins, min_v, max_v);
+    return bins;
+}
 
 Result<std::vector<ColumnSchema>> describe_sql_on_connection(
     duckdb::Connection& conn,
@@ -631,7 +790,8 @@ Result<std::vector<ColumnBriefProfile>> profile_columns_brief_on_connection(
     std::string_view sql,
     int32_t max_columns,
     const std::shared_ptr<CancelSlot>& cancel_slot,
-    const std::vector<int32_t>& subset_indices) {
+    const std::vector<int32_t>& subset_indices,
+    std::optional<int64_t> known_total_rows) {
     const std::string clean_sql = strip_trailing_semicolons(sql);
     if (clean_sql.empty()) {
         return Error::make(ErrorCode::InvalidArgument, "列画像分析失败：查询 SQL 不能为空");
@@ -677,89 +837,14 @@ Result<std::vector<ColumnBriefProfile>> profile_columns_brief_on_connection(
 
     std::vector<BriefScaleBounds> bounds(num_cols);
 
-    bool is_base_table = false;
-    const auto fast_rows = try_fast_table_row_count(conn, clean_sql, is_base_table);
-    const bool use_sketch_pass1 =
-        (fast_rows.has_value() && *fast_rows >= kSketchRowThreshold);
-
-    // Pass 1：单次聚合扫描目标列的总数、空值数、去重数（>=500K 自动切 HLL 草图）及数值/日期范围
-    std::ostringstream pass1;
-    pass1 << "WITH _src AS (\n" << clean_sql << "\n)\nSELECT COUNT(*)::BIGINT AS _total";
-    for (size_t i = 0; i < num_cols; ++i) {
-        const std::string q = quote_ident(schemas[i].name);
-        pass1 << ",\n  COUNT(*) FILTER (WHERE " << q << " IS NULL)::BIGINT AS _null_" << i;
-        if (use_sketch_pass1) {
-            pass1 << ",\n  APPROX_COUNT_DISTINCT(" << q << ")::BIGINT AS _dist_" << i;
-        } else {
-            pass1 << ",\n  COUNT(DISTINCT " << q << ")::BIGINT AS _dist_" << i;
-        }
-        if (is_histogram_category(schemas[i].category)) {
-            const std::string sc = build_scale_expr(schemas[i]);
-            pass1 << ",\n  MIN(" << sc << ") AS _min_" << i
-                  << ",\n  MAX(" << sc << ") AS _max_" << i
-                  << ",\n  MIN(" << q << ") AS _mintxt_" << i
-                  << ",\n  MAX(" << q << ") AS _maxtxt_" << i;
-        }
-    }
-    pass1 << "\nFROM _src";
-
-    int64_t total_count = 0;
-    try {
-        auto res1 = conn.Query(pass1.str());
-        if (slot_cancelled(cancel_slot)) {
-            return Error::make(ErrorCode::Cancelled, "查询已被取消");
-        }
-        if (!res1) {
-            return Error::make(ErrorCode::InternalError, "列画像统计未返回结果");
-        }
-        if (res1->HasError()) {
-            return translate_duckdb_error(res1->GetErrorObject());
-        }
-        auto chunk = res1->Fetch();
-        if (!chunk || chunk->size() == 0) {
-            return profiles;
-        }
-
-        total_count = chunk->GetValue(0, 0).GetValue<int64_t>();
-        duckdb::idx_t col_cursor = 1;
-        for (size_t i = 0; i < num_cols; ++i) {
-            profiles[i].total_count = total_count;
-            profiles[i].null_count = chunk->GetValue(col_cursor++, 0).GetValue<int64_t>();
-            profiles[i].distinct_count = chunk->GetValue(col_cursor++, 0).GetValue<int64_t>();
-            profiles[i].is_approximate = use_sketch_pass1;
-
-            if (is_histogram_category(schemas[i].category)) {
-                auto vmin = chunk->GetValue(col_cursor++, 0);
-                auto vmax = chunk->GetValue(col_cursor++, 0);
-                auto vmintxt = chunk->GetValue(col_cursor++, 0);
-                auto vmaxtxt = chunk->GetValue(col_cursor++, 0);
-                if (!vmin.IsNull() && !vmax.IsNull()) {
-                    double lo = vmin.GetValue<double>();
-                    double hi = vmax.GetValue<double>();
-                    if (std::isfinite(lo) && std::isfinite(hi)) {
-                        bounds[i].has_bounds = true;
-                        bounds[i].min_v = lo;
-                        bounds[i].max_v = hi;
-                        bounds[i].min_text = format_duckdb_value(vmintxt).text;
-                        bounds[i].max_text = format_duckdb_value(vmaxtxt).text;
-                        profiles[i].min_num = lo;
-                        profiles[i].max_num = hi;
-                    }
-                }
-            }
-        }
-    } catch (const std::exception& ex) {
-        if (slot_cancelled(cancel_slot)) {
-            return Error::make(ErrorCode::Cancelled, "查询已被取消");
-        }
-        return translate_duckdb_error(ex.what());
-    }
-
-    if (total_count == 0) {
+    // Pass 1：调用共享全列统计扫描助手
+    AURRY_TRY(pass1, run_brief_pass1(
+        conn, clean_sql, schemas, known_total_rows, profiles, bounds, cancel_slot));
+    if (!pass1.has_row || pass1.total_count == 0) {
         return profiles;
     }
 
-    // Pass 2：按最多 8 列一批执行单扫 HISTOGRAM / 分类 Top-6 查询
+    // Pass 2：按最多 8 列一批执行合并单扫 HISTOGRAM+APPROX_TOP_K / 分类 Top-6 查询
     static constexpr size_t kBatchSize = 8;
     for (size_t offset = 0; offset < num_cols; offset += kBatchSize) {
         if (slot_cancelled(cancel_slot)) {
@@ -771,7 +856,8 @@ Result<std::vector<ColumnBriefProfile>> profile_columns_brief_on_connection(
             batch.push_back(j);
         }
         AURRY_TRY_VOID(fill_brief_bins_batch(
-            conn, clean_sql, schemas, bounds, batch, total_count, is_base_table, profiles, cancel_slot));
+            conn, clean_sql, schemas, bounds, batch, pass1.total_count,
+            pass1.is_base_table, profiles, cancel_slot));
     }
 
     return profiles;
@@ -783,7 +869,8 @@ Result<void> profile_columns_brief_stream_on_connection(
     const std::vector<int32_t>& priority_columns,
     int32_t max_columns,
     const std::shared_ptr<CancelSlot>& cancel_slot,
-    const std::function<void(std::vector<ColumnBriefProfile>, bool is_final)>& on_batch) {
+    const std::function<void(std::vector<ColumnBriefProfile>, bool is_final)>& on_batch,
+    std::optional<int64_t> known_total_rows) {
     const std::string clean_sql = strip_trailing_semicolons(sql);
     if (clean_sql.empty()) {
         return Error::make(ErrorCode::InvalidArgument, "列画像分析失败：查询 SQL 不能为空");
@@ -812,86 +899,10 @@ Result<void> profile_columns_brief_stream_on_connection(
 
     std::vector<BriefScaleBounds> bounds(num_cols);
 
-    bool is_base_table = false;
-    const auto fast_rows = try_fast_table_row_count(conn, clean_sql, is_base_table);
-    const bool use_sketch_pass1 =
-        (fast_rows.has_value() && *fast_rows >= kSketchRowThreshold);
-
-    // Stage 1：单次聚合扫描全列计数、空值、去重（>=500K 自动切 HLL）与全局 min_num/max_num
-    std::ostringstream pass1;
-    pass1 << "WITH _src AS (\n" << clean_sql << "\n)\nSELECT COUNT(*)::BIGINT AS _total";
-    for (size_t i = 0; i < num_cols; ++i) {
-        const std::string q = quote_ident(schemas[i].name);
-        pass1 << ",\n  COUNT(*) FILTER (WHERE " << q << " IS NULL)::BIGINT AS _null_" << i;
-        if (use_sketch_pass1) {
-            pass1 << ",\n  APPROX_COUNT_DISTINCT(" << q << ")::BIGINT AS _dist_" << i;
-        } else {
-            pass1 << ",\n  COUNT(DISTINCT " << q << ")::BIGINT AS _dist_" << i;
-        }
-        if (is_histogram_category(schemas[i].category)) {
-            const std::string sc = build_scale_expr(schemas[i]);
-            pass1 << ",\n  MIN(" << sc << ") AS _min_" << i
-                  << ",\n  MAX(" << sc << ") AS _max_" << i
-                  << ",\n  MIN(" << q << ") AS _mintxt_" << i
-                  << ",\n  MAX(" << q << ") AS _maxtxt_" << i;
-        }
-    }
-    pass1 << "\nFROM _src";
-
-    int64_t total_count = 0;
-    try {
-        auto res1 = conn.Query(pass1.str());
-        if (slot_cancelled(cancel_slot)) {
-            return Error::make(ErrorCode::Cancelled, "查询已被取消");
-        }
-        if (!res1) {
-            return Error::make(ErrorCode::InternalError, "列画像统计未返回结果");
-        }
-        if (res1->HasError()) {
-            return translate_duckdb_error(res1->GetErrorObject());
-        }
-        auto chunk = res1->Fetch();
-        if (!chunk || chunk->size() == 0) {
-            if (on_batch) on_batch(profiles, true);
-            return Result<void>::ok();
-        }
-
-        total_count = chunk->GetValue(0, 0).GetValue<int64_t>();
-        duckdb::idx_t col_cursor = 1;
-        for (size_t i = 0; i < num_cols; ++i) {
-            profiles[i].total_count = total_count;
-            profiles[i].null_count = chunk->GetValue(col_cursor++, 0).GetValue<int64_t>();
-            profiles[i].distinct_count = chunk->GetValue(col_cursor++, 0).GetValue<int64_t>();
-            profiles[i].is_approximate = use_sketch_pass1;
-
-            if (is_histogram_category(schemas[i].category)) {
-                auto vmin = chunk->GetValue(col_cursor++, 0);
-                auto vmax = chunk->GetValue(col_cursor++, 0);
-                auto vmintxt = chunk->GetValue(col_cursor++, 0);
-                auto vmaxtxt = chunk->GetValue(col_cursor++, 0);
-                if (!vmin.IsNull() && !vmax.IsNull()) {
-                    double lo = vmin.GetValue<double>();
-                    double hi = vmax.GetValue<double>();
-                    if (std::isfinite(lo) && std::isfinite(hi)) {
-                        bounds[i].has_bounds = true;
-                        bounds[i].min_v = lo;
-                        bounds[i].max_v = hi;
-                        bounds[i].min_text = format_duckdb_value(vmintxt).text;
-                        bounds[i].max_text = format_duckdb_value(vmaxtxt).text;
-                        profiles[i].min_num = lo;
-                        profiles[i].max_num = hi;
-                    }
-                }
-            }
-        }
-    } catch (const std::exception& ex) {
-        if (slot_cancelled(cancel_slot)) {
-            return Error::make(ErrorCode::Cancelled, "查询已被取消");
-        }
-        return translate_duckdb_error(ex.what());
-    }
-
-    if (total_count == 0) {
+    // Stage 1：调用共享全列统计扫描助手
+    AURRY_TRY(pass1, run_brief_pass1(
+        conn, clean_sql, schemas, known_total_rows, profiles, bounds, cancel_slot));
+    if (!pass1.has_row || pass1.total_count == 0) {
         if (on_batch) on_batch(profiles, true);
         return Result<void>::ok();
     }
@@ -927,7 +938,8 @@ Result<void> profile_columns_brief_stream_on_connection(
         std::vector<size_t> batch(ordered.begin() + static_cast<ptrdiff_t>(offset),
                                   ordered.begin() + static_cast<ptrdiff_t>(end));
         AURRY_TRY_VOID(fill_brief_bins_batch(
-            conn, clean_sql, schemas, bounds, batch, total_count, is_base_table, profiles, cancel_slot));
+            conn, clean_sql, schemas, bounds, batch, pass1.total_count,
+            pass1.is_base_table, profiles, cancel_slot));
         if (on_batch) {
             std::vector<ColumnBriefProfile> delta;
             delta.reserve(batch.size());
@@ -946,7 +958,8 @@ Result<ColumnFullProfile> profile_column_full_on_connection(
     std::string_view sql,
     std::string_view column_name,
     int32_t top_n,
-    const std::shared_ptr<CancelSlot>& cancel_slot) {
+    const std::shared_ptr<CancelSlot>& cancel_slot,
+    std::optional<int64_t> known_total_rows) {
     const std::string clean_sql = strip_trailing_semicolons(sql);
     if (clean_sql.empty()) {
         return Error::make(ErrorCode::InvalidArgument, "列画像分析失败：查询 SQL 不能为空");
@@ -993,11 +1006,17 @@ Result<ColumnFullProfile> profile_column_full_on_connection(
     const std::string sc = is_hist ? build_scale_expr(*target) : std::string{};
 
     bool is_base_table = false;
-    const auto fast_rows = try_fast_table_row_count(conn, clean_sql, is_base_table);
-    const bool use_sketch = (fast_rows.has_value() && *fast_rows >= kSketchRowThreshold);
+    const bool has_known_hint = known_total_rows.has_value() && *known_total_rows >= 0;
+    const auto fast_rows =
+        try_fast_table_row_count(conn, clean_sql, is_base_table, !has_known_hint);
+    const bool use_sketch = should_use_adaptive_sketch(known_total_rows, fast_rows, is_base_table);
     profile.is_approximate = use_sketch;
 
-    // 1. 完整统计指标查询（单次全量扫描：始终使用单遍数组分位数，>=500K 自动切 HLL + T-Digest）
+    if (slot_cancelled(cancel_slot)) {
+        return Error::make(ErrorCode::Cancelled, "查询已被取消");
+    }
+
+    // 1. 完整统计指标查询（单次全量扫描：数组分位数 + 折叠 MAX(q, 3)/MIN(q, 3) 极值，自适应 HLL + T-Digest）
     std::ostringstream stats_sql;
     stats_sql << "WITH _src AS (\n" << clean_sql << "\n)\nSELECT\n"
               << "  COUNT(*)::BIGINT AS total_cnt,\n"
@@ -1039,17 +1058,33 @@ Result<ColumnFullProfile> profile_column_full_on_connection(
                   << "  " << quant_fn << "(" << sc << ", [0.05, 0.25, 0.50, 0.75, 0.95]) AS _qs,\n"
                   << "  MIN(" << sc << ") AS sc_min,\n"
                   << "  MAX(" << sc << ") AS sc_max,\n"
-                  << "  COUNT(" << sc << ")::BIGINT AS finite_cnt";
+                  << "  COUNT(" << sc << ")::BIGINT AS finite_cnt,\n"
+                  << "  MAX(" << q << ", 3) AS _top3_max,\n"
+                  << "  MIN(" << q << ", 3) AS _top3_min";
     } else if (is_hist) {
         stats_sql << ",\n"
                   << "  MIN(" << sc << ") AS sc_min,\n"
-                  << "  MAX(" << sc << ") AS sc_max";
+                  << "  MAX(" << sc << ") AS sc_max,\n"
+                  << "  MAX(" << q << ", 3) AS _top3_max,\n"
+                  << "  MIN(" << q << ", 3) AS _top3_min";
     }
     stats_sql << "\nFROM _src";
 
     bool has_scale_bounds = false;
     double scale_min = 0.0;
     double scale_max = 0.0;
+    std::vector<std::string> top3_max_texts;
+    std::vector<std::string> top3_min_texts;
+
+    auto extract_extreme_list = [](const duckdb::Value& list_val, std::vector<std::string>& dst) {
+        if (list_val.IsNull() || list_val.type().id() != duckdb::LogicalTypeId::LIST) {
+            return;
+        }
+        for (const auto& item : duckdb::ListValue::GetChildren(list_val)) {
+            if (item.IsNull()) continue;
+            dst.push_back(format_duckdb_value(item).text);
+        }
+    };
 
     try {
         auto r = conn.Query(stats_sql.str());
@@ -1087,11 +1122,12 @@ Result<ColumnFullProfile> profile_column_full_on_connection(
             return std::isfinite(d) ? std::optional<double>(d) : std::nullopt;
         };
 
+        duckdb::idx_t cursor = 9;
         if (is_num) {
-            profile.mean = read_opt_double(9);
-            profile.stddev = read_opt_double(10);
+            profile.mean = read_opt_double(cursor++);
+            profile.stddev = read_opt_double(cursor++);
 
-            auto qs_val = chunk->GetValue(11, 0);
+            auto qs_val = chunk->GetValue(cursor++, 0);
             if (!qs_val.IsNull() && qs_val.type().id() == duckdb::LogicalTypeId::LIST) {
                 const auto& elems = duckdb::ListValue::GetChildren(qs_val);
                 auto read_elem = [&elems](size_t idx) -> std::optional<double> {
@@ -1106,9 +1142,9 @@ Result<ColumnFullProfile> profile_column_full_on_connection(
                 profile.p95 = read_elem(4);
             }
 
-            auto sc_lo = read_opt_double(12);
-            auto sc_hi = read_opt_double(13);
-            const int64_t finite_cnt = chunk->GetValue(14, 0).GetValue<int64_t>();
+            auto sc_lo = read_opt_double(cursor++);
+            auto sc_hi = read_opt_double(cursor++);
+            const int64_t finite_cnt = chunk->GetValue(cursor++, 0).GetValue<int64_t>();
             if (finite_cnt == 1 && !profile.stddev.has_value()) {
                 profile.stddev = 0.0;
             }
@@ -1117,14 +1153,18 @@ Result<ColumnFullProfile> profile_column_full_on_connection(
                 scale_min = *sc_lo;
                 scale_max = *sc_hi;
             }
+            extract_extreme_list(chunk->GetValue(cursor++, 0), top3_max_texts);
+            extract_extreme_list(chunk->GetValue(cursor++, 0), top3_min_texts);
         } else if (is_hist) {
-            auto sc_lo = read_opt_double(9);
-            auto sc_hi = read_opt_double(10);
+            auto sc_lo = read_opt_double(cursor++);
+            auto sc_hi = read_opt_double(cursor++);
             if (sc_lo.has_value() && sc_hi.has_value()) {
                 has_scale_bounds = true;
                 scale_min = *sc_lo;
                 scale_max = *sc_hi;
             }
+            extract_extreme_list(chunk->GetValue(cursor++, 0), top3_max_texts);
+            extract_extreme_list(chunk->GetValue(cursor++, 0), top3_min_texts);
         }
     } catch (const std::exception& ex) {
         if (slot_cancelled(cancel_slot)) {
@@ -1154,7 +1194,7 @@ Result<ColumnFullProfile> profile_column_full_on_connection(
             profile.histogram.push_back(std::move(single));
         } else {
             profile.histogram =
-                init_equiwidth_bins(target->category, scale_min, scale_max, kFullBins);
+                init_equiwidth_bins(*target, scale_min, scale_max, kFullBins);
             const std::string lo_s = format_double_sql_literal(scale_min);
             const std::string hi_s = format_double_sql_literal(scale_max);
             std::ostringstream hsql;
@@ -1174,7 +1214,8 @@ Result<ColumnFullProfile> profile_column_full_on_connection(
                     return translate_duckdb_error(hr->GetErrorObject());
                 }
                 if (auto chunk = hr->Fetch(); chunk && chunk->size() > 0) {
-                    populate_histogram_from_map(chunk->GetValue(0, 0), profile.histogram);
+                    populate_histogram_from_map(
+                        chunk->GetValue(0, 0), profile.histogram, scale_min, scale_max);
                 }
             } catch (const std::exception& ex) {
                 if (slot_cancelled(cancel_slot)) {
@@ -1185,63 +1226,37 @@ Result<ColumnFullProfile> profile_column_full_on_connection(
         }
     }
 
-    // 3. 唯一连续数值/日期列极值速览（真实 Top-3 最高 + Top-3 最低，避免 ORDER BY 1 ASC 只取最小值）
+    // 3. 唯一连续数值/日期/时间列极值速览（直接复用 stats_sql 中折叠的 MAX(q, 3) + MIN(q, 3)，零额外扫描）
     if (slot_cancelled(cancel_slot)) {
         return Error::make(ErrorCode::Cancelled, "查询已被取消");
     }
     if (is_hist && profile.non_null_count > 6 &&
         profile.distinct_count >= profile.non_null_count) {
-        std::ostringstream ext_sql;
-        ext_sql << "WITH _src AS (\n" << clean_sql << "\n)\n"
-                << "SELECT _val FROM (\n"
-                << "  SELECT " << q << " AS _val FROM _src WHERE " << q << " IS NOT NULL\n"
-                << "  ORDER BY " << q << " DESC LIMIT 3\n"
-                << ")\nUNION ALL\n"
-                << "SELECT _val FROM (\n"
-                << "  SELECT " << q << " AS _val FROM _src WHERE " << q << " IS NOT NULL\n"
-                << "  ORDER BY " << q << " ASC LIMIT 3\n"
-                << ")";
-        try {
-            auto er = conn.Query(ext_sql.str());
-            if (slot_cancelled(cancel_slot)) {
-                return Error::make(ErrorCode::Cancelled, "查询已被取消");
-            }
-            if (!er) {
-                return Error::make(ErrorCode::InternalError, "唯一列极值查询未返回结果");
-            }
-            if (er->HasError()) {
-                return translate_duckdb_error(er->GetErrorObject());
-            }
-            const double denom = static_cast<double>(profile.total_count);
-            while (auto chunk = er->Fetch()) {
-                if (slot_cancelled(cancel_slot)) {
-                    return Error::make(ErrorCode::Cancelled, "查询已被取消");
-                }
-                for (duckdb::idx_t r = 0; r < chunk->size(); ++r) {
-                    auto val = chunk->GetValue(0, r);
-                    if (val.IsNull()) continue;
-                    TopValueEntry entry;
-                    entry.is_null = false;
-                    entry.value_text = format_duckdb_value(val).text;
-                    entry.count = 1;
-                    entry.ratio = 1.0 / denom;
-                    profile.top_values.push_back(std::move(entry));
-                }
-            }
-            if (profile.null_count > 0) {
-                TopValueEntry ne;
-                ne.is_null = true;
-                ne.count = profile.null_count;
-                ne.ratio = static_cast<double>(profile.null_count) / denom;
-                profile.top_values.push_back(std::move(ne));
-            }
-            return profile;
-        } catch (const std::exception& ex) {
-            if (slot_cancelled(cancel_slot)) {
-                return Error::make(ErrorCode::Cancelled, "查询已被取消");
-            }
-            return translate_duckdb_error(ex.what());
+        const double denom = static_cast<double>(profile.total_count);
+        for (const auto& txt : top3_max_texts) {
+            TopValueEntry entry;
+            entry.is_null = false;
+            entry.value_text = txt;
+            entry.count = 1;
+            entry.ratio = 1.0 / denom;
+            profile.top_values.push_back(std::move(entry));
         }
+        for (const auto& txt : top3_min_texts) {
+            TopValueEntry entry;
+            entry.is_null = false;
+            entry.value_text = txt;
+            entry.count = 1;
+            entry.ratio = 1.0 / denom;
+            profile.top_values.push_back(std::move(entry));
+        }
+        if (profile.null_count > 0) {
+            TopValueEntry ne;
+            ne.is_null = true;
+            ne.count = profile.null_count;
+            ne.ratio = static_cast<double>(profile.null_count) / denom;
+            profile.top_values.push_back(std::move(ne));
+        }
+        return profile;
     }
 
     // 4. Top-N 高频值（含 NULL，带精确占比；>=500K 且高基数走 APPROX_TOP_K 重击者 + 精准过滤计数）

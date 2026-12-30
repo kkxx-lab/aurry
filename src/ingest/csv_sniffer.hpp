@@ -15,6 +15,8 @@ struct CsvSniffResult {
     FileEncoding detected_encoding = FileEncoding::Utf8;
     char delimiter = ',';
     char quote_char = '"';
+    char escape_char = '\0';
+    char comment_char = '\0';
     int32_t skip_rows = 0;
     bool has_header = true;
     std::vector<ColumnSchema> columns;
