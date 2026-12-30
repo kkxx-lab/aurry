@@ -178,6 +178,9 @@ public:
     [[nodiscard]] bool isExternalCancelHost() const noexcept { return externalCancelHost_; }
     void insertIdentifierAtCursor(const QString& quotedIdentifier);
 
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
 signals:
     void catalogChanged();
     void openInAnalysisRequested(const QString& title, const QString& sql);
@@ -221,6 +224,7 @@ private:
     void sendCurrentToAnalysis();
     void renameTab(int index);
     void fetchVocabularyAsync();
+    void updateResponsiveLayout();
     void applyTheme();
 
     IQueryEngine* engine_ = nullptr;
@@ -256,6 +260,7 @@ private:
     QPushButton* expandBottomBtn_ = nullptr;
     bool bottomMaximized_ = false;
     bool externalCancelHost_ = false;
+    bool compactActions_ = false;
     QStackedWidget* bottomStack_ = nullptr;
 
     DataGridView* resultGrid_ = nullptr;

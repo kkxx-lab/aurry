@@ -17,8 +17,11 @@
 class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
+class QHBoxLayout;
 class QLabel;
 class QPushButton;
+class QResizeEvent;
+class QVBoxLayout;
 
 namespace aurry::ui {
 
@@ -57,6 +60,9 @@ public:
     [[nodiscard]] bool isOnlyChangedColumns() const { return onlyChangedCols_; }
     void swapRelations();
 
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
 signals:
     void selectionStatsChanged(const aurry::SelectionStats& stats);
     void statusMessageChanged(const QString& text);
@@ -78,6 +84,7 @@ private:
     void updateKpiCards();
     [[nodiscard]] QString buildStatusSummaryText() const;
     void showInlineBanner(const QString& text, bool isError);
+    void updateResponsiveLayout();
     void applyTheme();
 
     IQueryEngine* engine_ = nullptr;
@@ -86,6 +93,7 @@ private:
     UiChannelScope scope_;
 
     QWidget* commandBar_ = nullptr;
+    QHBoxLayout* cmdLay_ = nullptr;
     QComboBox* leftCombo_ = nullptr;
     QPushButton* swapBtn_ = nullptr;
     QComboBox* rightCombo_ = nullptr;
@@ -94,6 +102,8 @@ private:
     OptionsTriggerButton* optionsBtn_ = nullptr;
     AurryPopover* optionsPopover_ = nullptr;
     QWidget* optionsCard_ = nullptr;
+    QWidget* optionsDisplaySection_ = nullptr;
+    QVBoxLayout* optionsDisplayLay_ = nullptr;
     QLabel* optionsIconLabel_ = nullptr;
     QDoubleSpinBox* toleranceSpin_ = nullptr;
     QCheckBox* ignoreWsCheck_ = nullptr;
@@ -131,6 +141,8 @@ private:
     bool mergedMode_ = true;
     bool onlyChangedCols_ = false;
     bool reloadingCombos_ = false;
+    bool compactButtons_ = false;
+    bool compactDisplayInOptions_ = false;
 };
 
 } // namespace aurry::ui

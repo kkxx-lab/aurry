@@ -20,8 +20,10 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QScrollArea>
 #include <QSignalBlocker>
+#include <QStyle>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -297,13 +299,15 @@ TableDiffView::TableDiffView(IQueryEngine* engine,
     commandBar_ = new QWidget(this);
     commandBar_->setObjectName(QStringLiteral("diffCommandBar"));
     commandBar_->setFixedHeight(40);
-    auto* cmdLay = new QHBoxLayout(commandBar_);
-    cmdLay->setContentsMargins(12, 0, 12, 0);
-    cmdLay->setSpacing(6);
+    cmdLay_ = new QHBoxLayout(commandBar_);
+    cmdLay_->setContentsMargins(12, 0, 12, 0);
+    cmdLay_->setSpacing(6);
 
     leftCombo_ = new QComboBox(commandBar_);
-    leftCombo_->setMinimumWidth(180);
+    leftCombo_->setMinimumWidth(110);
     leftCombo_->setMaximumWidth(230);
+    leftCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    leftCombo_->setMinimumContentsLength(8);
     leftCombo_->setFixedHeight(28);
     leftCombo_->setToolTip(QStringLiteral("基准表（对照基线）"));
 
@@ -315,8 +319,10 @@ TableDiffView::TableDiffView(IQueryEngine* engine,
     swapBtn_->setToolTip(QStringLiteral("互换基准表与对比表"));
 
     rightCombo_ = new QComboBox(commandBar_);
-    rightCombo_->setMinimumWidth(180);
+    rightCombo_->setMinimumWidth(110);
     rightCombo_->setMaximumWidth(230);
+    rightCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    rightCombo_->setMinimumContentsLength(8);
     rightCombo_->setFixedHeight(28);
     rightCombo_->setToolTip(QStringLiteral("对比表（目标对照快照）"));
 
@@ -407,6 +413,22 @@ TableDiffView::TableDiffView(IQueryEngine* engine,
     optLay->addWidget(ignoreWsCheck_);
     optLay->addWidget(ignoreCaseCheck_);
 
+    optionsDisplaySection_ = new QWidget(optionsCard_);
+    optionsDisplaySection_->setObjectName(QStringLiteral("diffOptionsDisplaySection"));
+    optionsDisplayLay_ = new QVBoxLayout(optionsDisplaySection_);
+    optionsDisplayLay_->setContentsMargins(0, 2, 0, 2);
+    optionsDisplayLay_->setSpacing(8);
+    auto* dispRule = new QFrame(optionsDisplaySection_);
+    dispRule->setObjectName(QStringLiteral("diffOptRule"));
+    dispRule->setFixedHeight(1);
+    auto* dispLbl = new QLabel(QStringLiteral("展示模式"), optionsDisplaySection_);
+    dispLbl->setProperty("secondary", true);
+    dispLbl->setFont(ThemeManager::instance().captionFont(12, true));
+    optionsDisplayLay_->addWidget(dispRule);
+    optionsDisplayLay_->addWidget(dispLbl);
+    optionsDisplaySection_->setVisible(false);
+    optLay->addWidget(optionsDisplaySection_);
+
     auto* optHint = new QLabel(QStringLiteral("调整规则后点击「开始对比」重新计算"), optionsCard_);
     optHint->setProperty("muted", true);
     optHint->setFont(ThemeManager::instance().captionFont(12));
@@ -440,20 +462,20 @@ TableDiffView::TableDiffView(IQueryEngine* engine,
     runBtn_->setCursor(Qt::PointingHandCursor);
     studio::applyButtonVariant(runBtn_, "primary");
 
-    cmdLay->addWidget(leftCombo_);
-    cmdLay->addWidget(swapBtn_);
-    cmdLay->addWidget(rightCombo_);
-    cmdLay->addSpacing(2);
-    cmdLay->addWidget(sep1);
-    cmdLay->addSpacing(2);
-    cmdLay->addWidget(keyColsBtn_);
-    cmdLay->addWidget(compareColsBtn_);
-    cmdLay->addWidget(optionsBtn_);
-    cmdLay->addStretch(1);
-    cmdLay->addWidget(diffModeSeg_);
-    cmdLay->addWidget(onlyChangedSwitch_);
-    cmdLay->addWidget(exportBtn_);
-    cmdLay->addWidget(runBtn_);
+    cmdLay_->addWidget(leftCombo_);
+    cmdLay_->addWidget(swapBtn_);
+    cmdLay_->addWidget(rightCombo_);
+    cmdLay_->addSpacing(2);
+    cmdLay_->addWidget(sep1);
+    cmdLay_->addSpacing(2);
+    cmdLay_->addWidget(keyColsBtn_);
+    cmdLay_->addWidget(compareColsBtn_);
+    cmdLay_->addWidget(optionsBtn_);
+    cmdLay_->addStretch(1);
+    cmdLay_->addWidget(diffModeSeg_);
+    cmdLay_->addWidget(onlyChangedSwitch_);
+    cmdLay_->addWidget(exportBtn_);
+    cmdLay_->addWidget(runBtn_);
     mainLay->addWidget(commandBar_);
 
     // =========================================================================
@@ -544,13 +566,103 @@ TableDiffView::TableDiffView(IQueryEngine* engine,
         }
     });
 
+    updatePickerButtonTexts();
     updateOptionsIndicator();
     updateKpiCards();
     applyTheme();
+    updateResponsiveLayout();
 }
 
 TableDiffView::~TableDiffView() {
     cancelDiff();
+}
+
+void TableDiffView::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    updateResponsiveLayout();
+}
+
+void TableDiffView::updateResponsiveLayout() {
+    const int effectiveW = (width() > 80) ? width() : 1280;
+    const bool wantCompactButtons = (effectiveW < 1160);
+    const bool wantCompactDisplay = (effectiveW < 860);
+
+    if (leftCombo_ && rightCombo_) {
+        const int minComboW = wantCompactButtons ? 110 : 180;
+        if (leftCombo_->minimumWidth() != minComboW) {
+            leftCombo_->setMinimumWidth(minComboW);
+            rightCombo_->setMinimumWidth(minComboW);
+        }
+    }
+
+    if (compactButtons_ != wantCompactButtons ||
+        (optionsBtn_ && optionsBtn_->text().isEmpty() != wantCompactButtons)) {
+        compactButtons_ = wantCompactButtons;
+
+        auto applyCompactBtn = [&](QPushButton* btn, const QString& fullLabel) {
+            if (!btn) return;
+            btn->setProperty("compactIcon", compactButtons_);
+            if (btn->style()) {
+                btn->style()->unpolish(btn);
+                btn->style()->polish(btn);
+            }
+            if (compactButtons_) {
+                btn->setText(QString());
+                btn->setFixedSize(28, 28);
+            } else {
+                btn->setMinimumWidth(0);
+                btn->setMaximumWidth(QWIDGETSIZE_MAX);
+                btn->setFixedHeight(28);
+                if (!fullLabel.isEmpty()) {
+                    btn->setText(fullLabel);
+                }
+            }
+        };
+
+        applyCompactBtn(keyColsBtn_, QString());
+        applyCompactBtn(compareColsBtn_, QString());
+        applyCompactBtn(optionsBtn_, QStringLiteral("选项"));
+        applyCompactBtn(exportBtn_, QStringLiteral("导出"));
+        updatePickerButtonTexts();
+    }
+
+    if (compactDisplayInOptions_ != wantCompactDisplay && cmdLay_ && optionsDisplayLay_ &&
+        optionsDisplaySection_ && diffModeSeg_ && onlyChangedSwitch_) {
+        compactDisplayInOptions_ = wantCompactDisplay;
+        if (compactDisplayInOptions_) {
+            cmdLay_->removeWidget(diffModeSeg_);
+            cmdLay_->removeWidget(onlyChangedSwitch_);
+            diffModeSeg_->setParent(optionsDisplaySection_);
+            onlyChangedSwitch_->setParent(optionsDisplaySection_);
+            optionsDisplayLay_->addWidget(diffModeSeg_);
+            optionsDisplayLay_->addWidget(onlyChangedSwitch_);
+            diffModeSeg_->show();
+            onlyChangedSwitch_->show();
+            optionsDisplaySection_->setVisible(true);
+        } else {
+            optionsDisplayLay_->removeWidget(diffModeSeg_);
+            optionsDisplayLay_->removeWidget(onlyChangedSwitch_);
+            diffModeSeg_->setParent(commandBar_);
+            onlyChangedSwitch_->setParent(commandBar_);
+            const int exportIdx = cmdLay_->indexOf(exportBtn_);
+            if (exportIdx >= 0) {
+                cmdLay_->insertWidget(exportIdx, diffModeSeg_);
+                cmdLay_->insertWidget(exportIdx + 1, onlyChangedSwitch_);
+            } else {
+                cmdLay_->addWidget(diffModeSeg_);
+                cmdLay_->addWidget(onlyChangedSwitch_);
+            }
+            diffModeSeg_->show();
+            onlyChangedSwitch_->show();
+            optionsDisplaySection_->setVisible(false);
+        }
+        if (optionsCard_) {
+            optionsCard_->adjustSize();
+        }
+        if (optionsPopover_ && optionsPopover_->isVisible()) {
+            optionsPopover_->adjustSize();
+        }
+    }
 }
 
 void TableDiffView::cancelDiff() {
@@ -1088,8 +1200,9 @@ void TableDiffView::showColumnPickerPopover(bool isKeyPicker) {
 }
 
 void TableDiffView::updatePickerButtonTexts() {
+    QString keyLabel;
     if (selectedKeys_.empty()) {
-        keyColsBtn_->setText(QStringLiteral("主键: 未选择"));
+        keyLabel = QStringLiteral("主键: 未选择");
     } else {
         QStringList ks;
         for (size_t i = 0; i < selectedKeys_.size() && i < 2; ++i) {
@@ -1097,18 +1210,34 @@ void TableDiffView::updatePickerButtonTexts() {
         }
         QString s = ks.join(QStringLiteral(", "));
         if (selectedKeys_.size() > 2) s += QStringLiteral(" 等 %1 列").arg(selectedKeys_.size());
-        keyColsBtn_->setText(QStringLiteral("主键: %1").arg(s));
+        keyLabel = QStringLiteral("主键: %1").arg(s);
     }
 
+    QString compareLabel;
     if (selectedCompareCols_.empty()) {
         const int nonKeyCount = std::max(
             0, static_cast<int>(commonColumns_.size()) - static_cast<int>(selectedKeys_.size()));
-        compareColsBtn_->setText(nonKeyCount > 0
-                                     ? QStringLiteral("对比列: %1 列").arg(nonKeyCount)
-                                     : QStringLiteral("对比列: 全部"));
+        compareLabel = nonKeyCount > 0 ? QStringLiteral("对比列: %1 列").arg(nonKeyCount)
+                                       : QStringLiteral("对比列: 全部");
     } else {
-        compareColsBtn_->setText(
-            QStringLiteral("对比列: %1 列").arg(selectedCompareCols_.size()));
+        compareLabel = QStringLiteral("对比列: %1 列").arg(selectedCompareCols_.size());
+    }
+
+    if (keyColsBtn_) {
+        keyColsBtn_->setToolTip(keyLabel);
+        if (compactButtons_) {
+            keyColsBtn_->setText(QString());
+        } else {
+            keyColsBtn_->setText(keyLabel);
+        }
+    }
+    if (compareColsBtn_) {
+        compareColsBtn_->setToolTip(compareLabel);
+        if (compactButtons_) {
+            compareColsBtn_->setText(QString());
+        } else {
+            compareColsBtn_->setText(compareLabel);
+        }
     }
 }
 
@@ -1354,7 +1483,8 @@ void TableDiffView::applyTheme() {
 
     commandBar_->setStyleSheet(
         QStringLiteral("QWidget#diffCommandBar { background:%1; border-bottom:1px solid %2; }"
-                       "QFrame#diffCmdSep { background:%2; }")
+                       "QFrame#diffCmdSep { background:%2; }"
+                       "QPushButton[compactIcon=\"true\"] { padding:0px; }")
             .arg(p.bg_surface.name(), p.border_hairline.name()));
 
     if (optionsCard_) {
