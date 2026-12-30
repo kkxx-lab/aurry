@@ -3,36 +3,34 @@
 #include "core/interfaces.hpp"
 #include "core/pipeline_types.hpp"
 #include "core/types.hpp"
+#include "ui/theme/aurry_controls.hpp"
 
-#include <QDialog>
 #include <QString>
 #include <QWidget>
 
-#include <atomic>
+#include <cstdint>
+#include <memory>
 #include <optional>
-#include <thread>
 #include <vector>
 
-class QCheckBox;
-class QComboBox;
-class QDoubleSpinBox;
-class QFrame;
-class QLabel;
+class QEvent;
 class QLineEdit;
-class QListWidget;
-class QPlainTextEdit;
+class QPaintEvent;
 class QPushButton;
-class QRadioButton;
-class QSpinBox;
-class QStackedWidget;
-class QTabWidget;
-class QTableWidget;
-class QTimer;
+class QResizeEvent;
+class QShowEvent;
 class QVBoxLayout;
 
 namespace aurry::ui {
 
-class DuckDbSqlHighlighter;
+class ColumnOpsStepEditor;
+class FilterStepEditor;
+class ComputeWindowStepEditor;
+class AggregatePivotStepEditor;
+class JoinSetOpStepEditor;
+class DedupeSampleStepEditor;
+class SortSliceStepEditor;
+class RawSqlStepEditor;
 
 struct StepEditorContext {
     IQueryEngine* engine = nullptr;
@@ -42,25 +40,119 @@ struct StepEditorContext {
     QString prevStepSql;
 };
 
-// 可复用的可视化递归条件树编辑器（AND/OR/NOT 嵌套、全部 20 操作符、按列对比、批量粘贴 IN 列表）
+enum class EditorLayoutMode : uint8_t {
+    FloatingSheet = 0, // Wide 760–900px standalone QDialog layout (preserves all existing tests)
+    SideDrawer = 1     // Compact 440–520px vertical-flow layout beside live scrollable DataGridView
+};
+
+// Base QWidget for all 8 step editor bodies (hosted EITHER in StepEditorDrawerHost OR XxxStepDialog)
+class StepEditorWidget : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit StepEditorWidget(QWidget* parent = nullptr);
+
+    [[nodiscard]] virtual StepKind stepKind() const noexcept = 0;
+    [[nodiscard]] virtual PipelineStep buildStep() const = 0;
+    [[nodiscard]] virtual QString headerTitle() const = 0;
+    [[nodiscard]] virtual QString headerSubtitle() const = 0;
+    [[nodiscard]] virtual QString primaryActionLabel() const = 0;
+    [[nodiscard]] virtual QString stepLabelText() const = 0;
+    virtual void setStepLabelText(const QString& label) = 0;
+    [[nodiscard]] virtual bool isDirty() const noexcept { return dirty_; }
+    virtual void setLayoutMode(EditorLayoutMode mode) { layoutMode_ = mode; }
+    [[nodiscard]] EditorLayoutMode layoutMode() const noexcept { return layoutMode_; }
+
+    [[nodiscard]] virtual QString statusText() const { return {}; }
+    [[nodiscard]] virtual int preferredDrawerWidth() const noexcept { return 460; }
+    virtual void focusPrimaryField() {}
+
+signals:
+    void dirtyChanged(bool dirty);
+    void statusTextChanged(const QString& status);
+    void submitRequested(); // triggered by Ctrl+Enter / Cmd+Return inside editor
+
+protected:
+    void setDirty(bool dirty);
+    void installSubmitShortcutOnSubtree(QWidget* root = nullptr);
+    bool eventFilter(QObject* watched, QEvent* event) override;
+    void showEvent(QShowEvent* event) override;
+
+    EditorLayoutMode layoutMode_ = EditorLayoutMode::FloatingSheet;
+    bool dirty_ = false;
+
+private:
+    bool initialFocusApplied_ = false;
+};
+
+// Factory used by MainWindow's Non-Modal StepEditorDrawerHost:
+std::unique_ptr<StepEditorWidget> createStepEditorWidget(
+    StepKind kind,
+    const PipelineStep* existing,
+    const StepEditorContext& ctx,
+    EditorLayoutMode layoutMode = EditorLayoutMode::SideDrawer,
+    QWidget* parent = nullptr);
+
+// 可复用的可视化递归条件树编辑器（2px 垂直逻辑轨 AND/OR/NOT + 响应式条件行 + Col/Aa 芯片 + 锚定批量 IN 浮层）
 class FilterTreeWidget : public QWidget {
     Q_OBJECT
 
 public:
-    explicit FilterTreeWidget(const std::vector<ColumnSchema>& columns, QWidget* parent = nullptr);
+    explicit FilterTreeWidget(const std::vector<ColumnSchema>& columns,
+                              QWidget* parent = nullptr,
+                              EditorLayoutMode layoutMode = EditorLayoutMode::FloatingSheet);
 
     void setFilterNode(const FilterNode& node);
     [[nodiscard]] FilterNode filterNode() const;
     void addConditionRow(const FilterNode& cond);
+    void setLayoutMode(EditorLayoutMode mode);
+    [[nodiscard]] EditorLayoutMode layoutMode() const noexcept { return layoutMode_; }
+    void focusFirstInput();
+
+signals:
+    void filterChanged();
 
 private:
     std::vector<ColumnSchema> columns_;
+    EditorLayoutMode layoutMode_ = EditorLayoutMode::FloatingSheet;
     QWidget* rootGroupWidget_ = nullptr;
     QVBoxLayout* outerLayout_ = nullptr;
 };
 
-// (1) 列管理与清洗编辑器
-class ColumnOpsStepDialog : public QDialog {
+// 自绘多表关联实时预检仪表（双横向匹配率进度条 + 社论级扇出倍数与膨胀警示读数）
+class JoinPreflightGauge : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit JoinPreflightGauge(QWidget* parent = nullptr);
+
+    void setIdleMessage(const QString& message);
+    void setLoading(const QString& message);
+    void setReport(const JoinPreflightReport& report);
+    void setError(const QString& error);
+
+    [[nodiscard]] bool hasReport() const noexcept { return state_ == State::Ready; }
+    [[nodiscard]] const JoinPreflightReport& report() const noexcept { return report_; }
+    [[nodiscard]] QString summaryText() const;
+
+signals:
+    void refreshRequested();
+
+protected:
+    void paintEvent(QPaintEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
+
+private:
+    enum class State { Idle, Loading, Ready, Error };
+
+    State state_ = State::Idle;
+    QString statusMessage_;
+    JoinPreflightReport report_;
+    QPushButton* refreshBtn_ = nullptr;
+};
+
+// (1) 列管理与清洗编辑器（Tier 5 独立浮层薄封装，复用 ColumnOpsStepEditor）
+class ColumnOpsStepDialog : public AurryDialogSheet {
     Q_OBJECT
 
 public:
@@ -68,47 +160,19 @@ public:
                         QWidget* parent = nullptr);
 
     [[nodiscard]] PipelineStep buildStep() const;
+    [[nodiscard]] PipelineStep resultStep() const { return buildStep(); }
     void setSpec(const ColumnOpsSpec& spec);
+    [[nodiscard]] StepEditorWidget* editorWidget() const noexcept;
 
 private:
-    void syncActionEditorFromSelection(int row);
-    void saveActionEditorToSelection();
-    void updateActionFieldVisibility();
-
-    StepEditorContext ctx_;
-    std::string stepId_;
-    std::vector<ColumnAction> actions_;
-    int currentActionIdx_ = -1;
-    bool loadingAction_ = false;
-
-    QLineEdit* labelEdit_ = nullptr;
-    QListWidget* colList_ = nullptr;
-    QCheckBox* keepOnlySelectedCheck_ = nullptr;
-    QListWidget* actionList_ = nullptr;
-
-    QComboBox* actKindCombo_ = nullptr;
-    QComboBox* actColCombo_ = nullptr;
-    QWidget* renameBox_ = nullptr;
-    QLineEdit* renameEdit_ = nullptr;
-    QWidget* castBox_ = nullptr;
-    QComboBox* castTypeCombo_ = nullptr;
-    QCheckBox* safeTryCastCheck_ = nullptr;
-    QWidget* fillBox_ = nullptr;
-    QLineEdit* fillValEdit_ = nullptr;
-    QComboBox* fillTypeCombo_ = nullptr;
-    QWidget* trimBox_ = nullptr;
-    QComboBox* trimModeCombo_ = nullptr;
-    QWidget* regexBox_ = nullptr;
-    QLineEdit* regexPatEdit_ = nullptr;
-    QLineEdit* regexRepEdit_ = nullptr;
-    QCheckBox* regexGlobalCheck_ = nullptr;
-    QWidget* splitBox_ = nullptr;
-    QLineEdit* splitDelimEdit_ = nullptr;
-    QTableWidget* splitPartsTable_ = nullptr;
+    ColumnOpsStepEditor* editor_ = nullptr;
+    AurrySheetHeader* sheetHeader_ = nullptr;
+    AurrySheetFooter* sheetFooter_ = nullptr;
+    QLineEdit* headerLabelEdit_ = nullptr;
 };
 
-// (2) 条件筛选编辑器
-class FilterStepDialog : public QDialog {
+// (2) 条件筛选编辑器（Tier 5 独立浮层薄封装，复用 FilterStepEditor）
+class FilterStepDialog : public AurryDialogSheet {
     Q_OBJECT
 
 public:
@@ -116,17 +180,20 @@ public:
                      QWidget* parent = nullptr);
 
     [[nodiscard]] PipelineStep buildStep() const;
+    [[nodiscard]] PipelineStep resultStep() const { return buildStep(); }
     void setSpec(const FilterSpec& spec);
+    [[nodiscard]] QString liveSummaryText() const;
+    [[nodiscard]] StepEditorWidget* editorWidget() const noexcept;
 
 private:
-    StepEditorContext ctx_;
-    std::string stepId_;
-    QLineEdit* labelEdit_ = nullptr;
-    FilterTreeWidget* treeWidget_ = nullptr;
+    FilterStepEditor* editor_ = nullptr;
+    AurrySheetHeader* sheetHeader_ = nullptr;
+    AurrySheetFooter* sheetFooter_ = nullptr;
+    QLineEdit* headerLabelEdit_ = nullptr;
 };
 
-// (3) 派生计算与可视化窗口函数编辑器
-class ComputeWindowStepDialog : public QDialog {
+// (3) 派生计算与可视化窗口函数编辑器（Tier 5 独立浮层薄封装，复用 ComputeWindowStepEditor）
+class ComputeWindowStepDialog : public AurryDialogSheet {
     Q_OBJECT
 
 public:
@@ -134,46 +201,19 @@ public:
                             QWidget* parent = nullptr);
 
     [[nodiscard]] PipelineStep buildStep() const;
+    [[nodiscard]] PipelineStep resultStep() const { return buildStep(); }
     void setSpec(const ComputeWindowSpec& spec);
+    [[nodiscard]] QString windowPreviewSql() const;
+    [[nodiscard]] StepEditorWidget* editorWidget() const noexcept;
 
 private:
-    void reloadItemList();
-    void loadItemIntoEditor(int idx);
-    void saveEditorToItem();
-    void rebuildCaseTable();
-
-    StepEditorContext ctx_;
-    std::string stepId_;
-    std::vector<ComputeItem> items_;
-    int currentIdx_ = -1;
-    bool loading_ = false;
-
-    QLineEdit* labelEdit_ = nullptr;
-    QListWidget* itemList_ = nullptr;
-    QLineEdit* outColEdit_ = nullptr;
-    QCheckBox* overwriteCheck_ = nullptr;
-    QTabWidget* modeTabs_ = nullptr;
-
-    // Expression
-    QPlainTextEdit* exprEdit_ = nullptr;
-
-    // CASE WHEN
-    QTableWidget* caseTable_ = nullptr;
-    QLineEdit* elseExprEdit_ = nullptr;
-
-    // Window
-    QComboBox* winFuncCombo_ = nullptr;
-    QComboBox* winTargetCombo_ = nullptr;
-    QListWidget* partitionList_ = nullptr;
-    QTableWidget* orderByTable_ = nullptr;
-    QSpinBox* ntileSpin_ = nullptr;
-    QSpinBox* offsetSpin_ = nullptr;
-    QLineEdit* defaultExprEdit_ = nullptr;
-    QComboBox* frameCombo_ = nullptr;
+    ComputeWindowStepEditor* editor_ = nullptr;
+    AurrySheetHeader* sheetHeader_ = nullptr;
+    AurrySheetFooter* sheetFooter_ = nullptr;
 };
 
-// (4) 分组汇总与透视/逆透视编辑器
-class AggregatePivotStepDialog : public QDialog {
+// (4) 分组汇总与透视/逆透视编辑器（Tier 5 独立浮层薄封装，复用 AggregatePivotStepEditor）
+class AggregatePivotStepDialog : public AurryDialogSheet {
     Q_OBJECT
 
 public:
@@ -181,42 +221,18 @@ public:
                              QWidget* parent = nullptr);
 
     [[nodiscard]] PipelineStep buildStep() const;
+    [[nodiscard]] PipelineStep resultStep() const { return buildStep(); }
     void setSpec(const AggregatePivotSpec& spec);
+    [[nodiscard]] StepEditorWidget* editorWidget() const noexcept;
 
 private:
-    void addAggRow(const AggSpec& a);
-    void updateHavingButton();
-
-    StepEditorContext ctx_;
-    std::string stepId_;
-    std::optional<FilterNode> havingFilter_;
-
-    QLineEdit* labelEdit_ = nullptr;
-    QTabWidget* modeTabs_ = nullptr;
-
-    // GroupBy
-    QListWidget* groupByList_ = nullptr;
-    QCheckBox* rollupCheck_ = nullptr;
-    QTableWidget* aggTable_ = nullptr;
-    QPushButton* havingBtn_ = nullptr;
-    QPushButton* clearHavingBtn_ = nullptr;
-
-    // Pivot
-    QListWidget* pivotRowKeysList_ = nullptr;
-    QComboBox* pivotColCombo_ = nullptr;
-    QComboBox* pivotValCombo_ = nullptr;
-    QComboBox* pivotAggCombo_ = nullptr;
-    QLineEdit* pivotInValuesEdit_ = nullptr;
-
-    // Unpivot
-    QListWidget* unpivotColsList_ = nullptr;
-    QLineEdit* unpivotNameEdit_ = nullptr;
-    QLineEdit* unpivotValEdit_ = nullptr;
-    QCheckBox* unpivotNullsCheck_ = nullptr;
+    AggregatePivotStepEditor* editor_ = nullptr;
+    AurrySheetHeader* sheetHeader_ = nullptr;
+    AurrySheetFooter* sheetFooter_ = nullptr;
 };
 
-// (5) 多表关联与集合运算编辑器（含实时异步 IQueryEngine::analyze_join 匹配率与扇出膨胀预检卡片）
-class JoinSetOpStepDialog : public QDialog {
+// (5) 多表关联与集合运算编辑器（Tier 5 独立浮层薄封装，复用 JoinSetOpStepEditor）
+class JoinSetOpStepDialog : public AurryDialogSheet {
     Q_OBJECT
 
 public:
@@ -225,49 +241,20 @@ public:
     ~JoinSetOpStepDialog() override;
 
     [[nodiscard]] PipelineStep buildStep() const;
+    [[nodiscard]] PipelineStep resultStep() const { return buildStep(); }
     void setSpec(const JoinSetOpSpec& spec);
     void triggerPreflightNow();
     [[nodiscard]] QString preflightSummaryText() const;
+    [[nodiscard]] StepEditorWidget* editorWidget() const noexcept;
 
 private:
-    void reloadRightSchema();
-    void addKeyRow(const JoinKeyPair& kp);
-    void schedulePreflight();
-    void runPreflightAsync();
-    void displayPreflightReport(const JoinPreflightReport& rep);
-    void joinPreflightThread();
-
-    StepEditorContext ctx_;
-    std::string stepId_;
-    std::vector<ColumnSchema> rightCols_;
-
-    QLineEdit* labelEdit_ = nullptr;
-    QTabWidget* modeTabs_ = nullptr;
-
-    // Join
-    QComboBox* joinRightCombo_ = nullptr;
-    QComboBox* joinTypeCombo_ = nullptr;
-    QLineEdit* rightPrefixEdit_ = nullptr;
-    QTableWidget* keysTable_ = nullptr;
-    QListWidget* rightColsList_ = nullptr;
-    QFrame* preflightCard_ = nullptr;
-    QLabel* preflightTitle_ = nullptr;
-    QLabel* preflightStats_ = nullptr;
-    QLabel* preflightWarning_ = nullptr;
-    QPushButton* preflightRefreshBtn_ = nullptr;
-    QTimer* preflightTimer_ = nullptr;
-
-    // SetOp
-    QComboBox* setRightCombo_ = nullptr;
-    QComboBox* setOpCombo_ = nullptr;
-    QCheckBox* byNameCheck_ = nullptr;
-
-    std::atomic<uint64_t> preflightGen_{0};
-    std::thread preflightWorker_;
+    JoinSetOpStepEditor* editor_ = nullptr;
+    AurrySheetHeader* sheetHeader_ = nullptr;
+    AurrySheetFooter* sheetFooter_ = nullptr;
 };
 
-// (6) 去重、查重与可复现抽样编辑器
-class DedupeSampleStepDialog : public QDialog {
+// (6) 去重、查重与可复现抽样编辑器（Tier 5 独立浮层薄封装，复用 DedupeSampleStepEditor）
+class DedupeSampleStepDialog : public AurryDialogSheet {
     Q_OBJECT
 
 public:
@@ -275,39 +262,18 @@ public:
                            QWidget* parent = nullptr);
 
     [[nodiscard]] PipelineStep buildStep() const;
+    [[nodiscard]] PipelineStep resultStep() const { return buildStep(); }
     void setSpec(const DedupeSampleSpec& spec);
+    [[nodiscard]] StepEditorWidget* editorWidget() const noexcept;
 
 private:
-    void addDedupeOrderRow(const SortSpec& s);
-
-    StepEditorContext ctx_;
-    std::string stepId_;
-
-    QLineEdit* labelEdit_ = nullptr;
-    QTabWidget* modeTabs_ = nullptr;
-
-    // Dedupe
-    QListWidget* dedupeKeysList_ = nullptr;
-    QRadioButton* keepFirstRadio_ = nullptr;
-    QRadioButton* keepLastRadio_ = nullptr;
-    QTableWidget* dedupeOrderTable_ = nullptr;
-
-    // Find Duplicates
-    QListWidget* dupKeysList_ = nullptr;
-    QRadioButton* dupIsolateRadio_ = nullptr;
-    QRadioButton* dupFlagRadio_ = nullptr;
-    QSpinBox* minDupSpin_ = nullptr;
-
-    // Sample
-    QComboBox* sampleMethodCombo_ = nullptr;
-    QComboBox* sampleSizeModeCombo_ = nullptr;
-    QDoubleSpinBox* sampleValueSpin_ = nullptr;
-    QSpinBox* seedSpin_ = nullptr;
-    QListWidget* stratifyColsList_ = nullptr;
+    DedupeSampleStepEditor* editor_ = nullptr;
+    AurrySheetHeader* sheetHeader_ = nullptr;
+    AurrySheetFooter* sheetFooter_ = nullptr;
 };
 
-// (7) 排序与切片编辑器
-class SortSliceStepDialog : public QDialog {
+// (7) 排序与切片编辑器（Tier 5 独立浮层薄封装，复用 SortSliceStepEditor）
+class SortSliceStepDialog : public AurryDialogSheet {
     Q_OBJECT
 
 public:
@@ -315,28 +281,19 @@ public:
                         QWidget* parent = nullptr);
 
     [[nodiscard]] PipelineStep buildStep() const;
+    [[nodiscard]] PipelineStep resultStep() const { return buildStep(); }
     void setSpec(const SortSliceSpec& spec);
+    [[nodiscard]] StepEditorWidget* editorWidget() const noexcept;
 
 private:
-    void addSortKeyRow(const SortSpec& s);
-    void updateSliceControls();
-
-    StepEditorContext ctx_;
-    std::string stepId_;
-
-    QLineEdit* labelEdit_ = nullptr;
-    QTableWidget* sortTable_ = nullptr;
-    QRadioButton* sliceNoneRadio_ = nullptr;
-    QRadioButton* sliceLimitRadio_ = nullptr;
-    QRadioButton* sliceTopNRadio_ = nullptr;
-    QRadioButton* sliceBottomNRadio_ = nullptr;
-    QSpinBox* limitSpin_ = nullptr;
-    QSpinBox* offsetSpin_ = nullptr;
-    QComboBox* rankColCombo_ = nullptr;
+    SortSliceStepEditor* editor_ = nullptr;
+    AurrySheetHeader* sheetHeader_ = nullptr;
+    AurrySheetFooter* sheetFooter_ = nullptr;
+    QLineEdit* headerLabelEdit_ = nullptr;
 };
 
-// (8) 内联原生 SQL 节点编辑器
-class RawSqlStepDialog : public QDialog {
+// (8) 内联原生 SQL 节点编辑器（Tier 5 独立浮层薄封装，复用 RawSqlStepEditor）
+class RawSqlStepDialog : public AurryDialogSheet {
     Q_OBJECT
 
 public:
@@ -344,14 +301,15 @@ public:
                      QWidget* parent = nullptr);
 
     [[nodiscard]] PipelineStep buildStep() const;
+    [[nodiscard]] PipelineStep resultStep() const { return buildStep(); }
     void setSpec(const RawSqlSpec& spec);
+    [[nodiscard]] StepEditorWidget* editorWidget() const noexcept;
 
 private:
-    StepEditorContext ctx_;
-    std::string stepId_;
-    QLineEdit* labelEdit_ = nullptr;
-    QPlainTextEdit* sqlEdit_ = nullptr;
-    DuckDbSqlHighlighter* highlighter_ = nullptr;
+    RawSqlStepEditor* editor_ = nullptr;
+    AurrySheetHeader* sheetHeader_ = nullptr;
+    AurrySheetFooter* sheetFooter_ = nullptr;
+    QLineEdit* headerLabelEdit_ = nullptr;
 };
 
 // 统一入口：根据步骤类型弹出专属编辑器，用户点击确认返回完整 PipelineStep

@@ -26,6 +26,45 @@ Result<JoinPreflightReport> analyze_join_on_connection(
         return Error::make(ErrorCode::InvalidArgument, "关联预检失败：至少需要指定一组关联键");
     }
 
+    bool has_non_equi = false;
+    for (const auto& k : keys) {
+        if (k.left_column.empty() || k.right_column.empty()) {
+            return Error::make(ErrorCode::InvalidArgument, "关联预检失败：关联键列名不能为空");
+        }
+        if (k.op != JoinOp::Eq) {
+            has_non_equi = true;
+        }
+    }
+
+    if (has_non_equi) {
+        JoinPreflightReport report;
+        report.has_fanout_warning = false;
+        report.fanout_ratio = 1.0;
+        report.warning_text = "含区间/非等值关联条件，跳过等值扇出预检";
+        try {
+            std::ostringstream cnt_sql;
+            cnt_sql << "WITH\n"
+                    << "_l_raw AS (\n" << clean_left << "\n)\n"
+                    << "SELECT\n"
+                    << "    (SELECT COUNT(*)::BIGINT FROM _l_raw) AS left_rows,\n"
+                    << "    (SELECT COUNT(*)::BIGINT FROM " << quote_ident(right_relation) << ") AS right_rows";
+            auto res = conn.Query(cnt_sql.str());
+            if (!res) {
+                return Error::make(ErrorCode::InternalError, "关联预检未返回查询结果");
+            }
+            if (res->HasError()) {
+                return translate_duckdb_error(res->GetError());
+            }
+            if (auto chunk = res->Fetch(); chunk && chunk->size() > 0) {
+                report.left_rows = chunk->GetValue(0, 0).GetValue<int64_t>();
+                report.right_rows = chunk->GetValue(1, 0).GetValue<int64_t>();
+            }
+            return report;
+        } catch (const std::exception& ex) {
+            return translate_duckdb_error(ex.what());
+        }
+    }
+
     std::ostringstream l_select;
     std::ostringstream r_select;
     std::ostringstream l_where;
@@ -38,9 +77,6 @@ Result<JoinPreflightReport> analyze_join_on_connection(
 
     for (size_t i = 0; i < keys.size(); ++i) {
         const auto& k = keys[i];
-        if (k.left_column.empty() || k.right_column.empty()) {
-            return Error::make(ErrorCode::InvalidArgument, "关联预检失败：关联键列名不能为空");
-        }
         const std::string alias = "__k" + std::to_string(i);
         const std::string lq = quote_ident(k.left_column);
         const std::string rq = quote_ident(k.right_column);

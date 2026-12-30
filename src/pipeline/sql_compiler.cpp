@@ -40,6 +40,43 @@ constexpr int kMaxFilterCompileDepth = 64;
     return out;
 }
 
+[[nodiscard]] std::string to_upper_ascii(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (c >= 'a' && c <= 'z') out.push_back(static_cast<char>(c - 'a' + 'A'));
+        else out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+[[nodiscard]] std::string duckdb_base_type_upper(std::string_view dtype) {
+    auto t = trim_sv(dtype);
+    size_t paren = t.find('(');
+    if (paren != std::string_view::npos) {
+        t = trim_sv(t.substr(0, paren));
+    }
+    return to_upper_ascii(t);
+}
+
+[[nodiscard]] bool is_numeric_duckdb_type(std::string_view dtype) {
+    std::string base = duckdb_base_type_upper(dtype);
+    return base == "TINYINT" || base == "SMALLINT" || base == "INTEGER" || base == "INT" ||
+           base == "INT1" || base == "INT2" || base == "INT4" || base == "INT8" ||
+           base == "BIGINT" || base == "HUGEINT" || base == "UTINYINT" ||
+           base == "USMALLINT" || base == "UINTEGER" || base == "UINT" ||
+           base == "UBIGINT" || base == "UHUGEINT" || base == "DECIMAL" ||
+           base == "NUMERIC" || base == "DEC" || base == "FLOAT" || base == "FLOAT4" ||
+           base == "FLOAT8" || base == "REAL" || base == "DOUBLE" ||
+           base == "DOUBLE PRECISION" || base == "SIGNED" || base == "SHORT" ||
+           base == "LONG";
+}
+
+[[nodiscard]] bool is_temporal_duckdb_type(std::string_view dtype) {
+    std::string base = duckdb_base_type_upper(dtype);
+    return base == "DATE" || base == "DATETIME" || base.starts_with("TIMESTAMP");
+}
+
 [[nodiscard]] bool is_file_extension(std::string_view seg) {
     std::string low = to_lower_ascii(seg);
     return low == "csv" || low == "tsv" || low == "txt" || low == "xlsx" ||
@@ -434,8 +471,20 @@ Result<CompiledStepBlocks> compile_column_ops(const ColumnOpsSpec& spec,
         switch (act.op) {
             case ColumnActionKind::Cast: {
                 AURRY_TRY(dtype, validate_duckdb_type(act.target_type));
-                std::string fn = act.safe_try_cast ? "TRY_CAST" : "CAST";
-                next_expr = fn + "(" + cur_expr + " AS " + dtype + ")";
+                if (!act.parse_format.empty() && is_temporal_duckdb_type(dtype)) {
+                    std::string parse_fn = act.safe_try_cast ? "TRY_STRPTIME" : "STRPTIME";
+                    next_expr = "CAST(" + parse_fn + "(TRIM(CAST(" + cur_expr + " AS VARCHAR)), " +
+                                quote_literal(act.parse_format) + ") AS " + dtype + ")";
+                } else if (act.clean_numeric && is_numeric_duckdb_type(dtype)) {
+                    std::string fn = act.safe_try_cast ? "TRY_CAST" : "CAST";
+                    std::string cleaned =
+                        "REGEXP_REPLACE(TRIM(CAST(" + cur_expr +
+                        " AS VARCHAR)), '[¥￥$,，\\s\\x{3000}]', '', 'g')";
+                    next_expr = fn + "(" + cleaned + " AS " + dtype + ")";
+                } else {
+                    std::string fn = act.safe_try_cast ? "TRY_CAST" : "CAST";
+                    next_expr = fn + "(" + cur_expr + " AS " + dtype + ")";
+                }
                 break;
             }
             case ColumnActionKind::FillNull: {
@@ -601,6 +650,30 @@ Result<std::string> compile_window_expr(const ComputeItem& item) {
             frame_sql = "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW";
         } else if (item.frame == WindowFrameMode::UnboundedPrecedingToUnboundedFollowing) {
             frame_sql = "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING";
+        } else if (item.frame == WindowFrameMode::SlidingRows) {
+            if (item.frame_preceding < -1 || item.frame_following < -1) {
+                return Error::make(ErrorCode::InvalidArgument,
+                                   "滚动窗口行数不能小于 -1（-1 表示 UNBOUNDED）");
+            }
+            std::string start_bound;
+            if (item.frame_preceding < 0) {
+                start_bound = "UNBOUNDED PRECEDING";
+            } else if (item.frame_preceding == 0) {
+                start_bound = "CURRENT ROW";
+            } else {
+                start_bound = std::to_string(item.frame_preceding) + " PRECEDING";
+            }
+
+            std::string end_bound;
+            if (item.frame_following < 0) {
+                end_bound = "UNBOUNDED FOLLOWING";
+            } else if (item.frame_following == 0) {
+                end_bound = "CURRENT ROW";
+            } else {
+                end_bound = std::to_string(item.frame_following) + " FOLLOWING";
+            }
+
+            frame_sql = "ROWS BETWEEN " + start_bound + " AND " + end_bound;
         } else {
             // Auto 策略：RunningSum 默认累计到当前行；LastValue 有序时默认覆盖至分区末尾
             if (item.window_func == WindowFunc::RunningSum) {
@@ -994,9 +1067,30 @@ Result<CompiledStepBlocks> compile_join_set_op(const JoinSetOpSpec& spec,
             std::string r_key_name = use_prefixed_subquery
                                          ? (spec.right_prefix + k.right_column)
                                          : k.right_column;
-            on_clause += "_l." + quote_ident(k.left_column) +
-                         (k.null_safe ? " IS NOT DISTINCT FROM " : " = ") +
-                         "_r." + quote_ident(r_key_name);
+            std::string_view op_sql = " = ";
+            switch (k.op) {
+                case JoinOp::Eq:
+                    op_sql = k.null_safe ? " IS NOT DISTINCT FROM " : " = ";
+                    break;
+                case JoinOp::Neq:
+                    op_sql = " <> ";
+                    break;
+                case JoinOp::Gt:
+                    op_sql = " > ";
+                    break;
+                case JoinOp::Gte:
+                    op_sql = " >= ";
+                    break;
+                case JoinOp::Lt:
+                    op_sql = " < ";
+                    break;
+                case JoinOp::Lte:
+                    op_sql = " <= ";
+                    break;
+            }
+            on_clause += "_l." + quote_ident(k.left_column);
+            on_clause += op_sql;
+            on_clause += "_r." + quote_ident(r_key_name);
         }
 
         std::string body = select_clause + "\nFROM " + std::string(prev_cte) + " AS _l\n" +

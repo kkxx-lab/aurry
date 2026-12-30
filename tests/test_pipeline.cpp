@@ -1152,6 +1152,323 @@ void test_sql_formatter_and_lexer() {
     }
 }
 
+// ============================================================================
+// 13. Lane A (v4 Scope Audit #6a/#6b/#6c) — 滚动窗口、智能 Cast、非等值关联与往返
+// ============================================================================
+void test_v4_sliding_window_smart_cast_non_equi_and_roundtrip() {
+    auto compiler = create_pipeline_compiler();
+
+    // 13.1 WindowFrameMode::SlidingRows — 滚动行数（含 0->CURRENT ROW 与 -1->UNBOUNDED）
+    {
+        PipelineDef p;
+        p.source_relation = "daily_sales";
+        ComputeWindowSpec cw;
+
+        ComputeItem ma7;
+        ma7.output_column = "ma_7";
+        ma7.mode = ComputeMode::Window;
+        ma7.window_func = WindowFunc::Avg;
+        ma7.target_column = "amount";
+        ma7.partition_by = {"region"};
+        ma7.order_by = {SortSpec{"dt", true, false}};
+        ma7.frame = WindowFrameMode::SlidingRows;
+        ma7.frame_preceding = 6;
+        ma7.frame_following = 0;
+        cw.items.push_back(ma7);
+
+        ComputeItem centered;
+        centered.output_column = "win_3_2";
+        centered.mode = ComputeMode::Window;
+        centered.window_func = WindowFunc::Sum;
+        centered.target_column = "amount";
+        centered.order_by = {SortSpec{"dt", true, false}};
+        centered.frame = WindowFrameMode::SlidingRows;
+        centered.frame_preceding = 3;
+        centered.frame_following = 2;
+        cw.items.push_back(centered);
+
+        ComputeItem tail_unbounded;
+        tail_unbounded.output_column = "fwd_sum";
+        tail_unbounded.mode = ComputeMode::Window;
+        tail_unbounded.window_func = WindowFunc::Sum;
+        tail_unbounded.target_column = "amount";
+        tail_unbounded.order_by = {SortSpec{"dt", true, false}};
+        tail_unbounded.frame = WindowFrameMode::SlidingRows;
+        tail_unbounded.frame_preceding = 0;
+        tail_unbounded.frame_following = -1;
+        cw.items.push_back(tail_unbounded);
+
+        ComputeItem head_unbounded;
+        head_unbounded.output_column = "upto_next1";
+        head_unbounded.mode = ComputeMode::Window;
+        head_unbounded.window_func = WindowFunc::Max;
+        head_unbounded.target_column = "amount";
+        head_unbounded.order_by = {SortSpec{"dt", true, false}};
+        head_unbounded.frame = WindowFrameMode::SlidingRows;
+        head_unbounded.frame_preceding = -1;
+        head_unbounded.frame_following = 1;
+        cw.items.push_back(head_unbounded);
+
+        p.steps.push_back(PipelineStep{"cw_s", StepKind::ComputeWindow, "滚动窗口", true, cw});
+        auto res = compiler->compile(p);
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_TRUE(contains(
+            res->sql,
+            "AVG(\"amount\") OVER (PARTITION BY \"region\" ORDER BY \"dt\" ASC NULLS LAST "
+            "ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) AS \"ma_7\""));
+        AURRY_EXPECT_TRUE(contains(
+            res->sql,
+            "SUM(\"amount\") OVER (ORDER BY \"dt\" ASC NULLS LAST "
+            "ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING) AS \"win_3_2\""));
+        AURRY_EXPECT_TRUE(contains(
+            res->sql,
+            "SUM(\"amount\") OVER (ORDER BY \"dt\" ASC NULLS LAST "
+            "ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS \"fwd_sum\""));
+        AURRY_EXPECT_TRUE(contains(
+            res->sql,
+            "MAX(\"amount\") OVER (ORDER BY \"dt\" ASC NULLS LAST "
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) AS \"upto_next1\""));
+
+        // 非法窗口行数 (< -1) 报错拦截
+        PipelineDef bad_p = p;
+        auto bad_cw = cw;
+        bad_cw.items[0].frame_preceding = -2;
+        bad_p.steps[0].spec = bad_cw;
+        AURRY_EXPECT_FALSE(compiler->compile(bad_p).has_value());
+    }
+
+    // 13.2 Smart Cast: clean_numeric (千分位/货币符号) 与 parse_format (TRY_STRPTIME / STRPTIME)
+    {
+        PipelineDef p;
+        p.source_relation = "messy_cn";
+        ColumnOpsSpec co;
+
+        ColumnAction clean_dec;
+        clean_dec.op = ColumnActionKind::Cast;
+        clean_dec.column = "金额文本";
+        clean_dec.target_type = "DECIMAL(18,2)";
+        clean_dec.safe_try_cast = true;
+        clean_dec.clean_numeric = true;
+        co.actions.push_back(clean_dec);
+
+        ColumnAction clean_int_strict;
+        clean_int_strict.op = ColumnActionKind::Cast;
+        clean_int_strict.column = "数量文本";
+        clean_int_strict.target_type = "BIGINT";
+        clean_int_strict.safe_try_cast = false;
+        clean_int_strict.clean_numeric = true;
+        co.actions.push_back(clean_int_strict);
+
+        ColumnAction parse_dt;
+        parse_dt.op = ColumnActionKind::Cast;
+        parse_dt.column = "日期文本";
+        parse_dt.target_type = "DATE";
+        parse_dt.safe_try_cast = true;
+        parse_dt.parse_format = "%Y年%m月%d日";
+        co.actions.push_back(parse_dt);
+
+        ColumnAction parse_ts_strict;
+        parse_ts_strict.op = ColumnActionKind::Cast;
+        parse_ts_strict.column = "时间文本";
+        parse_ts_strict.target_type = "TIMESTAMP";
+        parse_ts_strict.safe_try_cast = false;
+        parse_ts_strict.parse_format = "%Y/%m/%d %H:%M:%S";
+        co.actions.push_back(parse_ts_strict);
+
+        // clean_numeric 对非数值类型 (VARCHAR) 不应套 REGEXP_REPLACE
+        ColumnAction non_num_cast;
+        non_num_cast.op = ColumnActionKind::Cast;
+        non_num_cast.column = "代码";
+        non_num_cast.target_type = "VARCHAR";
+        non_num_cast.clean_numeric = true;
+        co.actions.push_back(non_num_cast);
+
+        p.steps.push_back(PipelineStep{"co_s", StepKind::ColumnOps, "智能转换", true, co});
+        auto res = compiler->compile(p);
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_TRUE(contains(
+            res->sql,
+            "TRY_CAST(REGEXP_REPLACE(TRIM(CAST(\"金额文本\" AS VARCHAR)), "
+            "'[¥￥$,，\\s\\x{3000}]', '', 'g') AS DECIMAL(18,2)) AS \"金额文本\""));
+        AURRY_EXPECT_TRUE(contains(
+            res->sql,
+            "CAST(REGEXP_REPLACE(TRIM(CAST(\"数量文本\" AS VARCHAR)), "
+            "'[¥￥$,，\\s\\x{3000}]', '', 'g') AS BIGINT) AS \"数量文本\""));
+        AURRY_EXPECT_TRUE(contains(
+            res->sql,
+            "CAST(TRY_STRPTIME(TRIM(CAST(\"日期文本\" AS VARCHAR)), '%Y年%m月%d日') AS DATE) AS \"日期文本\""));
+        AURRY_EXPECT_TRUE(contains(
+            res->sql,
+            "CAST(STRPTIME(TRIM(CAST(\"时间文本\" AS VARCHAR)), '%Y/%m/%d %H:%M:%S') AS TIMESTAMP) AS \"时间文本\""));
+        AURRY_EXPECT_TRUE(contains(res->sql, "TRY_CAST(\"代码\" AS VARCHAR) AS \"代码\""));
+    }
+
+    // 13.3 Non-Equi / Range Join Operators (Eq / null_safe / Neq / Gt / Gte / Lt / Lte)
+    {
+        PipelineDef p;
+        p.source_relation = "tx";
+        JoinSetOpSpec js;
+        js.mode = JoinSetMode::Join;
+        js.right_source = "rate_tiers";
+        js.join_type = JoinType::Left;
+        js.right_prefix = "tier_";
+        js.keys = {
+            JoinKeyPair{"category", "cat", false, JoinOp::Eq},
+            JoinKeyPair{"sub_cat", "sub", true, JoinOp::Eq},
+            JoinKeyPair{"tx_date", "start_date", false, JoinOp::Gte},
+            JoinKeyPair{"tx_date", "end_date", false, JoinOp::Lte},
+            JoinKeyPair{"amount", "min_amt", false, JoinOp::Gt},
+            JoinKeyPair{"amount", "max_amt", false, JoinOp::Lt},
+            JoinKeyPair{"status", "excluded_status", false, JoinOp::Neq},
+        };
+        p.steps.push_back(PipelineStep{"j_ne", StepKind::JoinSetOp, "区间关联", true, js});
+        auto res = compiler->compile(p);
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_TRUE(contains(res->sql, "_l.\"category\" = _r.\"tier_cat\""));
+        AURRY_EXPECT_TRUE(contains(res->sql, "_l.\"sub_cat\" IS NOT DISTINCT FROM _r.\"tier_sub\""));
+        AURRY_EXPECT_TRUE(contains(res->sql, "_l.\"tx_date\" >= _r.\"tier_start_date\""));
+        AURRY_EXPECT_TRUE(contains(res->sql, "_l.\"tx_date\" <= _r.\"tier_end_date\""));
+        AURRY_EXPECT_TRUE(contains(res->sql, "_l.\"amount\" > _r.\"tier_min_amt\""));
+        AURRY_EXPECT_TRUE(contains(res->sql, "_l.\"amount\" < _r.\"tier_max_amt\""));
+        AURRY_EXPECT_TRUE(contains(res->sql, "_l.\"status\" <> _r.\"tier_excluded_status\""));
+    }
+
+    // 13.4 无损 JSON 往返（含全部新字段）+ 缺省旧版本 JSON 100% 向后兼容
+    {
+        PipelineDef orig;
+        orig.version = 1;
+        orig.source_relation = "raw_t";
+
+        ColumnOpsSpec co;
+        ColumnAction ca;
+        ca.op = ColumnActionKind::Cast;
+        ca.column = "price";
+        ca.target_type = "DECIMAL(18,2)";
+        ca.safe_try_cast = true;
+        ca.clean_numeric = true;
+        ca.parse_format = "%Y%m%d";
+        co.actions.push_back(ca);
+        orig.steps.push_back(PipelineStep{"s_co", StepKind::ColumnOps, "智能转型", true, co});
+
+        ComputeWindowSpec cw;
+        ComputeItem ci;
+        ci.output_column = "ma7";
+        ci.mode = ComputeMode::Window;
+        ci.window_func = WindowFunc::Avg;
+        ci.target_column = "price";
+        ci.order_by = {SortSpec{"dt", true, false}};
+        ci.frame = WindowFrameMode::SlidingRows;
+        ci.frame_preceding = 6;
+        ci.frame_following = 1;
+        cw.items.push_back(ci);
+        orig.steps.push_back(PipelineStep{"s_cw", StepKind::ComputeWindow, "滚动均值", true, cw});
+
+        JoinSetOpSpec js;
+        js.mode = JoinSetMode::Join;
+        js.right_source = "tiers";
+        js.join_type = JoinType::Inner;
+        js.keys = {
+            JoinKeyPair{"dt", "start_dt", false, JoinOp::Gte},
+            JoinKeyPair{"dt", "end_dt", false, JoinOp::Lte},
+            JoinKeyPair{"tag", "bad_tag", false, JoinOp::Neq},
+        };
+        orig.steps.push_back(PipelineStep{"s_js", StepKind::JoinSetOp, "区间关联", true, js});
+
+        Json j1 = compiler->pipeline_to_json(orig);
+        std::string dump1 = j1.dump(2);
+        auto parsed = Json::parse(dump1);
+        AURRY_EXPECT_TRUE(parsed.has_value());
+        auto decoded = compiler->pipeline_from_json(*parsed);
+        AURRY_EXPECT_TRUE(decoded.has_value());
+        AURRY_EXPECT_EQ(dump1, compiler->pipeline_to_json(*decoded).dump(2));
+
+        const auto& dec_co = std::get<ColumnOpsSpec>(decoded->steps[0].spec);
+        AURRY_EXPECT_TRUE(dec_co.actions[0].clean_numeric);
+        AURRY_EXPECT_EQ(dec_co.actions[0].parse_format, std::string("%Y%m%d"));
+
+        const auto& dec_cw = std::get<ComputeWindowSpec>(decoded->steps[1].spec);
+        AURRY_EXPECT_TRUE(dec_cw.items[0].frame == WindowFrameMode::SlidingRows);
+        AURRY_EXPECT_EQ(dec_cw.items[0].frame_preceding, int32_t{6});
+        AURRY_EXPECT_EQ(dec_cw.items[0].frame_following, int32_t{1});
+
+        const auto& dec_js = std::get<JoinSetOpSpec>(decoded->steps[2].spec);
+        AURRY_EXPECT_EQ(dec_js.keys.size(), size_t{3});
+        AURRY_EXPECT_TRUE(dec_js.keys[0].op == JoinOp::Gte);
+        AURRY_EXPECT_TRUE(dec_js.keys[1].op == JoinOp::Lte);
+        AURRY_EXPECT_TRUE(dec_js.keys[2].op == JoinOp::Neq);
+
+        // 向后兼容：旧版 JSON 不含 clean_numeric / parse_format / frame_preceding / frame_following / op
+        auto legacy_json = Json::parse(R"({
+            "version": 1,
+            "source_relation": "legacy_t",
+            "steps": [
+                {
+                    "id": "st1",
+                    "kind": "column_ops",
+                    "spec": {
+                        "actions": [{"op": "cast", "column": "amt", "target_type": "DOUBLE"}]
+                    }
+                },
+                {
+                    "id": "st2",
+                    "kind": "compute_window",
+                    "spec": {
+                        "items": [{
+                            "output_column": "s",
+                            "mode": "window",
+                            "window_func": "sum",
+                            "target_column": "amt",
+                            "frame": "auto"
+                        }]
+                    }
+                },
+                {
+                    "id": "st3",
+                    "kind": "join_set_op",
+                    "spec": {
+                        "mode": "join",
+                        "right_source": "r",
+                        "keys": [{"left_column": "k", "right_column": "k", "null_safe": true}]
+                    }
+                }
+            ]
+        })");
+        AURRY_EXPECT_TRUE(legacy_json.has_value());
+        auto leg = compiler->pipeline_from_json(*legacy_json);
+        AURRY_EXPECT_TRUE(leg.has_value());
+        if (leg.has_value()) {
+            const auto& lco = std::get<ColumnOpsSpec>(leg->steps[0].spec);
+            AURRY_EXPECT_FALSE(lco.actions[0].clean_numeric);
+            AURRY_EXPECT_TRUE(lco.actions[0].parse_format.empty());
+
+            const auto& lcw = std::get<ComputeWindowSpec>(leg->steps[1].spec);
+            AURRY_EXPECT_EQ(lcw.items[0].frame_preceding, int32_t{6});
+            AURRY_EXPECT_EQ(lcw.items[0].frame_following, int32_t{0});
+
+            const auto& ljs = std::get<JoinSetOpSpec>(leg->steps[2].spec);
+            AURRY_EXPECT_TRUE(ljs.keys[0].null_safe);
+            AURRY_EXPECT_TRUE(ljs.keys[0].op == JoinOp::Eq);
+        }
+
+        // 非法 op 字符串应被拒绝
+        auto bad_op_json = Json::parse(R"({
+            "version": 1,
+            "source_relation": "t",
+            "steps": [{
+                "id": "j1",
+                "kind": "join_set_op",
+                "spec": {
+                    "mode": "join",
+                    "right_source": "r",
+                    "keys": [{"left_column": "a", "right_column": "b", "op": "like"}]
+                }
+            }]
+        })");
+        AURRY_EXPECT_TRUE(bad_op_json.has_value());
+        AURRY_EXPECT_FALSE(compiler->pipeline_from_json(*bad_op_json).has_value());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1167,5 +1484,6 @@ int main() {
     test_diff_compiler();
     test_pipeline_codec_roundtrip_and_validation();
     test_sql_formatter_and_lexer();
+    test_v4_sliding_window_smart_cast_non_equi_and_roundtrip();
     return aurry_test_summary("test_pipeline");
 }

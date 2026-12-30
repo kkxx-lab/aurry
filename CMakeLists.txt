@@ -9,12 +9,30 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# 便捷默认前缀路径（可通过 -DCMAKE_PREFIX_PATH 覆盖）
-list(APPEND CMAKE_PREFIX_PATH
-    "/Users/kkxx/Qt/6.8.3/macos"
-    "/opt/homebrew"
-    "/opt/homebrew/opt/duckdb"
-)
+# 可选默认前缀路径提示（仅当本地存在时追加，不强制任何用户私目录，支持 -DCMAKE_PREFIX_PATH 覆盖）
+if(APPLE)
+    foreach(_aurry_hint IN ITEMS
+        "$ENV{QTDIR}"
+        "/Users/kkxx/Qt/6.8.3/macos"
+        "/opt/homebrew"
+        "/opt/homebrew/opt/duckdb"
+        "/usr/local"
+        "/usr/local/opt/duckdb"
+    )
+        if(_aurry_hint AND EXISTS "${_aurry_hint}")
+            list(APPEND CMAKE_PREFIX_PATH "${_aurry_hint}")
+        endif()
+    endforeach()
+elseif(DEFINED ENV{QTDIR} AND EXISTS "$ENV{QTDIR}")
+    list(APPEND CMAKE_PREFIX_PATH "$ENV{QTDIR}")
+endif()
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+
+# 静态内嵌 DuckDB 选项（默认开启，消除外部 libduckdb 动态库路径依赖）
+option(AURRY_STATIC_DUCKDB
+    "Link DuckDB statically to eliminate external libduckdb runtime dependency"
+    ON)
 
 # 依赖发现（100% 离线原生依赖，零 Python / 零 WebEngine / 零网络拉取）
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Concurrent Svg SvgWidgets Test)
@@ -23,15 +41,35 @@ find_package(ZLIB REQUIRED)
 find_package(Iconv REQUIRED)
 find_package(SQLite3 REQUIRED)
 
-# 公共编译选项接口
+include(AurryDuckDBStatic)
+include(AurryPackaging)
+
+# 公共编译选项接口（跨平台支持 AppleClang / Clang / GCC / MSVC）
 add_library(aurry_build_options INTERFACE)
 target_compile_features(aurry_build_options INTERFACE cxx_std_26)
-target_compile_options(aurry_build_options INTERFACE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wno-gnu-zero-variadic-macro-arguments
-)
+if(MSVC)
+    target_compile_options(aurry_build_options INTERFACE
+        /W4
+        /utf-8
+        /permissive-
+        /Zc:__cplusplus
+    )
+    target_compile_definitions(aurry_build_options INTERFACE
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+    )
+else()
+    target_compile_options(aurry_build_options INTERFACE
+        -Wall
+        -Wextra
+        -Wpedantic
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(aurry_build_options INTERFACE
+            -Wno-gnu-zero-variadic-macro-arguments
+        )
+    endif()
+endif()
 
 # ============================================================================
 # 1. aurry_core — 纯 C++26 STL 共享契约层（零 Qt / 零 DuckDB 依赖）
@@ -71,8 +109,8 @@ add_library(aurry_engine STATIC
 target_include_directories(aurry_engine PRIVATE ${DuckDB_INCLUDE_DIRS})
 target_link_libraries(aurry_engine
     PUBLIC aurry_core
-    PRIVATE duckdb
 )
+aurry_link_duckdb(aurry_engine)
 
 # ============================================================================
 # 4. aurry_ingest — 100% 离线数据接入与导出（GBK/XLSX/CSV/Parquet/JSON/SQLite/DuckDB）
@@ -94,8 +132,12 @@ target_link_libraries(aurry_ingest
 # 5. aurry_ui_grid — 主题、高密度虚拟分页网格、迷你分布表头与原生探索性图表
 # ============================================================================
 add_library(aurry_ui_grid STATIC
+    src/ui/theme/embedded_resources.hpp
+    src/ui/theme/embedded_resources.cpp
     src/ui/theme/theme_manager.hpp
     src/ui/theme/theme_manager.cpp
+    src/ui/theme/aurry_controls.hpp
+    src/ui/theme/aurry_controls.cpp
     src/ui/grid/virtual_table_model.cpp
     src/ui/grid/profile_header_view.cpp
     src/ui/grid/column_profile_drawer.cpp
@@ -108,6 +150,26 @@ add_library(aurry_ui_grid STATIC
 set_target_properties(aurry_ui_grid PROPERTIES AUTOMOC ON)
 target_link_libraries(aurry_ui_grid
     PUBLIC aurry_core Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Svg
+)
+
+# 内嵌 OFL 1.1 静态三语字体栈（Inter v4.1 / IBM Plex Sans SC Hinted 400-500-600 / JetBrains Mono v2.304）与 Qt 中文翻译
+# 降低 rcc --threshold 至 10%，使用跨平台内置 zlib 压缩大字体资源，减小二进制体积约 10 MB
+qt_add_resources(aurry_ui_grid "aurry_embedded_assets"
+    PREFIX "/aurry"
+    BASE "${CMAKE_CURRENT_SOURCE_DIR}/resources"
+    OPTIONS --compress-algo zlib --compress 6 --threshold 10
+    FILES
+        resources/fonts/Inter-Regular.ttf
+        resources/fonts/Inter-Medium.ttf
+        resources/fonts/Inter-SemiBold.ttf
+        resources/fonts/IBMPlexSansSC-Regular.ttf
+        resources/fonts/IBMPlexSansSC-Medium.ttf
+        resources/fonts/IBMPlexSansSC-SemiBold.ttf
+        resources/fonts/JetBrainsMono-Regular.ttf
+        resources/fonts/JetBrainsMono-Medium.ttf
+        resources/fonts/JetBrainsMono-SemiBold.ttf
+        resources/fonts/LICENSES.txt
+        resources/i18n/qtbase_zh_CN.qm
 )
 
 # ============================================================================
@@ -139,6 +201,7 @@ add_executable(aurry
 )
 set_target_properties(aurry PROPERTIES AUTOMOC ON)
 target_link_libraries(aurry PRIVATE aurry_ui_studio)
+aurry_configure_executable_packaging(aurry)
 
 # ============================================================================
 # 8. 单元与集成测试（CTest）

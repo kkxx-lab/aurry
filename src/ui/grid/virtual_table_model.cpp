@@ -10,13 +10,18 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <limits>
+#include <xlocale.h>
 
 namespace aurry::ui {
 
 namespace {
 
 constexpr int kMaxDisplayTextChars = 280;
+constexpr std::string_view kOldPrefix = "旧__";
+constexpr std::string_view kNewPrefix = "新__";
 
 QString compactCellPreview(const std::string& raw) {
     QString s = QString::fromUtf8(raw.data(), static_cast<qsizetype>(raw.size()));
@@ -34,9 +39,6 @@ QString compactCellPreview(const std::string& raw) {
 }
 
 std::string stripDiffPrefix(const std::string& colName) {
-    // 兼容 "旧__col" / "新__col" 命名约定
-    static constexpr std::string_view kOldPrefix = "旧__";
-    static constexpr std::string_view kNewPrefix = "新__";
     if (colName.rfind(kOldPrefix, 0) == 0) {
         return colName.substr(kOldPrefix.size());
     }
@@ -60,6 +62,73 @@ bool csvContainsToken(std::string_view csv, std::string_view token) {
         pos = comma + 1;
     }
     return false;
+}
+
+std::optional<double> parseNumericHint(const CellValue& cell, const ColumnSchema& schema) {
+    if (cell.is_null) return std::nullopt;
+    if (cell.numeric_hint.has_value()) {
+        return std::isfinite(*cell.numeric_hint) ? cell.numeric_hint : std::nullopt;
+    }
+    if (!is_numeric_category(schema.category) || schema.is_code_like || cell.text.empty()) {
+        return std::nullopt;
+    }
+    static locale_t cLoc = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+    char* endPtr = nullptr;
+    const double v = strtod_l(cell.text.c_str(), &endPtr, cLoc);
+    if (endPtr == cell.text.c_str()) return std::nullopt;
+    while (*endPtr == ' ' || *endPtr == '\t') ++endPtr;
+    if (*endPtr != '\0' || !std::isfinite(v)) return std::nullopt;
+    return v;
+}
+
+QString formatDeltaNumber(double delta, bool thousandSep) {
+    if (!std::isfinite(delta) || std::abs(delta) < 1e-12) return {};
+    const QChar sign = (delta > 0.0) ? QLatin1Char('+') : QLatin1Char('-');
+    const double absVal = std::abs(delta);
+    QString num;
+    if (std::abs(absVal - std::round(absVal)) < 1e-6 && absVal < 1e12) {
+        num = QString::number(std::llround(absVal));
+    } else {
+        num = QString::number(absVal, 'f', 2);
+        if (num.endsWith(QStringLiteral(".00"))) {
+            num.chop(3);
+        }
+    }
+    if (thousandSep) {
+        const std::string grouped = format_number_grouped(num.toStdString(), true);
+        num = QString::fromUtf8(grouped.data(), static_cast<qsizetype>(grouped.size()));
+    }
+    return QString(sign) + num;
+}
+
+void drawNullPill(QPainter* painter, const QRect& contentRect, int align,
+                  const ThemeManager& tm, const ThemePalette& p, bool isDark) {
+    const QFont nullFont = tm.monoFont(11.0, false);
+    painter->setFont(nullFont);
+    const QString nullLabel = QStringLiteral("NULL");
+    const QFontMetrics fm(nullFont);
+    const int pillW = fm.horizontalAdvance(nullLabel) + 10;
+    const int pillH = 18;
+    int pillX = contentRect.left();
+    if (align & Qt::AlignRight) {
+        pillX = contentRect.right() - pillW;
+    } else if (align & Qt::AlignHCenter) {
+        pillX = contentRect.center().x() - pillW / 2;
+    }
+    pillX = std::max(contentRect.left(), pillX);
+    const QRect pillRect(pillX, contentRect.center().y() - pillH / 2,
+                         std::min(pillW, contentRect.width()), pillH);
+
+    painter->setPen(Qt::NoPen);
+    QColor pillBg = p.text_primary;
+    pillBg.setAlphaF(isDark ? 0.07 : 0.05);
+    painter->setBrush(pillBg);
+    painter->drawRoundedRect(pillRect, 4.0, 4.0);
+
+    QColor pillFg = p.text_primary;
+    pillFg.setAlphaF(0.48);
+    painter->setPen(pillFg);
+    painter->drawText(pillRect, Qt::AlignCenter, nullLabel);
 }
 
 } // namespace
@@ -109,6 +178,10 @@ void VirtualTableModel::setQuery(const QString& sql, const QString& groupKey) {
     beginResetModel();
     columns_.clear();
     total_rows_ = 0;
+    col_max_abs_.clear();
+    col_sample_distinct_.clear();
+    col_sample_distinct_count_.clear();
+    col_profile_distinct_.clear();
     detectSpecialColumns();
     endResetModel();
 
@@ -137,7 +210,12 @@ void VirtualTableModel::setStaticResult(const QueryResultTable& result) {
     columns_ = result.columns;
     static_rows_ = result.rows;
     total_rows_ = static_cast<int64_t>(static_rows_.size());
+    col_max_abs_.assign(columns_.size(), 0.0);
+    col_sample_distinct_.assign(columns_.size(), std::array<double, 3>{0.0, 0.0, 0.0});
+    col_sample_distinct_count_.assign(columns_.size(), 0);
+    col_profile_distinct_.assign(columns_.size(), -1);
     detectSpecialColumns();
+    updateNumericExtentsFromRows(static_rows_);
     endResetModel();
 
     emit queryFinished(total_rows_, static_cast<int>(columns_.size()), result.elapsed_ms);
@@ -156,10 +234,15 @@ void VirtualTableModel::clear() {
     queued_fetch_pages_.clear();
     fetch_dispatch_scheduled_ = false;
     clearSearchState();
+    clearHoverHighlight();
 
     beginResetModel();
     columns_.clear();
     total_rows_ = 0;
+    col_max_abs_.clear();
+    col_sample_distinct_.clear();
+    col_sample_distinct_count_.clear();
+    col_profile_distinct_.clear();
     detectSpecialColumns();
     endResetModel();
 }
@@ -177,6 +260,71 @@ void VirtualTableModel::setDiffHighlightMode(bool enabled) {
     diff_highlight_mode_ = enabled;
     if (rowCount() > 0 && columnCount() > 0) {
         emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1));
+    }
+}
+
+void VirtualTableModel::setDiffMergedMode(bool merged) {
+    if (diff_merged_mode_ == merged) return;
+    diff_merged_mode_ = merged;
+    if (rowCount() > 0 && columnCount() > 0) {
+        emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1));
+    }
+}
+
+void VirtualTableModel::setInlineDataBarsEnabled(bool enabled) {
+    if (inline_data_bars_ == enabled) return;
+    inline_data_bars_ = enabled;
+    if (rowCount() > 0 && columnCount() > 0) {
+        emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1),
+                         {GridRoles::InlineBarRatioRole});
+    }
+}
+
+void VirtualTableModel::setColumnDistinctCounts(
+    const std::unordered_map<std::string, int64_t>& counts) {
+    col_profile_distinct_.assign(columns_.size(), -1);
+    for (size_t c = 0; c < columns_.size(); ++c) {
+        if (auto it = counts.find(columns_[c].name); it != counts.end()) {
+            col_profile_distinct_[c] = it->second;
+        }
+    }
+    if (rowCount() > 0 && columnCount() > 0) {
+        emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1),
+                         {GridRoles::InlineBarRatioRole});
+    }
+}
+
+void VirtualTableModel::setHoverHighlight(const QString& column, const QString& value,
+                                          bool isNull) {
+    hover_highlight_col_name_ = column;
+    hover_highlight_val_ = value;
+    hover_highlight_is_null_ = isNull;
+    hover_highlight_col_ = -1;
+
+    if (!column.isEmpty()) {
+        const std::string colStd = column.toStdString();
+        for (int i = 0; i < static_cast<int>(columns_.size()); ++i) {
+            if (columns_[static_cast<size_t>(i)].name == colStd) {
+                hover_highlight_col_ = i;
+                break;
+            }
+        }
+    }
+    if (rowCount() > 0 && columnCount() > 0) {
+        emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1),
+                         {GridRoles::IsHoverHighlightedRole});
+    }
+}
+
+void VirtualTableModel::clearHoverHighlight() {
+    if (hover_highlight_col_ < 0 && hover_highlight_col_name_.isEmpty()) return;
+    hover_highlight_col_ = -1;
+    hover_highlight_col_name_.clear();
+    hover_highlight_val_.clear();
+    hover_highlight_is_null_ = false;
+    if (rowCount() > 0 && columnCount() > 0) {
+        emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1),
+                         {GridRoles::IsHoverHighlightedRole});
     }
 }
 
@@ -207,12 +355,91 @@ void VirtualTableModel::detectSpecialColumns() {
     rollup_level_col_ = -1;
     diff_status_col_ = -1;
     changed_cols_col_ = -1;
-    for (int i = 0; i < static_cast<int>(columns_.size()); ++i) {
+    hover_highlight_col_ = -1;
+
+    const size_t n = columns_.size();
+    old_to_new_col_.assign(n, -1);
+    is_old_diff_col_.assign(n, false);
+    is_new_diff_col_.assign(n, false);
+
+    std::unordered_map<std::string, int> newColByBase;
+    for (int i = 0; i < static_cast<int>(n); ++i) {
         const auto& name = columns_[static_cast<size_t>(i)].name;
         if (name == "_rollup_level") rollup_level_col_ = i;
         else if (name == "_diff_status") diff_status_col_ = i;
         else if (name == "_changed_cols") changed_cols_col_ = i;
+
+        if (!hover_highlight_col_name_.isEmpty() && name == hover_highlight_col_name_.toStdString()) {
+            hover_highlight_col_ = i;
+        }
+        if (name.rfind(kOldPrefix, 0) == 0) {
+            is_old_diff_col_[static_cast<size_t>(i)] = true;
+        } else if (name.rfind(kNewPrefix, 0) == 0) {
+            is_new_diff_col_[static_cast<size_t>(i)] = true;
+            newColByBase[name.substr(kNewPrefix.size())] = i;
+        }
     }
+
+    for (int i = 0; i < static_cast<int>(n); ++i) {
+        if (!is_old_diff_col_[static_cast<size_t>(i)]) continue;
+        const std::string base = columns_[static_cast<size_t>(i)].name.substr(kOldPrefix.size());
+        auto it = newColByBase.find(base);
+        if (it != newColByBase.end()) {
+            old_to_new_col_[static_cast<size_t>(i)] = it->second;
+        }
+    }
+}
+
+void VirtualTableModel::updateNumericExtentsFromRows(
+    const std::vector<std::vector<CellValue>>& rows) {
+    const size_t colCount = columns_.size();
+    if (col_max_abs_.size() != colCount) {
+        col_max_abs_.assign(colCount, 0.0);
+    }
+    if (col_sample_distinct_.size() != colCount) {
+        col_sample_distinct_.assign(colCount, std::array<double, 3>{0.0, 0.0, 0.0});
+        col_sample_distinct_count_.assign(colCount, 0);
+    }
+    const size_t limitRows = std::min<size_t>(rows.size(), 512);
+    for (size_t r = 0; r < limitRows; ++r) {
+        const auto& row = rows[r];
+        const size_t cLim = std::min(colCount, row.size());
+        for (size_t c = 0; c < cLim; ++c) {
+            const auto& schema = columns_[c];
+            if (!is_numeric_category(schema.category) || schema.is_code_like) continue;
+            if (auto v = parseNumericHint(row[c], schema)) {
+                col_max_abs_[c] = std::max(col_max_abs_[c], std::abs(*v));
+                uint8_t& dcnt = col_sample_distinct_count_[c];
+                if (dcnt < 3) {
+                    bool seen = false;
+                    for (uint8_t k = 0; k < dcnt; ++k) {
+                        if (std::abs(col_sample_distinct_[c][k] - *v) <= 1e-12) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) {
+                        col_sample_distinct_[c][dcnt++] = *v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+int VirtualTableModel::pairedNewColumnFor(int oldCol) const {
+    if (oldCol < 0 || oldCol >= static_cast<int>(old_to_new_col_.size())) return -1;
+    return old_to_new_col_[static_cast<size_t>(oldCol)];
+}
+
+bool VirtualTableModel::isOldDiffColumn(int col) const {
+    if (col < 0 || col >= static_cast<int>(is_old_diff_col_.size())) return false;
+    return is_old_diff_col_[static_cast<size_t>(col)];
+}
+
+bool VirtualTableModel::isNewDiffColumn(int col) const {
+    if (col < 0 || col >= static_cast<int>(is_new_diff_col_.size())) return false;
+    return is_new_diff_col_[static_cast<size_t>(col)];
 }
 
 int VirtualTableModel::rowCount(const QModelIndex& parent) const {
@@ -277,6 +504,26 @@ bool VirtualTableModel::matchesSearch(const CellValue& cell) const {
                          search_case_sensitive_ ? Qt::CaseSensitive : Qt::CaseInsensitive);
 }
 
+bool VirtualTableModel::matchesHoverHighlight(int row) const {
+    if (hover_highlight_col_ < 0) return false;
+    const CellValue* cell = cellAt(row, hover_highlight_col_);
+    if (!cell) return false;
+    if (hover_highlight_is_null_) return cell->is_null;
+    if (cell->is_null) return false;
+    return QString::fromUtf8(cell->text.data(), static_cast<qsizetype>(cell->text.size())) ==
+           hover_highlight_val_;
+}
+
+QString VirtualTableModel::formatDisplayValue(const CellValue& cell,
+                                              const ColumnSchema& schema) const {
+    if (cell.is_null) return QString();
+    if (thousand_sep_ && !schema.is_code_like && is_numeric_category(schema.category)) {
+        const std::string formatted = format_number_grouped(cell.text, true);
+        return QString::fromUtf8(formatted.data(), static_cast<qsizetype>(formatted.size()));
+    }
+    return compactCellPreview(cell.text);
+}
+
 std::vector<std::pair<int, int>> VirtualTableModel::findMatches(const QString& query,
                                                                 bool caseSensitive,
                                                                 int maxMatches) const {
@@ -302,7 +549,6 @@ std::vector<std::pair<int, int>> VirtualTableModel::findMatches(const QString& q
         return matches;
     }
 
-    // 虚拟模式：按页号升序搜索当前已缓存的全部页
     std::vector<int64_t> pageIds;
     pageIds.reserve(page_cache_.size());
     for (const auto& [pid, _] : page_cache_) {
@@ -378,6 +624,9 @@ QVariant VirtualTableModel::data(const QModelIndex& index, int role) const {
     if (role == GridRoles::IsCodeLikeRole) {
         return schema.is_code_like;
     }
+    if (role == GridRoles::IsDiffMergedPairRole) {
+        return diff_highlight_mode_ && diff_merged_mode_ && pairedNewColumnFor(col) >= 0;
+    }
 
     const CellValue* cell = cellAt(row, col);
     if (!cell && !is_static_) {
@@ -425,16 +674,81 @@ QVariant VirtualTableModel::data(const QModelIndex& index, int role) const {
             return !search_query_.isEmpty() && row == search_current_row_ &&
                    col == search_current_col_;
 
-        case Qt::DisplayRole: {
-            if (cell->is_null) return QString();
-            if (thousand_sep_ && !schema.is_code_like && is_numeric_category(schema.category)) {
-                const std::string formatted = format_number_grouped(cell->text, true);
-                return QString::fromUtf8(formatted.data(), static_cast<qsizetype>(formatted.size()));
+        case GridRoles::IsHoverHighlightedRole:
+            return matchesHoverHighlight(row);
+
+        case GridRoles::InlineBarRatioRole: {
+            if (!inline_data_bars_ || diff_highlight_mode_ || cell->is_null ||
+                schema.is_code_like || !is_numeric_category(schema.category)) {
+                return {};
             }
-            return compactCellPreview(cell->text);
+            const size_t cIdx = static_cast<size_t>(col);
+            const bool distinctGt2 =
+                (cIdx < col_profile_distinct_.size() && col_profile_distinct_[cIdx] >= 0)
+                    ? (col_profile_distinct_[cIdx] > 2)
+                    : (cIdx < col_sample_distinct_count_.size() &&
+                       col_sample_distinct_count_[cIdx] > 2);
+            if (!distinctGt2) return {};
+            if (cIdx >= col_max_abs_.size() || col_max_abs_[cIdx] <= 0.0) {
+                return {};
+            }
+            if (auto v = parseNumericHint(*cell, schema)) {
+                return std::clamp(std::abs(*v) / col_max_abs_[cIdx], 0.0, 1.0);
+            }
+            return {};
         }
 
+        case GridRoles::DiffNewTextRole: {
+            const int newCol = pairedNewColumnFor(col);
+            if (newCol < 0) return {};
+            const CellValue* newCell = cellAt(row, newCol);
+            if (!newCell || newCell->is_null) return QString();
+            return formatDisplayValue(*newCell, columns_[static_cast<size_t>(newCol)]);
+        }
+
+        case GridRoles::DiffNewIsNullRole: {
+            const int newCol = pairedNewColumnFor(col);
+            if (newCol < 0) return true;
+            const CellValue* newCell = cellAt(row, newCol);
+            return (!newCell || newCell->is_null);
+        }
+
+        case GridRoles::DiffDeltaTextRole:
+        case GridRoles::DiffDeltaSignRole: {
+            const int newCol = pairedNewColumnFor(col);
+            if (newCol < 0 || !is_numeric_category(schema.category) || schema.is_code_like) {
+                return (role == GridRoles::DiffDeltaSignRole) ? QVariant(0) : QVariant();
+            }
+            const CellValue* newCell = cellAt(row, newCol);
+            if (!newCell) return (role == GridRoles::DiffDeltaSignRole) ? QVariant(0) : QVariant();
+            const auto oldNum = parseNumericHint(*cell, schema);
+            const auto newNum = parseNumericHint(*newCell, columns_[static_cast<size_t>(newCol)]);
+            if (!oldNum.has_value() || !newNum.has_value()) {
+                return (role == GridRoles::DiffDeltaSignRole) ? QVariant(0) : QVariant();
+            }
+            const double delta = *newNum - *oldNum;
+            if (role == GridRoles::DiffDeltaSignRole) {
+                return (delta > 1e-12) ? 1 : ((delta < -1e-12) ? -1 : 0);
+            }
+            return formatDeltaNumber(delta, thousand_sep_);
+        }
+
+        case Qt::DisplayRole:
+            return formatDisplayValue(*cell, schema);
+
         case Qt::ToolTipRole: {
+            if (diff_highlight_mode_ && diff_merged_mode_ && pairedNewColumnFor(col) >= 0) {
+                const int newCol = pairedNewColumnFor(col);
+                const CellValue* newCell = cellAt(row, newCol);
+                const QString status = diffStatusForRow(row);
+                if (status == QStringLiteral("变更") && isCellChangedInDiff(row, col)) {
+                    const QString oldS = cell->is_null ? QStringLiteral("NULL") : formatDisplayValue(*cell, schema);
+                    const QString newS = (!newCell || newCell->is_null)
+                                             ? QStringLiteral("NULL")
+                                             : formatDisplayValue(*newCell, columns_[static_cast<size_t>(newCol)]);
+                    return QStringLiteral("基准: %1\n对比: %2").arg(oldS, newS);
+                }
+            }
             if (cell->is_null) return QStringLiteral("NULL（空值）");
             if (cell->text.size() > 80 || cell->text.find('\n') != std::string::npos) {
                 QString preview =
@@ -465,9 +779,10 @@ QVariant VirtualTableModel::data(const QModelIndex& index, int role) const {
             if (is_numeric_category(schema.category) || schema.is_code_like ||
                 schema.category == LogicalCategory::Date ||
                 schema.category == LogicalCategory::Timestamp) {
-                return tm.monoFont(12.5, isRollup);
+                // Optically locked 13px JetBrains Mono Regular (0.07px cap-height parity with 13px IBM Plex Sans SC)
+                return tm.monoFont(13.0, isRollup);
             }
-            return tm.uiFont(12, isRollup);
+            return tm.uiFont(13, isRollup);
         }
 
         default:
@@ -502,6 +817,7 @@ void VirtualTableModel::touchPage(int64_t pageIndex) const {
 }
 
 void VirtualTableModel::insertPage(int64_t pageIndex, std::vector<std::vector<CellValue>> rows) {
+    updateNumericExtentsFromRows(rows);
     auto it = page_cache_.find(pageIndex);
     if (it != page_cache_.end()) {
         it->second.rows = std::move(rows);
@@ -537,7 +853,6 @@ void VirtualTableModel::dispatchQueuedFetches() {
     queued_fetch_pages_.clear();
     if (pages.empty() || !engine_ || is_static_) return;
 
-    // 仅请求队列末端的最多 2 个最新页（对应快速滚动场景的当前可视窗口）
     const size_t start = pages.size() > 2 ? pages.size() - 2 : 0;
     for (size_t i = 0; i < start; ++i) {
         pending_pages_.erase(pages[i]);
@@ -591,10 +906,15 @@ void VirtualTableModel::requestPageFromEngine(int64_t pageIndex, bool isInitial)
                                                 : static_cast<int64_t>(page.rows.size());
                         self->page_cache_.clear();
                         self->lru_order_.clear();
+                        self->col_max_abs_.assign(self->columns_.size(), 0.0);
+                        self->col_sample_distinct_.assign(self->columns_.size(),
+                                                          std::array<double, 3>{0.0, 0.0, 0.0});
+                        self->col_sample_distinct_count_.assign(self->columns_.size(), 0);
+                        self->col_profile_distinct_.assign(self->columns_.size(), -1);
+                        self->detectSpecialColumns();
                         if (!page.rows.empty()) {
                             self->insertPage(0, std::move(page.rows));
                         }
-                        self->detectSpecialColumns();
                         self->endResetModel();
 
                         emit self->queryFinished(self->total_rows_,
@@ -625,7 +945,7 @@ void VirtualTableModel::requestPageFromEngine(int64_t pageIndex, bool isInitial)
 }
 
 // ============================================================================
-// GridCellDelegate
+// GridCellDelegate — Swiss Pure-Paper Canvas
 // ============================================================================
 
 GridCellDelegate::GridCellDelegate(QObject* parent) : QStyledItemDelegate(parent) {}
@@ -633,7 +953,7 @@ GridCellDelegate::GridCellDelegate(QObject* parent) : QStyledItemDelegate(parent
 QSize GridCellDelegate::sizeHint(const QStyleOptionViewItem& option,
                                  const QModelIndex& index) const {
     QSize s = QStyledItemDelegate::sizeHint(option, index);
-    s.setHeight(28);
+    s.setHeight(kRowHeight);
     return s;
 }
 
@@ -645,10 +965,12 @@ void GridCellDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
 
     painter->save();
     painter->setRenderHint(QPainter::Antialiasing, true);
+    painter->setRenderHint(QPainter::TextAntialiasing, true);
 
     const QRect rect = option.rect;
     const bool isSelected = (option.state & QStyle::State_Selected) != 0;
     const bool hasFocus = (option.state & QStyle::State_HasFocus) != 0;
+    const bool isRowHovered = (hovered_row_ >= 0 && index.row() == hovered_row_);
     const bool isLoading = index.data(GridRoles::IsLoadingRole).toBool();
     const bool isNull = index.data(GridRoles::IsNullRole).toBool();
     const int rollupLevel = index.data(GridRoles::RollupLevelRole).toInt();
@@ -656,54 +978,83 @@ void GridCellDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
         diff_highlight_mode_ ? index.data(GridRoles::DiffStatusRole).toString() : QString();
     const bool isChangedCell =
         diff_highlight_mode_ && index.data(GridRoles::IsChangedCellRole).toBool();
+    const bool isMergedPair =
+        diff_highlight_mode_ && diff_merged_mode_ && index.data(GridRoles::IsDiffMergedPairRole).toBool();
     const bool isSearchMatch = index.data(GridRoles::IsSearchMatchRole).toBool();
     const bool isCurrentMatch = index.data(GridRoles::IsCurrentSearchMatchRole).toBool();
+    const bool isHoverBrush = index.data(GridRoles::IsHoverHighlightedRole).toBool();
 
     const QString headerName =
         index.model() ? index.model()->headerData(index.column(), Qt::Horizontal).toString()
                       : QString();
 
-    // 1. 背景色层次计算（超淡斑马纹，纯净通透）
-    QColor bg = (index.row() % 2 == 1)
-                    ? (isDark ? QColor("#151921") : QColor("#FAFBFD"))
-                    : p.bg_surface;
+    // 1. Uniform Pure-Paper Canvas (ZERO zebra stripes!)
+    painter->fillRect(rect, p.bg_surface);
 
     if (rollupLevel > 0) {
-        bg = (rollupLevel > 1) ? p.accent_subtle : p.bg_subtle;
+        painter->fillRect(rect, (rollupLevel > 1) ? p.accent_subtle : p.bg_subtle);
     }
 
+    // Semantic Table Diff cell wash (calm, surgical — zero noisy yellow on unchanged cells)
     if (diff_highlight_mode_ && !diffStatus.isEmpty()) {
         if (diffStatus == QStringLiteral("新增")) {
-            bg = p.semantic_added_bg;
+            QColor wash = p.semantic_added_bg;
+            wash.setAlpha(isDark ? 165 : 175);
+            painter->fillRect(rect, wash);
         } else if (diffStatus == QStringLiteral("删除")) {
-            bg = p.semantic_removed_bg;
-        } else if (diffStatus == QStringLiteral("变更")) {
-            if (isChangedCell) {
-                bg = p.semantic_changed_bg;
-            } else {
-                QColor soft = p.semantic_changed_bg;
-                soft.setAlpha(isDark ? 120 : 130);
-                bg = p.bg_surface;
-                painter->fillRect(rect, bg);
-                painter->fillRect(rect, soft);
-                bg = QColor(); // 已手动叠加
-            }
+            QColor wash = p.semantic_removed_bg;
+            wash.setAlpha(isDark ? 160 : 165);
+            painter->fillRect(rect, wash);
+        } else if (diffStatus == QStringLiteral("变更") && isChangedCell) {
+            QColor wash = p.semantic_changed_bg;
+            wash.setAlpha(isDark ? 185 : 210);
+            painter->fillRect(rect, wash);
         }
     }
 
-    if (bg.isValid()) {
-        painter->fillRect(rect, bg);
+    // 0ms Cross-Brushing highlight from ExploratoryChartWidget
+    if (isHoverBrush) {
+        QColor brushWash = p.accent;
+        brushWash.setAlphaF(isDark ? 0.14 : 0.08);
+        painter->fillRect(rect, brushWash);
     }
 
+    // Row hover wash (55% bg_hover)
+    if (isRowHovered && !isSelected) {
+        QColor hoverWash = p.bg_hover;
+        hoverWash.setAlphaF(0.55);
+        painter->fillRect(rect, hoverWash);
+    }
+
+    // Search match highlight
     if (isSearchMatch) {
         const QColor matchColor = isCurrentMatch
-                                      ? (isDark ? QColor(245, 158, 11, 130)
-                                                : QColor(251, 191, 36, 150))
-                                      : (isDark ? QColor(202, 138, 4, 70)
-                                                : QColor(254, 240, 138, 130));
+                                      ? (isDark ? QColor(230, 162, 60, 145)
+                                                : QColor(230, 162, 60, 150))
+                                      : (isDark ? QColor(230, 162, 60, 68)
+                                                : QColor(245, 200, 100, 115));
         painter->fillRect(rect, matchColor);
     }
 
+    // Whisper-quiet inline right-anchored numeric magnitude bar
+    // Flat 6% Light / 9% Dark neutral graphite-stone wash (ZERO blue tint, ZERO gradient, ZERO right tick)
+    const QVariant barRatioVar = index.data(GridRoles::InlineBarRatioRole);
+    if (barRatioVar.isValid() && !isLoading && !isNull && !diff_highlight_mode_) {
+        const double ratio = std::clamp(barRatioVar.toDouble(), 0.0, 1.0);
+        if (ratio > 0.001) {
+            const int availW = std::max(0, rect.width() - 16);
+            const double barW = std::max(2.0, availW * ratio);
+            QColor barCol = p.text_primary;
+            barCol.setAlphaF(isDark ? 0.09 : 0.06);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(barCol);
+            painter->drawRoundedRect(
+                QRectF(rect.right() - 8.0 - barW, rect.top() + 5.0, barW, rect.height() - 10.0),
+                2.0, 2.0);
+        }
+    }
+
+    // Calm Mineral Petrol selection wash
     if (isSelected) {
         QColor sel = p.bg_selection;
         if (diff_highlight_mode_ && !diffStatus.isEmpty() && diffStatus != QStringLiteral("一致")) {
@@ -712,29 +1063,37 @@ void GridCellDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
         painter->fillRect(rect, sel);
     }
 
-    // 超淡发丝横线 + 极弱纵线（Linear/Airtable 级呼吸通透感，取代默认生硬格线）
-    QColor hLine = p.border_hairline;
-    hLine.setAlpha(isDark ? 150 : 180);
-    painter->setPen(QPen(hLine, 1.0));
+    // Whisper 1px horizontal-only grid rule (0px vertical cell borders!)
+    painter->setPen(QPen(p.grid_line, 1.0));
     painter->drawLine(rect.bottomLeft(), rect.bottomRight());
 
-    QColor vLine = p.border_hairline;
-    vLine.setAlpha(isDark ? 72 : 95);
-    painter->setPen(QPen(vLine, 1.0));
-    painter->drawLine(rect.topRight(), rect.bottomRight());
-
-    // 变更单元格左侧 2.5px 琥珀色强调条
-    if (isChangedCell) {
-        painter->fillRect(QRectF(rect.left(), rect.top(), 2.5, rect.height()), p.semantic_changed);
+    // Left 2px semantic row indicator bar on col 0 in Table Diff or Cross-Brushing
+    if (index.column() == 0) {
+        if (diff_highlight_mode_ && !diffStatus.isEmpty()) {
+            if (diffStatus == QStringLiteral("新增")) {
+                painter->fillRect(QRectF(rect.left(), rect.top(), 2.5, rect.height()), p.semantic_added);
+            } else if (diffStatus == QStringLiteral("删除")) {
+                painter->fillRect(QRectF(rect.left(), rect.top(), 2.5, rect.height()), p.semantic_removed);
+            } else if (diffStatus == QStringLiteral("变更")) {
+                painter->fillRect(QRectF(rect.left(), rect.top(), 2.5, rect.height()), p.semantic_changed);
+            }
+        } else if (isHoverBrush) {
+            painter->fillRect(QRectF(rect.left(), rect.top(), 2.0, rect.height()), p.accent);
+        }
     }
 
-    // ROLLUP 小计/总计行顶部分隔线
+    // Changed cell left 2px ochre hairline
+    if (isChangedCell) {
+        painter->fillRect(QRectF(rect.left(), rect.top(), 2.0, rect.height()), p.semantic_changed);
+    }
+
+    // ROLLUP subtotal/grand total top divider
     if (rollupLevel > 0) {
         painter->setPen(QPen(p.border_strong, 1.0));
         painter->drawLine(rect.topLeft(), rect.topRight());
     }
 
-    // 当前查找命中强调框或活动单元格精致 1.5px 靛蓝焦点框
+    // Active focus / search match crisp 1.5px accent frame
     if (isCurrentMatch) {
         painter->setPen(QPen(p.accent, 1.6));
         painter->setBrush(Qt::NoBrush);
@@ -745,108 +1104,309 @@ void GridCellDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
         painter->drawRect(QRectF(rect).adjusted(0.75, 0.75, -0.75, -0.75));
     }
 
-    // 2. 前景内容绘制
-    const QRect contentRect = rect.adjusted(10, 0, -10, 0);
+    // 2. Foreground Content (12px horizontal padding)
+    const QRect contentRect = rect.adjusted(12, 0, -12, 0);
     const int align = index.data(Qt::TextAlignmentRole).toInt();
 
     if (isLoading) {
-        const int barW = std::clamp(contentRect.width() * 6 / 10, 24, 96);
-        const int barH = 8;
+        const int barW = std::clamp(contentRect.width() * 58 / 100, 24, 92);
+        const int barH = 7;
         const int barX = (align & Qt::AlignRight) ? (contentRect.right() - barW) : contentRect.left();
         const int barY = rect.center().y() - barH / 2;
         painter->setPen(Qt::NoPen);
-        painter->setBrush(p.border_hairline);
-        painter->drawRoundedRect(QRect(barX, barY, barW, barH), 4.0, 4.0);
+        painter->setBrush(p.bg_recessed);
+        painter->drawRoundedRect(QRect(barX, barY, barW, barH), 3.5, 3.5);
         painter->restore();
         return;
     }
 
-    // _diff_status 列绘制语义胶囊徽章
+    // _diff_status: subtle paper-tinted editorial tag with 12px semantic text
     if (diff_highlight_mode_ && headerName == QStringLiteral("_diff_status") && !diffStatus.isEmpty()) {
-        QColor pillBg = p.bg_subtle;
-        QColor pillFg = p.text_secondary;
-        QColor pillBorder = p.border_hairline;
+        QColor pillBg = p.bg_recessed;
+        QColor pillFg = p.text_muted;
+        QColor pillBorder = Qt::transparent;
         if (diffStatus == QStringLiteral("新增")) {
             pillBg = p.semantic_added_bg;
             pillFg = p.semantic_added;
             pillBorder = p.semantic_added;
+            pillBorder.setAlpha(85);
         } else if (diffStatus == QStringLiteral("删除")) {
             pillBg = p.semantic_removed_bg;
             pillFg = p.semantic_removed;
             pillBorder = p.semantic_removed;
+            pillBorder.setAlpha(85);
         } else if (diffStatus == QStringLiteral("变更")) {
             pillBg = p.semantic_changed_bg;
             pillFg = p.semantic_changed;
             pillBorder = p.semantic_changed;
+            pillBorder.setAlpha(95);
         }
-        pillBorder.setAlpha(110);
 
-        const QFont badgeFont = tm.uiFont(11, true);
+        const QFont badgeFont = tm.captionFont(12, true);
         painter->setFont(badgeFont);
         const QFontMetrics fm(badgeFont);
         const int pillW = std::min(contentRect.width(), fm.horizontalAdvance(diffStatus) + 14);
-        const int pillH = 18;
+        const int pillH = 20;
         const QRect pillRect(contentRect.left(), rect.center().y() - pillH / 2, pillW, pillH);
 
-        painter->setPen(QPen(pillBorder, 1.0));
+        painter->setPen(pillBorder.alpha() > 0 ? QPen(pillBorder, 0.9) : Qt::NoPen);
         painter->setBrush(pillBg);
-        painter->drawRoundedRect(pillRect, 9.0, 9.0);
+        painter->drawRoundedRect(pillRect, 4.0, 4.0);
         painter->setPen(pillFg);
         painter->drawText(pillRect, Qt::AlignCenter, diffStatus);
         painter->restore();
         return;
     }
 
-    // NULL 值圆角浅灰胶囊（清晰区分空字符串 ""）
-    if (isNull) {
-        const QFont nullFont = tm.monoFont(10.0, false);
-        painter->setFont(nullFont);
-        const QString nullLabel = QStringLiteral("NULL");
-        const QFontMetrics fm(nullFont);
-        const int pillW = fm.horizontalAdvance(nullLabel) + 10;
-        const int pillH = 16;
-        int pillX = contentRect.left();
-        if (align & Qt::AlignRight) {
-            pillX = contentRect.right() - pillW;
-        } else if (align & Qt::AlignHCenter) {
-            pillX = contentRect.center().x() - pillW / 2;
+    // _changed_cols: quiet 12px editorial field list or clean —
+    if (diff_highlight_mode_ && headerName == QStringLiteral("_changed_cols")) {
+        const QString rawChanged = index.data(Qt::DisplayRole).toString().trimmed();
+        if (isNull || rawChanged.isEmpty()) {
+            painter->setFont(tm.uiFont(13, false));
+            painter->setPen(p.text_faint);
+            painter->drawText(contentRect, Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("—"));
+            painter->restore();
+            return;
         }
-        pillX = std::max(contentRect.left(), pillX);
-        const QRect pillRect(pillX, rect.center().y() - pillH / 2,
-                             std::min(pillW, contentRect.width()), pillH);
+        const QStringList parts = rawChanged.split(QLatin1Char(','), Qt::SkipEmptyParts);
+        const QFont chipFont = tm.monoFont(12.0, false);
+        const QFontMetrics chipFm(chipFont);
+        painter->setFont(chipFont);
 
-        painter->setPen(Qt::NoPen);
-        QColor pillBg = isDark ? QColor(255, 255, 255, 13) : QColor(15, 23, 42, 11);
-        painter->setBrush(pillBg);
-        painter->drawRoundedRect(pillRect, 4.0, 4.0);
-        painter->setPen(p.text_muted);
-        painter->drawText(pillRect, Qt::AlignCenter, nullLabel);
+        int curX = contentRect.left();
+        const int chipH = 20;
+        const int chipY = rect.center().y() - chipH / 2;
+
+        for (int i = 0; i < parts.size(); ++i) {
+            const QString tok = parts[i].trimmed();
+            if (tok.isEmpty()) continue;
+            const int chipW = chipFm.horizontalAdvance(tok) + 10;
+            const int remaining = parts.size() - i;
+            if (i > 0 && curX + chipW > contentRect.right() - (remaining > 1 ? 28 : 0)) {
+                const QString more = QStringLiteral("+%1").arg(remaining);
+                const int moreW = chipFm.horizontalAdvance(more) + 8;
+                if (curX + moreW <= contentRect.right()) {
+                    painter->setPen(Qt::NoPen);
+                    painter->setBrush(p.bg_recessed);
+                    painter->drawRoundedRect(QRect(curX, chipY, moreW, chipH), 3.0, 3.0);
+                    painter->setPen(p.text_muted);
+                    painter->drawText(QRect(curX, chipY, moreW, chipH), Qt::AlignCenter, more);
+                }
+                break;
+            }
+            const int drawW = std::min(chipW, contentRect.right() - curX);
+            if (drawW < 14) break;
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(p.bg_recessed);
+            painter->drawRoundedRect(QRect(curX, chipY, drawW, chipH), 3.0, 3.0);
+            painter->setPen(p.text_secondary);
+            painter->drawText(QRect(curX + 4, chipY, drawW - 8, chipH),
+                              Qt::AlignCenter,
+                              chipFm.elidedText(tok, Qt::ElideRight, std::max(0, drawW - 8)));
+            curX += drawW + 4;
+        }
         painter->restore();
         return;
     }
 
-    // 常规文本/精确等宽数值绘制
+    // Editorial Table Diff ("old → new  +delta") on paired 旧__X columns — ZERO inset pill-boxes!
+    if (isMergedPair && !diffStatus.isEmpty()) {
+        const QVariant fontVar = index.data(Qt::FontRole);
+        QFont baseFont = fontVar.isValid() ? qvariant_cast<QFont>(fontVar) : tm.uiFont(13);
+        const int drawAlign = (align != 0) ? align : int(Qt::AlignLeft | Qt::AlignVCenter);
+
+        if (diffStatus == QStringLiteral("一致")) {
+            if (isNull) {
+                drawNullPill(painter, contentRect, drawAlign, tm, p, isDark);
+            } else {
+                painter->setFont(baseFont);
+                QColor mutedInk = p.text_primary;
+                mutedInk.setAlphaF(0.76);
+                painter->setPen(mutedInk);
+                const QString txt = index.data(Qt::DisplayRole).toString();
+                painter->drawText(contentRect, drawAlign,
+                                  QFontMetrics(baseFont).elidedText(
+                                      txt, Qt::ElideRight, std::max(0, contentRect.width())));
+            }
+            painter->restore();
+            return;
+        }
+
+        if (diffStatus == QStringLiteral("新增")) {
+            const bool newNull = index.data(GridRoles::DiffNewIsNullRole).toBool();
+            if (newNull) {
+                drawNullPill(painter, contentRect, drawAlign, tm, p, isDark);
+            } else {
+                QFont addFont = baseFont;
+                addFont.setWeight(QFont::Medium);
+                painter->setFont(addFont);
+                painter->setPen(p.semantic_added);
+                const QString newTxt = index.data(GridRoles::DiffNewTextRole).toString();
+                painter->drawText(contentRect, drawAlign,
+                                  QFontMetrics(addFont).elidedText(
+                                      newTxt, Qt::ElideRight, std::max(0, contentRect.width())));
+            }
+            painter->restore();
+            return;
+        }
+
+        if (diffStatus == QStringLiteral("删除")) {
+            if (isNull) {
+                drawNullPill(painter, contentRect, drawAlign, tm, p, isDark);
+            } else {
+                QFont delFont = baseFont;
+                delFont.setStrikeOut(true);
+                painter->setFont(delFont);
+                QColor delInk = p.semantic_removed;
+                delInk.setAlphaF(0.86);
+                painter->setPen(delInk);
+                const QString oldTxt = index.data(Qt::DisplayRole).toString();
+                painter->drawText(contentRect, drawAlign,
+                                  QFontMetrics(delFont).elidedText(
+                                      oldTxt, Qt::ElideRight, std::max(0, contentRect.width())));
+            }
+            painter->restore();
+            return;
+        }
+
+        if (diffStatus == QStringLiteral("变更")) {
+            if (!isChangedCell) {
+                // Unchanged column on a changed row: calm neutral value, ZERO yellow clutter
+                if (isNull) {
+                    drawNullPill(painter, contentRect, drawAlign, tm, p, isDark);
+                } else {
+                    painter->setFont(baseFont);
+                    QColor calmInk = p.text_primary;
+                    calmInk.setAlphaF(0.76);
+                    painter->setPen(calmInk);
+                    const QString txt = index.data(Qt::DisplayRole).toString();
+                    painter->drawText(contentRect, drawAlign,
+                                      QFontMetrics(baseFont).elidedText(
+                                          txt, Qt::ElideRight, std::max(0, contentRect.width())));
+                }
+                painter->restore();
+                return;
+            }
+
+            // Changed column: muted strikethrough old + ochre → + razor-sharp text_primary DemiBold new + clean tabular Patina/Vermilion delta (ZERO inset pill-boxes!)
+            const QString oldTxt =
+                isNull ? QStringLiteral("NULL") : index.data(Qt::DisplayRole).toString();
+            const bool newNull = index.data(GridRoles::DiffNewIsNullRole).toBool();
+            const QString newTxt = newNull ? QStringLiteral("NULL")
+                                           : index.data(GridRoles::DiffNewTextRole).toString();
+            const QString deltaTxt = index.data(GridRoles::DiffDeltaTextRole).toString();
+            const int deltaSign = index.data(GridRoles::DiffDeltaSignRole).toInt();
+
+            QFont oldFont = baseFont;
+            oldFont.setStrikeOut(!isNull);
+            QFont arrowFont = tm.captionFont(12, false);
+            QFont newFont = baseFont;
+            newFont.setWeight(QFont::DemiBold);
+            QFont deltaFont = tm.monoFont(12.0, true);
+
+            const QFontMetrics oldFm(oldFont);
+            const QFontMetrics arrowFm(arrowFont);
+            const QFontMetrics newFm(newFont);
+            const QFontMetrics deltaFm(deltaFont);
+
+            const QString arrow = QStringLiteral(" → ");
+            const int oldW = oldFm.horizontalAdvance(oldTxt);
+            const int arrowW = arrowFm.horizontalAdvance(arrow);
+            const int newW = newFm.horizontalAdvance(newTxt);
+            const int deltaGap = 8;
+            const int deltaW = deltaTxt.isEmpty() ? 0 : (deltaGap + deltaFm.horizontalAdvance(deltaTxt));
+
+            const int availW = std::max(0, contentRect.width());
+            const bool showDelta = !deltaTxt.isEmpty() && (oldW + arrowW + newW + deltaW <= availW);
+            const int totalW = oldW + arrowW + newW + (showDelta ? deltaW : 0);
+
+            int x = (drawAlign & Qt::AlignRight)
+                        ? std::max(contentRect.left(),
+                                   contentRect.right() - std::min(totalW, availW))
+                        : contentRect.left();
+
+            if (oldW + arrowW + newW <= availW) {
+                painter->setFont(oldFont);
+                painter->setPen(p.text_muted);
+                painter->drawText(QRect(x, contentRect.top(), oldW + 2, contentRect.height()),
+                                  Qt::AlignLeft | Qt::AlignVCenter, oldTxt);
+                x += oldW;
+
+                painter->setFont(arrowFont);
+                painter->setPen(p.semantic_changed);
+                painter->drawText(QRect(x, contentRect.top(), arrowW + 2, contentRect.height()),
+                                  Qt::AlignLeft | Qt::AlignVCenter, arrow);
+                x += arrowW;
+
+                painter->setFont(newFont);
+                painter->setPen(p.text_primary);
+                painter->drawText(QRect(x, contentRect.top(), newW + 2, contentRect.height()),
+                                  Qt::AlignLeft | Qt::AlignVCenter, newTxt);
+                x += newW;
+
+                if (showDelta) {
+                    const int dTextW = deltaFm.horizontalAdvance(deltaTxt) + 2;
+                    painter->setFont(deltaFont);
+                    painter->setPen(deltaSign > 0 ? p.semantic_added : p.semantic_removed);
+                    painter->drawText(
+                        QRect(x + deltaGap, contentRect.top(), dTextW, contentRect.height()),
+                        Qt::AlignLeft | Qt::AlignVCenter, deltaTxt);
+                }
+            } else {
+                const QString combined = oldTxt + arrow + newTxt;
+                painter->setFont(newFont);
+                painter->setPen(p.text_primary);
+                painter->drawText(contentRect, drawAlign,
+                                  newFm.elidedText(combined, Qt::ElideRight, availW));
+            }
+            painter->restore();
+            return;
+        }
+    }
+
+    // NULL pill (borderless quiet 11px JetBrains Mono, clearly distinct from empty string "")
+    if (isNull) {
+        drawNullPill(painter, contentRect, align, tm, p, isDark);
+        painter->restore();
+        return;
+    }
+
+    // Standard text / optically locked 13px JetBrains Mono Regular numerals
     const QVariant fontVar = index.data(Qt::FontRole);
-    QFont cellFont = fontVar.isValid() ? qvariant_cast<QFont>(fontVar) : tm.uiFont(12);
+    QFont cellFont = fontVar.isValid() ? qvariant_cast<QFont>(fontVar) : tm.uiFont(13);
     if (rollupLevel > 0 || isChangedCell) {
         cellFont.setWeight(QFont::DemiBold);
     }
     painter->setFont(cellFont);
 
     QColor textColor = p.text_primary;
+    const auto cat = static_cast<LogicalCategory>(index.data(GridRoles::ColumnCategoryRole).toInt());
+    const bool isCodeLike = index.data(GridRoles::IsCodeLikeRole).toBool();
+    const QVariant numVar = index.data(GridRoles::NumericHintRole);
+
     if (diff_highlight_mode_ && !diffStatus.isEmpty()) {
         if (diffStatus == QStringLiteral("新增")) {
             textColor = p.semantic_added;
         } else if (diffStatus == QStringLiteral("删除")) {
             textColor = p.semantic_removed;
+        } else if (diffStatus == QStringLiteral("一致")) {
+            textColor.setAlphaF(0.76);
         } else if (isChangedCell) {
             if (headerName.startsWith(QStringLiteral("新__"))) {
-                textColor = p.semantic_changed;
+                textColor = p.text_primary;
             } else if (headerName.startsWith(QStringLiteral("旧__"))) {
                 textColor = p.text_secondary;
             }
         }
+    } else if (is_numeric_category(cat) && !isCodeLike && numVar.isValid()) {
+        const double v = numVar.toDouble();
+        if (v < 0.0) {
+            textColor = p.semantic_removed;
+        } else if (std::abs(v) < 1e-12) {
+            textColor.setAlphaF(0.52);
+        }
     }
+
     painter->setPen(textColor);
 
     const QString text = index.data(Qt::DisplayRole).toString();

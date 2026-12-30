@@ -47,6 +47,7 @@ enum class SourceFormat : uint8_t {
     Sqlite,
     DuckDb,
     FolderBatch,
+    ClipboardText,
 };
 
 struct CsvImportOptions {
@@ -65,12 +66,21 @@ struct XlsxSheetInfo {
     int64_t estimated_rows = -1;
 };
 
+enum class MultiSheetMode : uint8_t {
+    Single = 0,
+    UnionAll = 1,
+    SeparateTables = 2,
+};
+
 struct XlsxImportOptions {
     std::string sheet_name;        // 空表示首个工作表
     bool has_header = true;
     int32_t skip_rows = 0;
     bool protect_long_ids = true;
     std::vector<std::string> force_varchar_columns;
+    MultiSheetMode multi_sheet_mode = MultiSheetMode::Single;
+    std::vector<std::string> selected_sheets = {}; // 空表示全部工作表
+    bool add_source_sheet_column = true;           // UnionAll 时注入 _source_sheet 列
 };
 
 struct FolderImportOptions {
@@ -91,6 +101,8 @@ struct ImportRequest {
     XlsxImportOptions xlsx;
     FolderImportOptions folder;
     std::string sub_table_name;         // SQLite / DuckDB 源文件中的指定表名
+    std::vector<std::string> batch_sub_tables = {}; // SQLite / DuckDB 批量导入子表列表
+    std::string inline_text = {};       // SourceFormat::ClipboardText 内联 UTF-8 文本
 };
 
 struct ImportPreview {
@@ -120,6 +132,7 @@ struct ImportResult {
     int32_t column_count = 0;
     double elapsed_ms = 0.0;
     std::vector<std::string> protected_id_columns;
+    std::vector<std::string> created_relations = {};
 };
 
 enum class ExportFormat : uint8_t {

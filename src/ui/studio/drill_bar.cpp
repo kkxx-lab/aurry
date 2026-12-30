@@ -2,25 +2,31 @@
 
 #include "core/sql_utils.hpp"
 #include "ui/studio/studio_helpers.hpp"
+#include "ui/theme/aurry_controls.hpp"
 #include "ui/theme/aurry_icons.hpp"
 #include "ui/theme/theme_manager.hpp"
 
 #include <QComboBox>
-#include <QDialogButtonBox>
 #include <QFormLayout>
+#include <QFrame>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPushButton>
-#include <QRadioButton>
+#include <QScreen>
 #include <QTableWidget>
 #include <QVBoxLayout>
+
+#include <algorithm>
 
 namespace aurry::ui {
 
 namespace {
+
+constexpr int kSheetShadowGutter = 14;
 
 std::vector<HierarchyLevel> defaultDatePartLevels() {
     return {
@@ -34,80 +40,147 @@ std::vector<HierarchyLevel> defaultDatePartLevels() {
 } // namespace
 
 // ============================================================================
-// HierarchyEditorDialog
+// HierarchyEditorDialog — Heavy-Stock Frameless Floating Sheet
 // ============================================================================
 
 HierarchyEditorDialog::HierarchyEditorDialog(const QString& sourceRelation,
                                              const std::vector<ColumnSchema>& columns,
                                              const std::vector<DimensionHierarchy>& existing,
                                              QWidget* parent)
-    : QDialog(parent), sourceRelation_(sourceRelation), columns_(columns), items_(existing) {
+    : AurryDialogSheet(parent, /*dismissOnOutsideClick=*/false),
+      sourceRelation_(sourceRelation),
+      columns_(columns),
+      items_(existing) {
     setWindowTitle(QStringLiteral("管理维度层级"));
-    resize(740, 460);
+    QScreen* scr = (parent && parent->screen()) ? parent->screen() : QGuiApplication::primaryScreen();
+    const QRect avail = scr ? scr->availableGeometry() : QRect(0, 0, 1440, 900);
+    const int targetW = std::min(828, std::max(640, avail.width() - 32));
+    const int targetH = std::min(536, std::max(420, avail.height() - 32));
+    resize(targetW, targetH);
 
-    auto* mainLay = new QVBoxLayout(this);
-    mainLay->setContentsMargins(20, 18, 20, 18);
-    mainLay->setSpacing(12);
+    auto* outerLay = new QVBoxLayout(this);
+    outerLay->setContentsMargins(kSheetShadowGutter, kSheetShadowGutter,
+                                 kSheetShadowGutter, kSheetShadowGutter);
+    outerLay->setSpacing(0);
 
-    auto* body = new QHBoxLayout();
-    body->setSpacing(14);
+    const QString subtitle =
+        sourceRelation_.isEmpty()
+            ? QStringLiteral("定义多列钻取路径或日期自动层级，在分析表中逐级下钻与上卷")
+            : QStringLiteral("为数据表 %1 配置多列路径或日期自动钻取层级").arg(sourceRelation_);
+    sheetHeader_ = new AurrySheetHeader(IconId::Hierarchy, QStringLiteral("管理维度层级"),
+                                        subtitle, this);
+    outerLay->addWidget(sheetHeader_);
 
-    // 左侧：层级列表
+    auto* bodyHost = new QWidget(this);
+    bodyHost->setObjectName(QStringLiteral("hierarchyBodyHost"));
+    bodyHost->setStyleSheet(QStringLiteral("QWidget#hierarchyBodyHost { background: transparent; }"));
+    auto* body = new QHBoxLayout(bodyHost);
+    body->setContentsMargins(18, 16, 18, 16);
+    body->setSpacing(16);
+
+    // 左侧：已定义层级列表
     auto* leftCol = new QVBoxLayout();
-    leftCol->setSpacing(6);
-    auto* leftTitle = new QLabel(QStringLiteral("已定义层级"), this);
-    leftTitle->setFont(ThemeManager::instance().uiFont(13, true));
-    leftCol->addWidget(leftTitle);
+    leftCol->setContentsMargins(0, 0, 0, 0);
+    leftCol->setSpacing(8);
 
-    listWidget_ = new QListWidget(this);
-    listWidget_->setMinimumWidth(210);
+    leftTitle_ = new QLabel(QStringLiteral("已定义层级"), bodyHost);
+    leftTitle_->setFont(ThemeManager::instance().captionFont(12, true));
+    leftCol->addWidget(leftTitle_);
+
+    listWidget_ = new QListWidget(bodyHost);
+    listWidget_->setMinimumWidth(212);
+    listWidget_->setMaximumWidth(244);
+    listWidget_->setFont(ThemeManager::instance().uiFont(13));
     leftCol->addWidget(listWidget_, 1);
 
     auto* leftBtns = new QHBoxLayout();
-    addHierBtn_ = new QPushButton(QStringLiteral("+ 新建层级"), this);
-    delHierBtn_ = new QPushButton(QStringLiteral("删除"), this);
-    studio::applyButtonVariant(addHierBtn_, "primary");
-    leftBtns->addWidget(addHierBtn_);
-    leftBtns->addWidget(delHierBtn_);
-    leftCol->addLayout(leftBtns);
-    body->addLayout(leftCol, 1);
+    leftBtns->setSpacing(8);
+    addHierBtn_ = new QPushButton(QStringLiteral("新建层级"), bodyHost);
+    addHierBtn_->setFixedHeight(30);
+    addHierBtn_->setIconSize(QSize(12, 12));
+    studio::applyButtonVariant(addHierBtn_, "outline");
 
-    // 右侧：详情编辑器
+    delHierBtn_ = new QPushButton(QStringLiteral("删除"), bodyHost);
+    delHierBtn_->setFixedHeight(30);
+    studio::applyButtonVariant(delHierBtn_, "ghost");
+
+    leftBtns->addWidget(addHierBtn_, 1);
+    leftBtns->addWidget(delHierBtn_, 0);
+    leftCol->addLayout(leftBtns);
+    body->addLayout(leftCol, 0);
+
+    // 单根 1px 瑞士垂直细线分隔
+    auto* vRule = new QFrame(bodyHost);
+    vRule->setObjectName(QStringLiteral("hierarchyVRule"));
+    vRule->setFixedWidth(1);
+    body->addWidget(vRule);
+
+    // 右侧：层级详情编辑器
     auto* rightCol = new QVBoxLayout();
-    rightCol->setSpacing(10);
+    rightCol->setContentsMargins(0, 0, 0, 0);
+    rightCol->setSpacing(12);
 
     auto* form = new QFormLayout();
-    nameEdit_ = new QLineEdit(this);
+    form->setContentsMargins(0, 0, 0, 0);
+    form->setHorizontalSpacing(10);
+    form->setVerticalSpacing(8);
+    auto* nameLbl = new QLabel(QStringLiteral("层级名称"), bodyHost);
+    nameLbl->setFont(ThemeManager::instance().uiFont(13, QFont::Medium));
+    nameEdit_ = new QLineEdit(bodyHost);
+    nameEdit_->setFixedHeight(32);
+    nameEdit_->setFont(ThemeManager::instance().uiFont(13));
     nameEdit_->setPlaceholderText(QStringLiteral("例如：地区三级层级 或 下单时间层级"));
-    form->addRow(QStringLiteral("层级名称:"), nameEdit_);
-
-    auto* kindRow = new QHBoxLayout();
-    colPathRadio_ = new QRadioButton(QStringLiteral("自定义多列层级（如 大区 → 省份 → 城市）"), this);
-    datePartRadio_ = new QRadioButton(QStringLiteral("日期自动层级（年 → 季度 → 月 → 日）"), this);
-    colPathRadio_->setChecked(true);
-    kindRow->addWidget(colPathRadio_);
-    kindRow->addWidget(datePartRadio_);
-    form->addRow(QStringLiteral("层级类型:"), kindRow);
+    form->addRow(nameLbl, nameEdit_);
     rightCol->addLayout(form);
 
+    // 层级类型选择卡片（2张哑光无线框选卡）
+    auto* kindRow = new QHBoxLayout();
+    kindRow->setSpacing(10);
+    colPathCard_ = new AurryRadioCard(
+        QStringLiteral("自定义多列层级"),
+        QStringLiteral("大区 → 省份 → 城市 多级下钻"),
+        IconId::Hierarchy, bodyHost);
+    colPathCard_->setMinimumHeight(68);
+    datePartCard_ = new AurryRadioCard(
+        QStringLiteral("日期自动层级"),
+        QStringLiteral("年 → 季度 → 月 → 日 自动展开"),
+        IconId::Clock, bodyHost);
+    datePartCard_->setMinimumHeight(68);
+    colPathCard_->setChecked(true);
+    kindRow->addWidget(colPathCard_, 1);
+    kindRow->addWidget(datePartCard_, 1);
+    rightCol->addLayout(kindRow);
+
     // 多列层级配置区
-    colPathBox_ = new QWidget(this);
+    colPathBox_ = new QWidget(bodyHost);
     auto* cpLay = new QVBoxLayout(colPathBox_);
     cpLay->setContentsMargins(0, 0, 0, 0);
-    cpLay->setSpacing(6);
+    cpLay->setSpacing(8);
 
     levelsTable_ = new QTableWidget(0, 2, colPathBox_);
+    levelsTable_->setFont(ThemeManager::instance().uiFont(13));
     levelsTable_->setHorizontalHeaderLabels({QStringLiteral("层级显示名"), QStringLiteral("绑定列名")});
     levelsTable_->horizontalHeader()->setStretchLastSection(true);
     levelsTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    levelsTable_->horizontalHeader()->setMinimumSectionSize(130);
     levelsTable_->verticalHeader()->setVisible(false);
+    levelsTable_->verticalHeader()->setDefaultSectionSize(34);
     cpLay->addWidget(levelsTable_, 1);
 
     auto* lvlBtns = new QHBoxLayout();
+    lvlBtns->setSpacing(6);
     auto* addLvlBtn = new QPushButton(QStringLiteral("+ 添加下级"), colPathBox_);
+    addLvlBtn->setFixedHeight(28);
+    studio::applyButtonVariant(addLvlBtn, "outline");
     auto* rmLvlBtn = new QPushButton(QStringLiteral("移除选中级"), colPathBox_);
+    rmLvlBtn->setFixedHeight(28);
     auto* upLvlBtn = new QPushButton(QStringLiteral("上移"), colPathBox_);
+    upLvlBtn->setFixedHeight(28);
     auto* dnLvlBtn = new QPushButton(QStringLiteral("下移"), colPathBox_);
+    dnLvlBtn->setFixedHeight(28);
+    studio::applyButtonVariant(rmLvlBtn, "ghost");
+    studio::applyButtonVariant(upLvlBtn, "ghost");
+    studio::applyButtonVariant(dnLvlBtn, "ghost");
     lvlBtns->addWidget(addLvlBtn);
     lvlBtns->addWidget(rmLvlBtn);
     lvlBtns->addWidget(upLvlBtn);
@@ -117,36 +190,36 @@ HierarchyEditorDialog::HierarchyEditorDialog(const QString& sourceRelation,
     rightCol->addWidget(colPathBox_, 1);
 
     // 日期层级配置区
-    datePartBox_ = new QWidget(this);
+    datePartBox_ = new QWidget(bodyHost);
     auto* dpLay = new QVBoxLayout(datePartBox_);
-    dpLay->setContentsMargins(0, 0, 0, 0);
-    dpLay->setSpacing(8);
+    dpLay->setContentsMargins(0, 4, 0, 0);
+    dpLay->setSpacing(10);
     auto* dpForm = new QFormLayout();
+    dpForm->setHorizontalSpacing(10);
+    auto* dpLbl = new QLabel(QStringLiteral("源日期/时间列"), datePartBox_);
+    dpLbl->setFont(ThemeManager::instance().uiFont(13, QFont::Medium));
     dateColCombo_ = new QComboBox(datePartBox_);
+    dateColCombo_->setFixedHeight(32);
+    dateColCombo_->setFont(ThemeManager::instance().uiFont(13));
     for (const auto& c : columns_) {
         dateColCombo_->addItem(studio::toQ(c.name));
     }
-    dpForm->addRow(QStringLiteral("源日期/时间列:"), dateColCombo_);
+    dpForm->addRow(dpLbl, dateColCombo_);
     dpLay->addLayout(dpForm);
-    auto* dpNote = new QLabel(
-        QStringLiteral("系统将自动展开 4 级下钻路径：年 (YYYY) ▸ 季度 (YYYY-Q#) ▸ 月 (YYYY-MM) ▸ 日 (YYYY-MM-DD)"),
+    dpNote_ = new QLabel(
+        QStringLiteral("自动展开 4 级下钻路径：年 (YYYY) › 季度 (YYYY-Q#) › 月 (YYYY-MM) › 日 (YYYY-MM-DD)"),
         datePartBox_);
-    dpNote->setWordWrap(true);
-    dpLay->addWidget(dpNote);
+    dpNote_->setWordWrap(true);
+    dpNote_->setFont(ThemeManager::instance().captionFont(12));
+    dpLay->addWidget(dpNote_);
     dpLay->addStretch(1);
     rightCol->addWidget(datePartBox_, 1);
 
-    body->addLayout(rightCol, 2);
-    mainLay->addLayout(body, 1);
+    body->addLayout(rightCol, 1);
+    outerLay->addWidget(bodyHost, 1);
 
-    auto* footer = new QHBoxLayout();
-    footer->addStretch(1);
-    auto* cancelBtn = new QPushButton(QStringLiteral("取消"), this);
-    auto* okBtn = new QPushButton(QStringLiteral("保存层级"), this);
-    studio::applyButtonVariant(okBtn, "primary");
-    footer->addWidget(cancelBtn);
-    footer->addWidget(okBtn);
-    mainLay->addLayout(footer);
+    sheetFooter_ = new AurrySheetFooter(QStringLiteral("保存层级"), QStringLiteral("取消"), this);
+    outerLay->addWidget(sheetFooter_);
 
     auto appendLevelRow = [this](const QString& label, const QString& colName) {
         int r = levelsTable_->rowCount();
@@ -154,6 +227,7 @@ HierarchyEditorDialog::HierarchyEditorDialog(const QString& sourceRelation,
         levelsTable_->setItem(r, 0, new QTableWidgetItem(label));
         auto* cb = new QComboBox(levelsTable_);
         cb->setEditable(true);
+        cb->setFont(ThemeManager::instance().uiFont(13));
         for (const auto& c : columns_) {
             cb->addItem(studio::toQ(c.name));
         }
@@ -225,6 +299,8 @@ HierarchyEditorDialog::HierarchyEditorDialog(const QString& sourceRelation,
         reloadList();
         if (!items_.empty()) {
             listWidget_->setCurrentRow(std::min(r, static_cast<int>(items_.size()) - 1));
+        } else {
+            loadSelectedIntoEditor(-1);
         }
     });
 
@@ -241,11 +317,19 @@ HierarchyEditorDialog::HierarchyEditorDialog(const QString& sourceRelation,
             it->setText(txt.isEmpty() ? QStringLiteral("(未命名层级)") : txt);
         }
     });
-    connect(colPathRadio_, &QRadioButton::toggled, this, [this](bool) {
-        if (!loading_) {
-            updateKindVisibility();
-            saveCurrentEditorToItem();
-        }
+    connect(colPathCard_, &AurryRadioCard::clicked, this, [this]() {
+        if (loading_) return;
+        colPathCard_->setChecked(true);
+        datePartCard_->setChecked(false);
+        updateKindVisibility();
+        saveCurrentEditorToItem();
+    });
+    connect(datePartCard_, &AurryRadioCard::clicked, this, [this]() {
+        if (loading_) return;
+        colPathCard_->setChecked(false);
+        datePartCard_->setChecked(true);
+        updateKindVisibility();
+        saveCurrentEditorToItem();
     });
     connect(dateColCombo_, &QComboBox::currentTextChanged, this, [this](const QString&) {
         if (!loading_) saveCurrentEditorToItem();
@@ -254,18 +338,41 @@ HierarchyEditorDialog::HierarchyEditorDialog(const QString& sourceRelation,
         if (!loading_) saveCurrentEditorToItem();
     });
 
-    connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
-    connect(okBtn, &QPushButton::clicked, this, [this]() {
+    connect(sheetHeader_, &AurrySheetHeader::closeRequested, this, &QDialog::reject);
+    connect(sheetFooter_, &AurrySheetFooter::cancelRequested, this, &QDialog::reject);
+    connect(sheetFooter_, &AurrySheetFooter::acceptRequested, this, [this]() {
         saveCurrentEditorToItem();
         accept();
     });
+    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
+            [this](ThemeMode) { applyTheme(); });
 
+    applyTheme();
     reloadList();
     if (!items_.empty()) {
         listWidget_->setCurrentRow(0);
     } else {
         loadSelectedIntoEditor(-1);
     }
+}
+
+void HierarchyEditorDialog::applyTheme() {
+    const auto& p = ThemeManager::instance().palette();
+    if (leftTitle_) {
+        leftTitle_->setStyleSheet(
+            QStringLiteral("color:%1; background:transparent;").arg(p.text_muted.name()));
+    }
+    if (dpNote_) {
+        dpNote_->setStyleSheet(
+            QStringLiteral("color:%1; background:transparent;").arg(p.text_muted.name()));
+    }
+    if (addHierBtn_) {
+        addHierBtn_->setIcon(renderIcon(IconId::Plus, p.text_primary, 12, 1.75));
+    }
+    if (auto* vRule = findChild<QFrame*>(QStringLiteral("hierarchyVRule"))) {
+        vRule->setStyleSheet(QStringLiteral("background:%1;").arg(p.border_hairline.name()));
+    }
+    update();
 }
 
 std::vector<DimensionHierarchy> HierarchyEditorDialog::hierarchies() const {
@@ -306,6 +413,14 @@ void HierarchyEditorDialog::reloadList() {
     for (const auto& h : items_) {
         listWidget_->addItem(studio::toQ(h.name));
     }
+    if (sheetFooter_) {
+        if (items_.empty()) {
+            sheetFooter_->setStatusText(QStringLiteral("尚未定义维度层级"));
+        } else {
+            sheetFooter_->setStatusText(
+                QStringLiteral("共 %1 个维度层级").arg(items_.size()));
+        }
+    }
     loading_ = false;
 }
 
@@ -314,10 +429,11 @@ void HierarchyEditorDialog::loadSelectedIntoEditor(int row) {
     currentIdx_ = row;
     const bool valid = (row >= 0 && static_cast<size_t>(row) < items_.size());
     nameEdit_->setEnabled(valid);
-    colPathRadio_->setEnabled(valid);
-    datePartRadio_->setEnabled(valid);
+    colPathCard_->setEnabled(valid);
+    datePartCard_->setEnabled(valid);
     colPathBox_->setEnabled(valid);
     datePartBox_->setEnabled(valid);
+    delHierBtn_->setEnabled(valid);
 
     if (!valid) {
         nameEdit_->clear();
@@ -329,8 +445,8 @@ void HierarchyEditorDialog::loadSelectedIntoEditor(int row) {
 
     const auto& h = items_[static_cast<size_t>(row)];
     nameEdit_->setText(studio::toQ(h.name));
-    colPathRadio_->setChecked(h.kind == HierarchyKind::ColumnPath);
-    datePartRadio_->setChecked(h.kind == HierarchyKind::DatePart);
+    colPathCard_->setChecked(h.kind == HierarchyKind::ColumnPath);
+    datePartCard_->setChecked(h.kind == HierarchyKind::DatePart);
 
     levelsTable_->setRowCount(0);
     if (h.kind == HierarchyKind::ColumnPath) {
@@ -340,6 +456,7 @@ void HierarchyEditorDialog::loadSelectedIntoEditor(int row) {
             levelsTable_->setItem(r, 0, new QTableWidgetItem(studio::toQ(lv.label)));
             auto* cb = new QComboBox(levelsTable_);
             cb->setEditable(true);
+            cb->setFont(ThemeManager::instance().uiFont(13));
             for (const auto& c : columns_) {
                 cb->addItem(studio::toQ(c.name));
             }
@@ -362,7 +479,7 @@ void HierarchyEditorDialog::saveCurrentEditorToItem() {
     auto& h = items_[static_cast<size_t>(currentIdx_)];
     h.name = studio::toStd(nameEdit_->text().trimmed());
     if (h.name.empty()) h.name = "未命名层级";
-    if (datePartRadio_->isChecked()) {
+    if (datePartCard_->isChecked()) {
         h.kind = HierarchyKind::DatePart;
         h.date_column = studio::toStd(dateColCombo_->currentText().trimmed());
         h.levels = defaultDatePartLevels();
@@ -385,100 +502,124 @@ void HierarchyEditorDialog::saveCurrentEditorToItem() {
 }
 
 void HierarchyEditorDialog::updateKindVisibility() {
-    const bool isDate = datePartRadio_->isChecked();
+    const bool isDate = datePartCard_->isChecked();
     colPathBox_->setVisible(!isDate);
     datePartBox_->setVisible(isDate);
 }
 
 // ============================================================================
-// DrillBar
+// DrillBar — 静默时 0px 隐藏，上下文激活时展开 34px 编辑部级上下文横幅
 // ============================================================================
 
 DrillBar::DrillBar(QWidget* parent) : QWidget(parent) {
     setObjectName(QStringLiteral("drillBar"));
-    setFixedHeight(40);
+    setFixedHeight(34);
 
     auto* mainLay = new QHBoxLayout(this);
-    mainLay->setContentsMargins(12, 4, 12, 4);
-    mainLay->setSpacing(8);
+    mainLay->setContentsMargins(0, 0, 0, 0);
+    mainLay->setSpacing(0);
 
-    auto* hierLbl = new QLabel(QStringLiteral("层级"), this);
-    hierLbl->setProperty("secondary", true);
-    hierarchyCombo_ = new QComboBox(this);
-    hierarchyCombo_->setMinimumWidth(128);
-    hierarchyCombo_->setMaximumWidth(196);
+    // 1. 维度层级面包屑区（满宽平面化，零嵌套圆角盒）
+    hierarchySection_ = new QWidget(this);
+    hierarchySection_->setObjectName(QStringLiteral("drillHierarchySection"));
+    hierarchySection_->setVisible(false);
+    auto* hLay = new QHBoxLayout(hierarchySection_);
+    hLay->setContentsMargins(10, 0, 10, 0);
+    hLay->setSpacing(6);
+
+    hierarchyCombo_ = new QComboBox(hierarchySection_);
+    hierarchyCombo_->setMinimumWidth(122);
+    hierarchyCombo_->setMaximumWidth(184);
+    hierarchyCombo_->setFixedHeight(26);
+    hierarchyCombo_->setFont(ThemeManager::instance().captionFont(12, true));
     hierarchyCombo_->addItem(QStringLiteral("无维度层级"), QString());
 
-    manageHierBtn_ = new QPushButton(QStringLiteral("管理层级"), this);
-    manageHierBtn_->setIconSize(QSize(14, 14));
-    studio::applyButtonVariant(manageHierBtn_, "ghost");
-
-    crumbHost_ = new QWidget(this);
+    crumbHost_ = new QWidget(hierarchySection_);
     crumbLayout_ = new QHBoxLayout(crumbHost_);
     crumbLayout_->setContentsMargins(2, 0, 2, 0);
     crumbLayout_->setSpacing(4);
 
-    // 明细穿透横幅
+    exitHierBtn_ = new QPushButton(QStringLiteral("退出下钻"), hierarchySection_);
+    exitHierBtn_->setFont(ThemeManager::instance().captionFont(12, true));
+    exitHierBtn_->setIconSize(QSize(11, 11));
+    exitHierBtn_->setFixedHeight(24);
+    studio::applyButtonVariant(exitHierBtn_, "ghost");
+
+    hLay->addWidget(hierarchyCombo_);
+    hLay->addWidget(crumbHost_);
+    hLay->addStretch(1);
+    hLay->addWidget(exitHierBtn_);
+
+    // 2. 明细穿透横幅（满宽平面化 + 2px 左侧实线，零圆角嵌套）
     drillThroughBanner_ = new QWidget(this);
     drillThroughBanner_->setVisible(false);
     auto* dtLay = new QHBoxLayout(drillThroughBanner_);
-    dtLay->setContentsMargins(8, 2, 8, 2);
+    dtLay->setContentsMargins(12, 0, 10, 0);
     dtLay->setSpacing(8);
+    drillThroughIcon_ = new QLabel(drillThroughBanner_);
+    drillThroughIcon_->setFixedSize(14, 14);
     drillThroughLabel_ = new QLabel(QStringLiteral("明细穿透视图"), drillThroughBanner_);
+    drillThroughLabel_->setFont(ThemeManager::instance().captionFont(12, true));
     backToAggBtn_ = new QPushButton(QStringLiteral("返回汇总"), drillThroughBanner_);
-    saveDetailSheetBtn_ = new QPushButton(QStringLiteral("另存明细为新工作表"), drillThroughBanner_);
+    backToAggBtn_->setFont(ThemeManager::instance().captionFont(12, true));
+    backToAggBtn_->setFixedHeight(24);
     studio::applyButtonVariant(backToAggBtn_, "ghost");
+    saveDetailSheetBtn_ = new QPushButton(QStringLiteral("另存为新工作表"), drillThroughBanner_);
+    saveDetailSheetBtn_->setFont(ThemeManager::instance().captionFont(12, true));
+    saveDetailSheetBtn_->setFixedHeight(24);
     studio::applyButtonVariant(saveDetailSheetBtn_, "primary");
+    dtLay->addWidget(drillThroughIcon_);
     dtLay->addWidget(drillThroughLabel_);
+    dtLay->addStretch(1);
     dtLay->addWidget(backToAggBtn_);
     dtLay->addWidget(saveDetailSheetBtn_);
 
-    // 时间旅行预览提示条
+    // 3. 时间旅行横幅（满宽平面化 + 2px 左侧实线，零圆角嵌套）
     timeTravelBanner_ = new QWidget(this);
     timeTravelBanner_->setVisible(false);
     auto* ttLay = new QHBoxLayout(timeTravelBanner_);
-    ttLay->setContentsMargins(8, 2, 8, 2);
-    ttLay->setSpacing(6);
+    ttLay->setContentsMargins(12, 0, 10, 0);
+    ttLay->setSpacing(8);
+    timeTravelIcon_ = new QLabel(timeTravelBanner_);
+    timeTravelIcon_->setFixedSize(14, 14);
     timeTravelLabel_ = new QLabel(timeTravelBanner_);
+    timeTravelLabel_->setFont(ThemeManager::instance().captionFont(12, true));
+    branchTimeTravelBtn_ = new QPushButton(QStringLiteral("从此步分支"), timeTravelBanner_);
+    branchTimeTravelBtn_->setFont(ThemeManager::instance().captionFont(12, true));
+    branchTimeTravelBtn_->setFixedHeight(24);
+    studio::applyButtonVariant(branchTimeTravelBtn_, "ghost");
     exitTimeTravelBtn_ = new QPushButton(QStringLiteral("回到末步"), timeTravelBanner_);
-    studio::applyButtonVariant(exitTimeTravelBtn_, "ghost");
+    exitTimeTravelBtn_->setFont(ThemeManager::instance().captionFont(12, true));
+    exitTimeTravelBtn_->setFixedHeight(24);
+    studio::applyButtonVariant(exitTimeTravelBtn_, "outline");
+    ttLay->addWidget(timeTravelIcon_);
     ttLay->addWidget(timeTravelLabel_);
+    ttLay->addStretch(1);
+    ttLay->addWidget(branchTimeTravelBtn_);
     ttLay->addWidget(exitTimeTravelBtn_);
 
-    chartBtn_ = new QPushButton(QStringLiteral("图表"), this);
-    chartBtn_->setCheckable(true);
-    chartBtn_->setIconSize(QSize(14, 14));
-    studio::applyButtonVariant(chartBtn_, "ghost");
-
-    exportBtn_ = new QPushButton(QStringLiteral("导出"), this);
-    exportBtn_->setIconSize(QSize(14, 14));
-    studio::applyButtonVariant(exportBtn_, "ghost");
-
-    mainLay->addWidget(hierLbl);
-    mainLay->addWidget(hierarchyCombo_);
-    mainLay->addWidget(manageHierBtn_);
-    mainLay->addWidget(crumbHost_);
-    mainLay->addWidget(drillThroughBanner_);
-    mainLay->addWidget(timeTravelBanner_);
-    mainLay->addStretch(1);
-    mainLay->addWidget(chartBtn_);
-    mainLay->addWidget(exportBtn_);
+    mainLay->addWidget(hierarchySection_, 1);
+    mainLay->addWidget(drillThroughBanner_, 1);
+    mainLay->addWidget(timeTravelBanner_, 1);
 
     connect(hierarchyCombo_, &QComboBox::currentIndexChanged, this, [this](int idx) {
         if (updatingCombo_) return;
         emit hierarchySelected(hierarchyCombo_->itemData(idx).toString());
     });
-    connect(manageHierBtn_, &QPushButton::clicked, this, &DrillBar::manageHierarchiesRequested);
+    connect(exitHierBtn_, &QPushButton::clicked, this, [this]() {
+        emit hierarchySelected(QString());
+    });
     connect(backToAggBtn_, &QPushButton::clicked, this, &DrillBar::exitDrillThroughRequested);
     connect(saveDetailSheetBtn_, &QPushButton::clicked, this,
             &DrillBar::saveDrillThroughAsSheetRequested);
+    connect(branchTimeTravelBtn_, &QPushButton::clicked, this,
+            &DrillBar::branchCurrentPreviewRequested);
     connect(exitTimeTravelBtn_, &QPushButton::clicked, this, &DrillBar::exitTimeTravelRequested);
-    connect(chartBtn_, &QPushButton::toggled, this, &DrillBar::toggleChartRequested);
-    connect(exportBtn_, &QPushButton::clicked, this, &DrillBar::exportRequested);
     connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
             [this](ThemeMode) { applyTheme(); });
 
     applyTheme();
+    updateVisibility();
 }
 
 void DrillBar::setHierarchies(const std::vector<DimensionHierarchy>& hierarchies,
@@ -503,33 +644,50 @@ void DrillBar::setDrillState(const std::optional<DimensionHierarchy>& activeHier
     activeHierarchy_ = activeHierarchy;
     drillState_ = state;
     rebuildBreadcrumbs();
+    updateVisibility();
 }
 
 void DrillBar::setDrillThroughBanner(bool active, const QString& summaryText) {
     drillThroughActive_ = active;
-    drillThroughBanner_->setVisible(active);
-    crumbHost_->setVisible(!active);
     if (active) {
         drillThroughLabel_->setText(
-            summaryText.isEmpty() ? QStringLiteral("明细穿透中")
-                                  : QStringLiteral("明细穿透: %1").arg(summaryText));
+            summaryText.isEmpty() ? QStringLiteral("明细穿透视图")
+                                  : QStringLiteral("明细穿透 · %1").arg(summaryText));
     }
-}
-
-void DrillBar::setChartChecked(bool checked) {
-    QSignalBlocker blk(chartBtn_);
-    chartBtn_->setChecked(checked);
+    updateVisibility();
 }
 
 void DrillBar::setTimeTravelBanner(bool active, const QString& stepLabel) {
-    timeTravelBanner_->setVisible(active);
+    timeTravelActive_ = active;
     if (active) {
-        timeTravelLabel_->setText(QStringLiteral("时间旅行预览: %1").arg(stepLabel));
+        timeTravelLabel_->setText(QStringLiteral("时间旅行预览 · %1").arg(stepLabel));
     }
+    updateVisibility();
 }
 
 int DrillBar::breadcrumbChipCount() const {
     return chipCount_;
+}
+
+bool DrillBar::isContextActive() const {
+    const bool hasActiveHierarchy =
+        activeHierarchy_.has_value() && drillState_.active && !activeHierarchy_->levels.empty();
+    return hasActiveHierarchy || drillThroughActive_ || timeTravelActive_;
+}
+
+void DrillBar::updateVisibility() {
+    const bool hasActiveHierarchy =
+        activeHierarchy_.has_value() && drillState_.active && !activeHierarchy_->levels.empty();
+
+    const bool showDrillThrough = drillThroughActive_;
+    const bool showTimeTravel = !showDrillThrough && timeTravelActive_;
+    const bool showHierarchy = !showDrillThrough && !showTimeTravel && hasActiveHierarchy;
+
+    drillThroughBanner_->setVisible(showDrillThrough);
+    timeTravelBanner_->setVisible(showTimeTravel);
+    hierarchySection_->setVisible(showHierarchy);
+
+    setVisible(isContextActive());
 }
 
 void DrillBar::rebuildBreadcrumbs() {
@@ -550,27 +708,30 @@ void DrillBar::rebuildBreadcrumbs() {
     const auto& p = ThemeManager::instance().palette();
     auto addSep = [&]() {
         auto* sep = new QLabel(crumbHost_);
-        sep->setFixedSize(12, 12);
-        sep->setPixmap(renderIconPixmap(IconId::ChevronRight, p.text_muted, 11, 1.6));
+        sep->setFixedSize(11, 11);
+        sep->setPixmap(renderIconPixmap(IconId::ChevronRight, p.text_muted, 10, 1.6));
         crumbLayout_->addWidget(sep);
     };
 
-    // 根面包屑：全部 -> 回到第 0 级
     auto* rootBtn = new QPushButton(QStringLiteral("全部"), crumbHost_);
     rootBtn->setProperty("chip", true);
+    rootBtn->setFont(ThemeManager::instance().captionFont(12, true));
+    rootBtn->setFixedHeight(24);
+    rootBtn->setCheckable(true);
     rootBtn->setChecked(drillState_.current_level == 0 && drillState_.path_filters.empty());
     connect(rootBtn, &QPushButton::clicked, this, [this]() { emit rollUpRequested(0); });
     crumbLayout_->addWidget(rootBtn);
     ++chipCount_;
 
-    // 已下钻路径过滤值
     for (size_t i = 0; i < drillState_.path_filters.size(); ++i) {
         addSep();
         const auto& pf = drillState_.path_filters[i];
         QString valTxt = pf.is_null ? QStringLiteral("NULL") : studio::toQ(pf.value);
         auto* btn = new QPushButton(
-            QStringLiteral("%1: %2").arg(studio::toQ(pf.label), valTxt), crumbHost_);
+            QStringLiteral("%1：%2").arg(studio::toQ(pf.label), valTxt), crumbHost_);
         btn->setProperty("chip", true);
+        btn->setFont(ThemeManager::instance().captionFont(12, false));
+        btn->setFixedHeight(24);
         const int targetLevel = static_cast<int>(i) + 1;
         connect(btn, &QPushButton::clicked, this,
                 [this, targetLevel]() { emit rollUpRequested(targetLevel); });
@@ -578,13 +739,14 @@ void DrillBar::rebuildBreadcrumbs() {
         ++chipCount_;
     }
 
-    // 当前活跃层级芯片
     const int lvl = drillState_.current_level;
     if (lvl >= 0 && static_cast<size_t>(lvl) < activeHierarchy_->levels.size()) {
         addSep();
         auto* curBtn = new QPushButton(
             studio::toQ(activeHierarchy_->levels[static_cast<size_t>(lvl)].label), crumbHost_);
         curBtn->setProperty("chip", true);
+        curBtn->setFont(ThemeManager::instance().captionFont(12, true));
+        curBtn->setFixedHeight(24);
         curBtn->setCheckable(true);
         curBtn->setChecked(true);
         connect(curBtn, &QPushButton::clicked, this,
@@ -596,23 +758,30 @@ void DrillBar::rebuildBreadcrumbs() {
 
 void DrillBar::applyTheme() {
     const auto& p = ThemeManager::instance().palette();
-    manageHierBtn_->setIcon(renderIcon(IconId::Hierarchy, p.text_secondary, 14, 1.55));
-    chartBtn_->setIcon(
-        renderIcon(IconId::ChartBar, chartBtn_->isChecked() ? p.accent : p.text_secondary, 14, 1.55));
-    exportBtn_->setIcon(renderIcon(IconId::Export, p.text_secondary, 14, 1.55));
+    exitHierBtn_->setIcon(renderIcon(IconId::Close, p.text_secondary, 11, 1.7));
 
+    hierarchySection_->setStyleSheet(
+        QStringLiteral("QWidget#drillHierarchySection { background:%1; border:none; border-radius:0px; }")
+            .arg(p.bg_subtle.name()));
+
+    drillThroughIcon_->setPixmap(renderIconPixmap(IconId::Table, p.accent, 13, 1.65));
+    drillThroughBanner_->setObjectName(QStringLiteral("drillThroughBanner"));
     drillThroughBanner_->setStyleSheet(
-        QStringLiteral("background:%1; border:1px solid %2; border-radius:6px;")
+        QStringLiteral("QWidget#drillThroughBanner { background:%1; border-left:2px solid %2; border-radius:0px; }")
             .arg(p.accent_subtle.name(), p.accent.name()));
     drillThroughLabel_->setStyleSheet(
-        QStringLiteral("color:%1; font-weight:600; background:transparent; border:none;")
+        QStringLiteral("color:%1; font-size:12px; font-weight:600; background:transparent;")
             .arg(p.accent.name()));
+
+    timeTravelIcon_->setPixmap(renderIconPixmap(IconId::History, p.semantic_changed, 13, 1.65));
+    timeTravelBanner_->setObjectName(QStringLiteral("timeTravelBanner"));
     timeTravelBanner_->setStyleSheet(
-        QStringLiteral("background:%1; border:1px solid %2; border-radius:6px;")
+        QStringLiteral("QWidget#timeTravelBanner { background:%1; border-left:2px solid %2; border-radius:0px; }")
             .arg(p.semantic_changed_bg.name(), p.semantic_changed.name()));
     timeTravelLabel_->setStyleSheet(
-        QStringLiteral("color:%1; font-weight:600; background:transparent; border:none;")
+        QStringLiteral("color:%1; font-size:12px; font-weight:600; background:transparent;")
             .arg(p.semantic_changed.name()));
+
     rebuildBreadcrumbs();
 }
 

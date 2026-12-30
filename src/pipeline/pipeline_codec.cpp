@@ -267,6 +267,7 @@ std::string_view window_frame_to_str(WindowFrameMode f) {
         case WindowFrameMode::UnboundedPrecedingToCurrent: return "unbounded_preceding_to_current";
         case WindowFrameMode::UnboundedPrecedingToUnboundedFollowing:
             return "unbounded_preceding_to_unbounded_following";
+        case WindowFrameMode::SlidingRows: return "sliding_rows";
     }
     return "auto";
 }
@@ -277,6 +278,7 @@ Result<WindowFrameMode> window_frame_from_str(std::string_view s) {
     if (s == "unbounded_preceding_to_unbounded_following") {
         return WindowFrameMode::UnboundedPrecedingToUnboundedFollowing;
     }
+    if (s == "sliding_rows") return WindowFrameMode::SlidingRows;
     return Error::make(ErrorCode::ParseError, "不支持的窗口帧模式：" + std::string(s));
 }
 
@@ -348,6 +350,28 @@ Result<JoinType> join_type_from_str(std::string_view s) {
     if (s == "semi") return JoinType::Semi;
     if (s == "anti") return JoinType::Anti;
     return Error::make(ErrorCode::ParseError, "不支持的关联类型：" + std::string(s));
+}
+
+std::string_view join_op_to_str(JoinOp op) {
+    switch (op) {
+        case JoinOp::Eq: return "eq";
+        case JoinOp::Neq: return "neq";
+        case JoinOp::Gt: return "gt";
+        case JoinOp::Gte: return "gte";
+        case JoinOp::Lt: return "lt";
+        case JoinOp::Lte: return "lte";
+    }
+    return "eq";
+}
+
+Result<JoinOp> join_op_from_str(std::string_view s) {
+    if (s == "eq") return JoinOp::Eq;
+    if (s == "neq") return JoinOp::Neq;
+    if (s == "gt") return JoinOp::Gt;
+    if (s == "gte") return JoinOp::Gte;
+    if (s == "lt") return JoinOp::Lt;
+    if (s == "lte") return JoinOp::Lte;
+    return Error::make(ErrorCode::ParseError, "不支持的关联运算符：" + std::string(s));
 }
 
 std::string_view set_op_to_str(SetOpType t) {
@@ -511,6 +535,8 @@ Json column_ops_to_json(const ColumnOpsSpec& spec) {
             case ColumnActionKind::Cast:
                 a.set("target_type", act.target_type);
                 a.set("safe_try_cast", act.safe_try_cast);
+                a.set("clean_numeric", act.clean_numeric);
+                a.set("parse_format", act.parse_format);
                 break;
             case ColumnActionKind::FillNull:
                 a.set("fill_value", act.fill_value);
@@ -571,6 +597,8 @@ Result<ColumnOpsSpec> column_ops_from_json(const Json& j) {
             AURRY_TRY(nn, get_string(item, "new_name", false));
             AURRY_TRY(tt, get_string(item, "target_type", false));
             AURRY_TRY(stc, get_bool(item, "safe_try_cast", true));
+            AURRY_TRY(cn, get_bool(item, "clean_numeric", false));
+            AURRY_TRY(pf, get_string(item, "parse_format", false));
             AURRY_TRY(fv, get_string(item, "fill_value", false));
             AURRY_TRY(vt, get_string(item, "value_type", false, "text"));
             AURRY_TRY(tm, get_string(item, "trim_mode", false, "both"));
@@ -594,6 +622,8 @@ Result<ColumnOpsSpec> column_ops_from_json(const Json& j) {
             act.new_name = std::move(nn);
             act.target_type = std::move(tt);
             act.safe_try_cast = stc;
+            act.clean_numeric = cn;
+            act.parse_format = std::move(pf);
             act.fill_value = std::move(fv);
             act.value_type = std::move(vt);
             act.trim_mode = std::move(tm);
@@ -673,6 +703,8 @@ Json compute_window_to_json(const ComputeWindowSpec& spec) {
             j.set("offset", static_cast<int64_t>(it.offset));
             j.set("default_expr", it.default_expr);
             j.set("frame", window_frame_to_str(it.frame));
+            j.set("frame_preceding", static_cast<int64_t>(it.frame_preceding));
+            j.set("frame_following", static_cast<int64_t>(it.frame_following));
         }
         items.push_back(std::move(j));
     }
@@ -730,6 +762,12 @@ Result<ComputeWindowSpec> compute_window_from_json(const Json& j) {
                 AURRY_TRY(def_expr, get_string(ij, "default_expr", false));
                 AURRY_TRY(fr_str, get_string(ij, "frame", false, "auto"));
                 AURRY_TRY(fr, window_frame_from_str(fr_str));
+                AURRY_TRY(fp, get_int32(ij, "frame_preceding", 6));
+                AURRY_TRY(ff, get_int32(ij, "frame_following", 0));
+                if (fp < -1 || ff < -1) {
+                    return Error::make(ErrorCode::ParseError,
+                                       "滚动窗口行数 frame_preceding/frame_following 不能小于 -1");
+                }
                 it.window_func = wf;
                 it.target_column = std::move(tc);
                 it.partition_by = std::move(pb);
@@ -738,6 +776,8 @@ Result<ComputeWindowSpec> compute_window_from_json(const Json& j) {
                 it.offset = off;
                 it.default_expr = std::move(def_expr);
                 it.frame = fr;
+                it.frame_preceding = fp;
+                it.frame_following = ff;
             }
             spec.items.push_back(std::move(it));
         }
@@ -874,6 +914,7 @@ Json join_set_op_to_json(const JoinSetOpSpec& spec) {
         kj.set("left_column", k.left_column);
         kj.set("right_column", k.right_column);
         kj.set("null_safe", k.null_safe);
+        kj.set("op", join_op_to_str(k.op));
         keys.push_back(std::move(kj));
     }
     o.set("keys", std::move(keys));
@@ -923,9 +964,12 @@ Result<JoinSetOpSpec> join_set_op_from_json(const Json& j) {
             AURRY_TRY(lc, get_string(kj, "left_column", true));
             AURRY_TRY(rc, get_string(kj, "right_column", true));
             AURRY_TRY(ns, get_bool(kj, "null_safe", false));
+            AURRY_TRY(op_str, get_string(kj, "op", false, "eq"));
+            AURRY_TRY(op, join_op_from_str(op_str));
             kp.left_column = std::move(lc);
             kp.right_column = std::move(rc);
             kp.null_safe = ns;
+            kp.op = op;
             spec.keys.push_back(std::move(kp));
         }
     }

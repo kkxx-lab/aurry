@@ -17,68 +17,80 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include <algorithm>
+
 namespace aurry::ui {
 
 LongTextDrawer::LongTextDrawer(QWidget* parent) : QWidget(parent) {
-    setMinimumWidth(320);
+    setMinimumWidth(280);
     setMaximumWidth(460);
 
     auto* rootLayout = new QVBoxLayout(this);
     rootLayout->setContentsMargins(0, 0, 0, 0);
     rootLayout->setSpacing(0);
 
-    // 顶部标题栏
-    auto* headerFrame = new QFrame(this);
-    headerFrame->setObjectName(QStringLiteral("longTextHeader"));
-    auto* headerLayout = new QHBoxLayout(headerFrame);
-    headerLayout->setContentsMargins(12, 10, 8, 10);
-    headerLayout->setSpacing(8);
+    header_frame_ = new QFrame(this);
+    header_frame_->setObjectName(QStringLiteral("longTextHeader"));
+    header_layout_ = new QHBoxLayout(header_frame_);
+    header_layout_->setContentsMargins(12, 10, 8, 10);
+    header_layout_->setSpacing(8);
 
-    auto* titleCol = new QVBoxLayout();
-    titleCol->setContentsMargins(0, 0, 0, 0);
-    titleCol->setSpacing(2);
+    title_col_ = new QVBoxLayout();
+    title_col_->setContentsMargins(0, 0, 0, 0);
+    title_col_->setSpacing(2);
 
     auto* titleRow = new QHBoxLayout();
     titleRow->setContentsMargins(0, 0, 0, 0);
     titleRow->setSpacing(6);
 
-    title_label_ = new QLabel(QStringLiteral("长文本查看器"), headerFrame);
-    title_label_->setFont(ThemeManager::instance().uiFont(13, true));
+    title_label_ = new QLabel(QStringLiteral("长文本查看器"), header_frame_);
+    title_label_->setFont(ThemeManager::instance().uiFont(14, QFont::DemiBold));
+    title_label_->setMinimumWidth(0);
     titleRow->addWidget(title_label_);
 
-    json_badge_ = new QLabel(QStringLiteral("JSON"), headerFrame);
+    json_badge_ = new QLabel(QStringLiteral("JSON"), header_frame_);
     json_badge_->setObjectName(QStringLiteral("jsonValidBadge"));
-    json_badge_->setFont(ThemeManager::instance().monoFont(10.0, true));
+    json_badge_->setFont(ThemeManager::instance().monoFont(11.0, true));
     json_badge_->hide();
     titleRow->addWidget(json_badge_);
     titleRow->addStretch(1);
 
-    titleCol->addLayout(titleRow);
+    title_col_->addLayout(titleRow);
 
-    meta_label_ = new QLabel(QStringLiteral("字符数 0 · 0 字节"), headerFrame);
+    meta_label_ = new QLabel(QStringLiteral("字符数 0 · 0 字节"), header_frame_);
     meta_label_->setProperty("muted", true);
-    meta_label_->setFont(ThemeManager::instance().uiFont(11));
-    titleCol->addWidget(meta_label_);
+    meta_label_->setFont(ThemeManager::instance().captionFont(12, false));
+    title_col_->addWidget(meta_label_);
 
-    headerLayout->addLayout(titleCol, 1);
+    header_layout_->addLayout(title_col_, 1);
 
-    auto* closeBtn = new QPushButton(headerFrame);
-    closeBtn->setProperty("variant", QStringLiteral("ghost"));
-    closeBtn->setIcon(renderIcon(IconId::Close, ThemeManager::instance().palette().text_secondary, 14));
-    closeBtn->setIconSize(QSize(14, 14));
-    closeBtn->setFixedSize(26, 26);
-    closeBtn->setToolTip(QStringLiteral("关闭长文本查看器"));
-    connect(closeBtn, &QPushButton::clicked, this, &LongTextDrawer::closeRequested);
-    headerLayout->addWidget(closeBtn, 0, Qt::AlignTop);
+    close_btn_ = new QPushButton(header_frame_);
+    close_btn_->setObjectName(QStringLiteral("longTextCloseBtn"));
+    close_btn_->setProperty("variant", QStringLiteral("ghost"));
+    close_btn_->setIcon(renderIcon(IconId::Close, ThemeManager::instance().palette().text_secondary, 13));
+    close_btn_->setIconSize(QSize(13, 13));
+    close_btn_->setFixedSize(24, 24);
+    close_btn_->setToolTip(QStringLiteral("关闭长文本查看器"));
+    connect(close_btn_, &QPushButton::clicked, this, &LongTextDrawer::closeRequested);
+    header_layout_->addWidget(close_btn_, 0, Qt::AlignTop);
 
-    rootLayout->addWidget(headerFrame);
+    rootLayout->addWidget(header_frame_);
 
-    // 操作栏
+    // Compact header mode moves meta_label_ cleanly here so a 40px Datum-H1 header never clips
+    sub_meta_bar_ = new QWidget(this);
+    sub_meta_bar_->setObjectName(QStringLiteral("longTextSubMetaBar"));
+    sub_meta_layout_ = new QHBoxLayout(sub_meta_bar_);
+    sub_meta_layout_->setContentsMargins(12, 6, 12, 0);
+    sub_meta_layout_->setSpacing(4);
+    sub_meta_bar_->hide();
+    rootLayout->addWidget(sub_meta_bar_);
+
     auto* toolRow = new QHBoxLayout();
     toolRow->setContentsMargins(10, 8, 10, 6);
     toolRow->setSpacing(6);
 
     pretty_btn_ = new QPushButton(QStringLiteral("格式化 JSON"), this);
+    pretty_btn_->setProperty("variant", QStringLiteral("outline"));
     pretty_btn_->setCheckable(true);
     pretty_btn_->setEnabled(false);
     connect(pretty_btn_, &QPushButton::toggled, this, [this](bool checked) {
@@ -88,6 +100,7 @@ LongTextDrawer::LongTextDrawer(QWidget* parent) : QWidget(parent) {
     toolRow->addWidget(pretty_btn_);
 
     wrap_btn_ = new QPushButton(QStringLiteral("自动换行"), this);
+    wrap_btn_->setProperty("variant", QStringLiteral("outline"));
     wrap_btn_->setCheckable(true);
     wrap_btn_->setChecked(true);
     connect(wrap_btn_, &QPushButton::toggled, this, [this](bool checked) {
@@ -103,16 +116,22 @@ LongTextDrawer::LongTextDrawer(QWidget* parent) : QWidget(parent) {
         if (auto* cb = QApplication::clipboard()) {
             cb->setText(displayedText());
         }
-        copy_btn_->setText(QStringLiteral("已复制 ✓"));
+        const auto& p = ThemeManager::instance().palette();
+        copy_btn_->setText(QStringLiteral("✓ 已复制"));
+        copy_btn_->setStyleSheet(
+            QStringLiteral("QPushButton { background-color: %1; color: %2; border: 1px solid %2; }")
+                .arg(p.semantic_added_bg.name(), p.semantic_added.name()));
         QTimer::singleShot(1200, this, [this]() {
-            if (copy_btn_) copy_btn_->setText(QStringLiteral("复制全部"));
+            if (copy_btn_) {
+                copy_btn_->setText(QStringLiteral("复制全部"));
+                copy_btn_->setStyleSheet({});
+            }
         });
     });
     toolRow->addWidget(copy_btn_);
 
     rootLayout->addLayout(toolRow);
 
-    // 文本内查找栏
     auto* searchRow = new QHBoxLayout();
     searchRow->setContentsMargins(10, 0, 10, 8);
     searchRow->setSpacing(4);
@@ -125,25 +144,27 @@ LongTextDrawer::LongTextDrawer(QWidget* parent) : QWidget(parent) {
     searchRow->addWidget(search_edit_, 1);
 
     match_label_ = new QLabel(QStringLiteral("0/0"), this);
-    match_label_->setFont(ThemeManager::instance().monoFont(11.0));
+    match_label_->setFont(ThemeManager::instance().monoFont(12.0));
     match_label_->setProperty("muted", true);
     match_label_->setMinimumWidth(40);
     match_label_->setAlignment(Qt::AlignCenter);
     searchRow->addWidget(match_label_);
 
     auto* prevBtn = new QPushButton(this);
+    prevBtn->setObjectName(QStringLiteral("longTextPrevBtn"));
     prevBtn->setProperty("variant", QStringLiteral("ghost"));
-    prevBtn->setIcon(renderIcon(IconId::ChevronUp, ThemeManager::instance().palette().text_secondary, 14));
-    prevBtn->setIconSize(QSize(14, 14));
+    prevBtn->setIcon(renderIcon(IconId::ChevronUp, ThemeManager::instance().palette().text_secondary, 13));
+    prevBtn->setIconSize(QSize(13, 13));
     prevBtn->setFixedSize(26, 26);
     prevBtn->setToolTip(QStringLiteral("上一个匹配"));
     connect(prevBtn, &QPushButton::clicked, this, [this]() { navigateMatch(-1); });
     searchRow->addWidget(prevBtn);
 
     auto* nextBtn = new QPushButton(this);
+    nextBtn->setObjectName(QStringLiteral("longTextNextBtn"));
     nextBtn->setProperty("variant", QStringLiteral("ghost"));
-    nextBtn->setIcon(renderIcon(IconId::ChevronDown, ThemeManager::instance().palette().text_secondary, 14));
-    nextBtn->setIconSize(QSize(14, 14));
+    nextBtn->setIcon(renderIcon(IconId::ChevronDown, ThemeManager::instance().palette().text_secondary, 13));
+    nextBtn->setIconSize(QSize(13, 13));
     nextBtn->setFixedSize(26, 26);
     nextBtn->setToolTip(QStringLiteral("下一个匹配"));
     connect(nextBtn, &QPushButton::clicked, this, [this]() { navigateMatch(1); });
@@ -151,10 +172,9 @@ LongTextDrawer::LongTextDrawer(QWidget* parent) : QWidget(parent) {
 
     rootLayout->addLayout(searchRow);
 
-    // 只读等宽文本域
     editor_ = new QPlainTextEdit(this);
     editor_->setReadOnly(true);
-    editor_->setFont(ThemeManager::instance().monoFont(12.5));
+    editor_->setFont(ThemeManager::instance().uiFont(14, QFont::Normal));
     editor_->setLineWrapMode(QPlainTextEdit::WidgetWidth);
     editor_->setFrameShape(QFrame::NoFrame);
     rootLayout->addWidget(editor_, 1);
@@ -166,18 +186,82 @@ LongTextDrawer::LongTextDrawer(QWidget* parent) : QWidget(parent) {
     });
 }
 
-void LongTextDrawer::applyThemeStyles() {
-    const auto& p = ThemeManager::instance().palette();
-    setStyleSheet(QStringLiteral(
-                      "LongTextDrawer { background-color: %1; border-left: 1px solid %2; }"
-                      "#longTextHeader { background-color: %3; border-bottom: 1px solid %2; }"
-                      "#jsonValidBadge { background-color: %4; color: %5; border-radius: 4px; "
-                      "padding: 1px 6px; }")
-                      .arg(p.bg_canvas.name(), p.border_hairline.name(), p.bg_surface.name(),
-                           p.semantic_added_bg.name(), p.semantic_added.name()));
+void LongTextDrawer::setShowLeftBorder(bool show) {
+    if (show_left_border_ == show) return;
+    show_left_border_ = show;
+    setMaximumWidth(show_left_border_ ? 460 : QWIDGETSIZE_MAX);
+    applyThemeStyles();
 }
 
-void LongTextDrawer::setCellContent(const QString& columnName, int rowIndex,
+void LongTextDrawer::setCompactHeaderHeight(int heightPx) {
+    const int normalized = std::max(0, heightPx);
+    if (compact_header_height_ == normalized) return;
+    compact_header_height_ = normalized;
+    if (!header_frame_) return;
+
+    const bool singleLine = (compact_header_height_ > 0 && compact_header_height_ <= 46);
+    if (singleLine) {
+        if (title_col_ && meta_label_ && sub_meta_layout_ && sub_meta_bar_) {
+            title_col_->removeWidget(meta_label_);
+            meta_label_->setParent(sub_meta_bar_);
+            sub_meta_layout_->addWidget(meta_label_, 1);
+            meta_label_->show();
+            sub_meta_bar_->show();
+        }
+        if (header_layout_) {
+            header_layout_->setContentsMargins(12, 0, 8, 0);
+            if (close_btn_) header_layout_->setAlignment(close_btn_, Qt::AlignVCenter);
+        }
+    } else {
+        if (title_col_ && meta_label_ && sub_meta_layout_ && sub_meta_bar_) {
+            sub_meta_layout_->removeWidget(meta_label_);
+            meta_label_->setParent(header_frame_);
+            title_col_->addWidget(meta_label_);
+            meta_label_->show();
+            sub_meta_bar_->hide();
+        }
+        if (header_layout_) {
+            const int vPad = (compact_header_height_ > 0) ? 8 : 10;
+            header_layout_->setContentsMargins(12, vPad, 8, vPad);
+            if (close_btn_) header_layout_->setAlignment(close_btn_, Qt::AlignTop);
+        }
+    }
+
+    if (compact_header_height_ > 0) {
+        header_frame_->setFixedHeight(compact_header_height_);
+    } else {
+        header_frame_->setMinimumHeight(0);
+        header_frame_->setMaximumHeight(QWIDGETSIZE_MAX);
+    }
+    header_frame_->updateGeometry();
+}
+
+void LongTextDrawer::applyThemeStyles() {
+    const auto& p = ThemeManager::instance().palette();
+    const QString leftBorderRule =
+        show_left_border_
+            ? QStringLiteral("border-left: 1px solid %1;").arg(p.border_hairline.name())
+            : QStringLiteral("border-left: none;");
+    setStyleSheet(QStringLiteral(
+                      "LongTextDrawer { background-color: %1; %5 }"
+                      "#longTextHeader { background-color: %1; border-bottom: 1px solid %2; }"
+                      "#longTextSubMetaBar { background-color: %1; }"
+                      "#jsonValidBadge { background-color: %3; color: %4; border-radius: 4px; "
+                      "padding: 1px 6px; }")
+                      .arg(p.bg_chrome.name(), p.border_hairline.name(),
+                           p.semantic_added_bg.name(), p.semantic_added.name(), leftBorderRule));
+    if (auto* b = findChild<QPushButton*>(QStringLiteral("longTextCloseBtn"))) {
+        b->setIcon(renderIcon(IconId::Close, p.text_secondary, 13));
+    }
+    if (auto* b = findChild<QPushButton*>(QStringLiteral("longTextPrevBtn"))) {
+        b->setIcon(renderIcon(IconId::ChevronUp, p.text_secondary, 13));
+    }
+    if (auto* b = findChild<QPushButton*>(QStringLiteral("longTextNextBtn"))) {
+        b->setIcon(renderIcon(IconId::ChevronDown, p.text_secondary, 13));
+    }
+}
+
+void LongTextDrawer::setCellContent(const QString& columnName, int64_t rowIndex,
                                     const QString& rawText, bool isNull) {
     is_null_ = isNull;
     raw_text_ = isNull ? QString() : rawText;
@@ -186,7 +270,7 @@ void LongTextDrawer::setCellContent(const QString& columnName, int rowIndex,
     pretty_json_active_ = false;
 
     title_label_->setText(
-        QStringLiteral("%1 · 第 %2 行").arg(columnName).arg(rowIndex + 1));
+        QStringLiteral("%1 · 第 %2 行").arg(columnName).arg(static_cast<qlonglong>(rowIndex + 1)));
 
     if (isNull) {
         meta_label_->setText(QStringLiteral("NULL（空值）"));
@@ -201,7 +285,6 @@ void LongTextDrawer::setCellContent(const QString& columnName, int rowIndex,
     meta_label_->setText(
         QStringLiteral("字符数 %1 · %2 字节").arg(raw_text_.size()).arg(utf8.size()));
 
-    // 自动检测合法 JSON 对象或数组并格式化
     const QString trimmed = raw_text_.trimmed();
     if ((trimmed.startsWith(QLatin1Char('{')) && trimmed.endsWith(QLatin1Char('}'))) ||
         (trimmed.startsWith(QLatin1Char('[')) && trimmed.endsWith(QLatin1Char(']')))) {
@@ -230,6 +313,9 @@ QString LongTextDrawer::displayedText() const {
 }
 
 void LongTextDrawer::updateDisplayedText() {
+    const auto& tm = ThemeManager::instance();
+    editor_->setFont((is_valid_json_ && pretty_json_active_) ? tm.codeFont(13)
+                                                             : tm.uiFont(14, QFont::Normal));
     editor_->setPlainText(displayedText());
     updateSearchHighlights();
 }
@@ -274,9 +360,12 @@ void LongTextDrawer::navigateMatch(int delta) {
     current_match_idx_ = ((current_match_idx_ + delta) % n + n) % n;
 
     const auto& tm = ThemeManager::instance();
+    const auto& pal = tm.palette();
     const bool isDark = (tm.mode() == ThemeMode::Dark);
-    const QColor normalBg = isDark ? QColor(202, 138, 4, 95) : QColor(254, 240, 138, 180);
-    const QColor activeBg = isDark ? QColor(245, 158, 11, 180) : QColor(251, 191, 36, 220);
+    QColor normalBg = pal.semantic_changed;
+    normalBg.setAlpha(isDark ? 72 : 52);
+    QColor activeBg = pal.semantic_changed;
+    activeBg.setAlpha(isDark ? 148 : 112);
 
     const int needleLen = static_cast<int>(search_edit_->text().size());
     QList<QTextEdit::ExtraSelection> extras;

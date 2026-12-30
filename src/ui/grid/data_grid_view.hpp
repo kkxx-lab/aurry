@@ -14,7 +14,7 @@
 
 namespace aurry::ui {
 
-// 高密度虚拟分页数据网格（冻结列 + 迷你分布表头 + 列画像抽屉 + 长文本抽屉 + 选区统计 + 查找条）
+// 高密度虚拟分页数据网格（Swiss 宣纸账簿 + 冻结列 + 62px 石墨画像表头 + 比例铺满 + 浮动磨砂 HUD + 0ms 联动高亮）
 class DataGridView : public QWidget {
     Q_OBJECT
 
@@ -42,19 +42,56 @@ public:
     [[nodiscard]] const std::vector<ColumnSchema>& columns() const;
     [[nodiscard]] int64_t totalRowCount() const;
 
+    // When true, column profile inspection routes to external Tabbed Inspector instead of internal drawer
+    void setExternalProfileHost(bool external = false);
+    [[nodiscard]] bool isExternalProfileHost() const;
+    void inspectColumnProfile(const QString& columnName);
+
+    // When true, long-text/JSON inspection emits longTextInspectRequested instead of opening internal drawer
+    void setExternalLongTextHost(bool external = false);
+    [[nodiscard]] bool isExternalLongTextHost() const;
+
+    // Sort indicator synchronization (persists across setQuery()/queryFinished so 2nd header click toggles ASC->DESC)
+    void setSortIndicator(const QString& colName, bool ascending);
+    void clearSortIndicator();
+
+    // Table Diff presentation modes (merged "旧值 → 新值" default vs side-by-side "X · 基准 / X · 对比")
+    void setDiffMergedMode(bool merged = true);
+    [[nodiscard]] bool isDiffMergedMode() const;
+    void setDiffOnlyChangedColumns(bool onlyChanged = false);
+
+    // Whisper-quiet inline magnitude bars behind numeric values (ON by default for distinct > 2; OFF in Diff)
+    void setInlineDataBarsEnabled(bool enabled = false);
+    [[nodiscard]] bool isInlineDataBarsEnabled() const;
+
+    // Proportional auto-stretch when total visible column width < viewport width (default true; zero right void)
+    void setAutoStretchColumns(bool enabled = true);
+    [[nodiscard]] bool isAutoStretchColumns() const;
+
+    // 0ms client-side cross-brushing highlight from ExploratoryChartWidget hover
+    void setHoverHighlight(const QString& column, const QString& value, bool isNull = false);
+    void clearHoverHighlight();
+
 signals:
     void queryStarted();
     void queryFinished(int64_t totalRows, int colCount, double elapsedMs);
     void queryFailed(const QString& errorMessage);
     void selectionStatsChanged(const aurry::SelectionStats& stats);
     void quickFilterRequested(const QString& column, aurry::FilterOp op, const QStringList& values);
+    void globalQuickFilterRequested(const QString& keyword, bool caseSensitive);
     void quickSortRequested(const QString& column, bool ascending);
     void columnActionRequested(const QString& column, const QString& actionName);
     void drillThroughRequested(int rowIndex, int colIndex,
                                const std::vector<std::pair<std::string, aurry::CellValue>>& rowValues);
     void hierarchyDrillDownRequested(const QString& value, bool isNull);
     void columnProfileInspectRequested(const QString& column);
+    void longTextInspectRequested(const QString& colName, int64_t rowIndex,
+                                  const QString& rawText, bool isNull);
     void frozenColumnCountChanged(int count);
+
+    void columnProfileLoading(const QString& columnName, const QString& typeLabel);
+    void columnProfileLoaded(const aurry::ColumnFullProfile& profile);
+    void columnProfileFailed(const QString& columnName, const QString& errorMessage);
 
 private:
     struct Impl;

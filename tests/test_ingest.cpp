@@ -949,6 +949,305 @@ void test_full_ingest_and_export_with_real_engine(const fs::path& tmp) {
         ExportRequest{empty_sql, (tmp / "empty.ndjson").string(), ExportFormat::Ndjson, "", "", true});
     AURRY_EXPECT_TRUE(e_ndjson.has_value());
     AURRY_EXPECT_EQ(e_ndjson->rows_exported, static_cast<int64_t>(0));
+
+    // ------------------------------------------------------------------------
+    // 5.11 多工作表 .xlsx 合并（UnionAll + _source_sheet / 无 _source_sheet / selected_sheets）
+    //      与分别导入（SeparateTables + created_relations + 取消回滚）
+    // ------------------------------------------------------------------------
+    fs::path multi_months_xlsx = tmp / "multi_months.xlsx";
+    {
+        XlsxWriter w(multi_months_xlsx.string());
+        std::vector<ColumnSchema> c_cover = {
+            {"说明", "VARCHAR", LogicalCategory::Text, true, false},
+        };
+        AURRY_EXPECT_TRUE(w.begin_sheet("封面", c_cover).has_value());
+        AURRY_EXPECT_TRUE(w.write_row({CellValue::from_text("年度汇总封面")}).has_value());
+        AURRY_EXPECT_TRUE(w.end_sheet().has_value());
+
+        std::vector<ColumnSchema> c_m1 = {
+            {"编码", "VARCHAR", LogicalCategory::Text, true, true},
+            {"城市", "VARCHAR", LogicalCategory::Text, true, false},
+            {"金额", "DECIMAL(18,2)", LogicalCategory::Decimal, true, false},
+        };
+        AURRY_EXPECT_TRUE(w.begin_sheet("1月", c_m1).has_value());
+        AURRY_EXPECT_TRUE(w.write_row({CellValue::from_text("000101"),
+                                       CellValue::from_text("北京"),
+                                       CellValue::from_text("120.50")}).has_value());
+        AURRY_EXPECT_TRUE(w.write_row({CellValue::from_text("110101199001011234"),
+                                       CellValue::from_text("上海"),
+                                       CellValue::from_text("340.00")}).has_value());
+        AURRY_EXPECT_TRUE(w.end_sheet().has_value());
+
+        // 第 3 个 sheet 含额外列 "备注" 且列序不同，验证 UNION ALL BY NAME
+        std::vector<ColumnSchema> c_m2 = {
+            {"城市", "VARCHAR", LogicalCategory::Text, true, false},
+            {"编码", "VARCHAR", LogicalCategory::Text, true, true},
+            {"金额", "DECIMAL(18,2)", LogicalCategory::Decimal, true, false},
+            {"备注", "VARCHAR", LogicalCategory::Text, true, false},
+        };
+        AURRY_EXPECT_TRUE(w.begin_sheet("2月", c_m2).has_value());
+        AURRY_EXPECT_TRUE(w.write_row({CellValue::from_text("深圳"),
+                                       CellValue::from_text("000202"),
+                                       CellValue::from_text("560.75"),
+                                       CellValue::from_text("跨月新增列")}).has_value());
+        AURRY_EXPECT_TRUE(w.finish().has_value());
+    }
+    const std::string multi_months_bytes_before = read_bytes(multi_months_xlsx);
+
+    // (a) UnionAll 选中 1月 + 2月，注入 _source_sheet
+    ImportRequest req_x_union;
+    req_x_union.path = multi_months_xlsx.string();
+    req_x_union.target_name = "t_xlsx_union_all";
+    req_x_union.mode = ImportMode::ManagedTable;
+    req_x_union.xlsx.multi_sheet_mode = MultiSheetMode::UnionAll;
+    req_x_union.xlsx.selected_sheets = {"1月", "2月"};
+    req_x_union.xlsx.add_source_sheet_column = true;
+    auto imp_x_union = ingest->import_data(req_x_union);
+    AURRY_EXPECT_TRUE(imp_x_union.has_value());
+    AURRY_EXPECT_EQ(imp_x_union->relation_name, std::string("t_xlsx_union_all"));
+    AURRY_EXPECT_EQ(imp_x_union->row_count, static_cast<int64_t>(3));
+    AURRY_EXPECT_EQ(imp_x_union->column_count, 5);
+    AURRY_EXPECT_EQ(imp_x_union->created_relations.size(), static_cast<size_t>(1));
+    AURRY_EXPECT_EQ(imp_x_union->created_relations[0], std::string("t_xlsx_union_all"));
+    AURRY_EXPECT_FALSE(imp_x_union->protected_id_columns.empty());
+
+    auto q_xu = engine->execute_sync(
+        "SELECT \"编码\", \"城市\", \"金额\", \"备注\", \"_source_sheet\" "
+        "FROM \"t_xlsx_union_all\" ORDER BY \"编码\"");
+    AURRY_EXPECT_TRUE(q_xu.has_value());
+    AURRY_EXPECT_EQ(q_xu->rows.size(), static_cast<size_t>(3));
+    AURRY_EXPECT_EQ(q_xu->columns[0].duckdb_type, std::string("VARCHAR"));
+    AURRY_EXPECT_EQ(q_xu->rows[0][0].text, std::string("000101"));
+    AURRY_EXPECT_TRUE(q_xu->rows[0][3].is_null);
+    AURRY_EXPECT_EQ(q_xu->rows[0][4].text, std::string("1月"));
+    AURRY_EXPECT_EQ(q_xu->rows[1][0].text, std::string("000202"));
+    AURRY_EXPECT_EQ(q_xu->rows[1][1].text, std::string("深圳"));
+    AURRY_EXPECT_EQ(q_xu->rows[1][3].text, std::string("跨月新增列"));
+    AURRY_EXPECT_EQ(q_xu->rows[1][4].text, std::string("2月"));
+    AURRY_EXPECT_EQ(q_xu->rows[2][0].text, std::string("110101199001011234"));
+    AURRY_EXPECT_EQ(q_xu->rows[2][4].text, std::string("1月"));
+
+    // (b) UnionAll 且 add_source_sheet_column = false（selected_sheets 为空 -> 合并全部 3 个 sheet）
+    ImportRequest req_x_union_nosrc;
+    req_x_union_nosrc.path = multi_months_xlsx.string();
+    req_x_union_nosrc.target_name = "t_xlsx_union_nosrc";
+    req_x_union_nosrc.mode = ImportMode::ManagedTable;
+    req_x_union_nosrc.xlsx.multi_sheet_mode = MultiSheetMode::UnionAll;
+    req_x_union_nosrc.xlsx.add_source_sheet_column = false;
+    auto imp_x_nosrc = ingest->import_data(req_x_union_nosrc);
+    AURRY_EXPECT_TRUE(imp_x_nosrc.has_value());
+    AURRY_EXPECT_EQ(imp_x_nosrc->row_count, static_cast<int64_t>(4));
+    auto desc_nosrc = engine->describe_sql("SELECT * FROM \"t_xlsx_union_nosrc\"");
+    AURRY_EXPECT_TRUE(desc_nosrc.has_value());
+    for (const auto& col : *desc_nosrc) {
+        AURRY_EXPECT_TRUE(col.name != "_source_sheet");
+    }
+
+    // (c) SeparateTables：带前缀与空前缀两种命名策略
+    ImportRequest req_x_sep;
+    req_x_sep.path = multi_months_xlsx.string();
+    req_x_sep.target_name = "sales";
+    req_x_sep.mode = ImportMode::ManagedTable;
+    req_x_sep.xlsx.multi_sheet_mode = MultiSheetMode::SeparateTables;
+    req_x_sep.xlsx.selected_sheets = {"1月", "2月"};
+    int sep_progress_hits = 0;
+    auto imp_x_sep = ingest->import_data(req_x_sep, [&](double, std::string_view) {
+        ++sep_progress_hits;
+        return true;
+    });
+    AURRY_EXPECT_TRUE(imp_x_sep.has_value());
+    AURRY_EXPECT_TRUE(sep_progress_hits >= 2);
+    AURRY_EXPECT_EQ(imp_x_sep->created_relations.size(), static_cast<size_t>(2));
+    AURRY_EXPECT_EQ(imp_x_sep->created_relations[0], std::string("sales_1月"));
+    AURRY_EXPECT_EQ(imp_x_sep->created_relations[1], std::string("sales_2月"));
+    AURRY_EXPECT_EQ(imp_x_sep->relation_name, imp_x_sep->created_relations.front());
+    AURRY_EXPECT_EQ(imp_x_sep->row_count, static_cast<int64_t>(3));
+
+    auto q_sep1 = engine->execute_sync("SELECT \"编码\", \"城市\" FROM \"sales_1月\" ORDER BY \"编码\"");
+    AURRY_EXPECT_TRUE(q_sep1.has_value());
+    AURRY_EXPECT_EQ(q_sep1->rows.size(), static_cast<size_t>(2));
+    AURRY_EXPECT_EQ(q_sep1->rows[0][0].text, std::string("000101"));
+    auto q_sep2 = engine->execute_sync("SELECT \"编码\", \"备注\" FROM \"sales_2月\"");
+    AURRY_EXPECT_TRUE(q_sep2.has_value());
+    AURRY_EXPECT_EQ(q_sep2->rows.size(), static_cast<size_t>(1));
+    AURRY_EXPECT_EQ(q_sep2->rows[0][1].text, std::string("跨月新增列"));
+
+    // 空前缀 SeparateTables（target_name == "" -> 直接使用清洗后的 sheet 名）
+    ImportRequest req_x_sep_noprefix;
+    req_x_sep_noprefix.path = multi_months_xlsx.string();
+    req_x_sep_noprefix.target_name = "";
+    req_x_sep_noprefix.mode = ImportMode::ManagedTable;
+    req_x_sep_noprefix.xlsx.multi_sheet_mode = MultiSheetMode::SeparateTables;
+    req_x_sep_noprefix.xlsx.selected_sheets = {"封面", "1月"};
+    auto imp_x_sep_np = ingest->import_data(req_x_sep_noprefix);
+    AURRY_EXPECT_TRUE(imp_x_sep_np.has_value());
+    AURRY_EXPECT_EQ(imp_x_sep_np->created_relations.size(), static_cast<size_t>(2));
+    AURRY_EXPECT_EQ(imp_x_sep_np->created_relations[0], std::string("封面"));
+    AURRY_EXPECT_EQ(imp_x_sep_np->created_relations[1], std::string("t_1月"));
+    AURRY_EXPECT_EQ(imp_x_sep_np->relation_name, std::string("封面"));
+
+    // 验证取消回滚：取消时不残留临时表与半成品表，且 .xlsx 源文件严格只读未变更
+    ImportRequest req_x_cancel = req_x_sep;
+    req_x_cancel.target_name = "cancel_sep";
+    int calls = 0;
+    auto imp_x_cancel = ingest->import_data(req_x_cancel, [&](double, std::string_view) {
+        return (++calls) <= 2; // 第 1 张表开始后在后续阶段取消
+    });
+    AURRY_EXPECT_FALSE(imp_x_cancel.has_value());
+    AURRY_EXPECT_EQ(static_cast<int>(imp_x_cancel.error().code),
+                    static_cast<int>(ErrorCode::Cancelled));
+    AURRY_EXPECT_EQ(read_bytes(multi_months_xlsx), multi_months_bytes_before);
+
+    // ------------------------------------------------------------------------
+    // 5.12 SQLite 与外部 DuckDB 多表批量导入（batch_sub_tables）
+    // ------------------------------------------------------------------------
+    ImportRequest req_sql_batch;
+    req_sql_batch.path = sqlite_path.string();
+    req_sql_batch.target_name = "sqb";
+    req_sql_batch.mode = ImportMode::ManagedTable;
+    req_sql_batch.batch_sub_tables = {"accounts", "regions"};
+    auto imp_sql_batch = ingest->import_data(req_sql_batch);
+    AURRY_EXPECT_TRUE(imp_sql_batch.has_value());
+    AURRY_EXPECT_EQ(imp_sql_batch->created_relations.size(), static_cast<size_t>(2));
+    AURRY_EXPECT_EQ(imp_sql_batch->created_relations[0], std::string("sqb_accounts"));
+    AURRY_EXPECT_EQ(imp_sql_batch->created_relations[1], std::string("sqb_regions"));
+    AURRY_EXPECT_EQ(imp_sql_batch->relation_name, std::string("sqb_accounts"));
+    AURRY_EXPECT_EQ(imp_sql_batch->row_count, static_cast<int64_t>(4));
+
+    auto q_sqb1 = engine->execute_sync("SELECT acc_id, code FROM \"sqb_accounts\" ORDER BY code");
+    AURRY_EXPECT_TRUE(q_sqb1.has_value());
+    AURRY_EXPECT_EQ(q_sqb1->rows.size(), static_cast<size_t>(2));
+    AURRY_EXPECT_EQ(q_sqb1->columns[0].duckdb_type, std::string("VARCHAR"));
+    AURRY_EXPECT_EQ(q_sqb1->rows[0][0].text, std::string("110101199001011234"));
+    AURRY_EXPECT_EQ(q_sqb1->rows[0][1].text, std::string("000456"));
+
+    auto q_sqb2 = engine->execute_sync("SELECT rid, rname FROM \"sqb_regions\" ORDER BY rid");
+    AURRY_EXPECT_TRUE(q_sqb2.has_value());
+    AURRY_EXPECT_EQ(q_sqb2->rows.size(), static_cast<size_t>(2));
+    AURRY_EXPECT_EQ(q_sqb2->rows[1][1].text, std::string("西南"));
+    AURRY_EXPECT_EQ(read_bytes(sqlite_path), sqlite_bytes_before);
+
+    // 外部 DuckDB 多表批量导入（空前缀直接使用子表名）
+    fs::path ext_multi_ddb = tmp / "external_multi.duckdb";
+    {
+        auto ext_eng = create_duckdb_engine();
+        AURRY_EXPECT_TRUE(ext_eng->open_scratch().has_value());
+        AURRY_EXPECT_TRUE(ext_eng->execute_ddl(
+            "CREATE TABLE ddb_alpha AS SELECT '0001' AS code, 10 AS v UNION ALL SELECT '0002', 20")
+            .has_value());
+        AURRY_EXPECT_TRUE(ext_eng->execute_ddl(
+            "CREATE TABLE ddb_beta AS SELECT '华东' AS area, 99.5 AS score")
+            .has_value());
+        AURRY_EXPECT_TRUE(ext_eng->save_as(ext_multi_ddb.string()).has_value());
+        AURRY_EXPECT_TRUE(ext_eng->checkpoint().has_value());
+    }
+    ImportRequest req_ddb_batch;
+    req_ddb_batch.path = ext_multi_ddb.string();
+    req_ddb_batch.target_name = "";
+    req_ddb_batch.mode = ImportMode::ManagedTable;
+    req_ddb_batch.batch_sub_tables = {"ddb_alpha", "ddb_beta"};
+    auto imp_ddb_batch = ingest->import_data(req_ddb_batch);
+    AURRY_EXPECT_TRUE(imp_ddb_batch.has_value());
+    AURRY_EXPECT_EQ(imp_ddb_batch->created_relations.size(), static_cast<size_t>(2));
+    AURRY_EXPECT_EQ(imp_ddb_batch->created_relations[0], std::string("ddb_alpha"));
+    AURRY_EXPECT_EQ(imp_ddb_batch->created_relations[1], std::string("ddb_beta"));
+    AURRY_EXPECT_EQ(imp_ddb_batch->relation_name, std::string("ddb_alpha"));
+    AURRY_EXPECT_EQ(imp_ddb_batch->row_count, static_cast<int64_t>(3));
+
+    auto q_ddb_b = engine->execute_sync("SELECT area, score FROM \"ddb_beta\"");
+    AURRY_EXPECT_TRUE(q_ddb_b.has_value());
+    AURRY_EXPECT_EQ(q_ddb_b->rows.size(), static_cast<size_t>(1));
+    AURRY_EXPECT_EQ(q_ddb_b->rows[0][0].text, std::string("华东"));
+
+    // ------------------------------------------------------------------------
+    // 5.13 ClipboardText 预览（preview_text）与托管导入（Tab / 逗号 + 18 位长编码与前导零保护）
+    // ------------------------------------------------------------------------
+    const std::string tsv_clipboard =
+        "id_no\tdept_code\tname\tscore\n"
+        "110101199001011234\t000512\t王小明\t98.50\n"
+        "622202123456789012\t000888\t李华\t87.25\n"
+        "11010119900101999X\t001024\t张敏\t91.00\n";
+
+    auto prev_clip_tsv = ingest->preview_text(tsv_clipboard);
+    AURRY_EXPECT_TRUE(prev_clip_tsv.has_value());
+    AURRY_EXPECT_EQ(static_cast<int>(prev_clip_tsv->detected_format),
+                    static_cast<int>(SourceFormat::ClipboardText));
+    AURRY_EXPECT_EQ(prev_clip_tsv->detected_delimiter, '\t');
+    AURRY_EXPECT_FALSE(prev_clip_tsv->supports_external_view);
+    AURRY_EXPECT_EQ(prev_clip_tsv->columns.size(), static_cast<size_t>(4));
+    AURRY_EXPECT_EQ(prev_clip_tsv->sample_rows.size(), static_cast<size_t>(3));
+    AURRY_EXPECT_TRUE(prev_clip_tsv->columns[0].is_code_like);
+    AURRY_EXPECT_TRUE(prev_clip_tsv->columns[1].is_code_like);
+    AURRY_EXPECT_EQ(prev_clip_tsv->protected_id_columns.size(), static_cast<size_t>(2));
+
+    ImportRequest req_clip_tsv;
+    req_clip_tsv.format = SourceFormat::ClipboardText;
+    req_clip_tsv.target_name = "t_clip_tsv";
+    req_clip_tsv.mode = ImportMode::ManagedTable;
+    req_clip_tsv.inline_text = tsv_clipboard;
+    auto imp_clip_tsv = ingest->import_data(req_clip_tsv);
+    AURRY_EXPECT_TRUE(imp_clip_tsv.has_value());
+    AURRY_EXPECT_EQ(imp_clip_tsv->relation_name, std::string("t_clip_tsv"));
+    AURRY_EXPECT_EQ(imp_clip_tsv->created_relations.size(), static_cast<size_t>(1));
+    AURRY_EXPECT_EQ(imp_clip_tsv->created_relations[0], std::string("t_clip_tsv"));
+    AURRY_EXPECT_EQ(imp_clip_tsv->row_count, static_cast<int64_t>(3));
+    AURRY_EXPECT_EQ(imp_clip_tsv->column_count, 4);
+
+    auto q_clip_tsv = engine->execute_sync(
+        "SELECT id_no, dept_code, name, score FROM \"t_clip_tsv\" ORDER BY dept_code");
+    AURRY_EXPECT_TRUE(q_clip_tsv.has_value());
+    AURRY_EXPECT_EQ(q_clip_tsv->rows.size(), static_cast<size_t>(3));
+    AURRY_EXPECT_EQ(q_clip_tsv->columns[0].duckdb_type, std::string("VARCHAR"));
+    AURRY_EXPECT_EQ(q_clip_tsv->columns[1].duckdb_type, std::string("VARCHAR"));
+    AURRY_EXPECT_EQ(q_clip_tsv->rows[0][0].text, std::string("110101199001011234"));
+    AURRY_EXPECT_EQ(q_clip_tsv->rows[0][1].text, std::string("000512"));
+    AURRY_EXPECT_EQ(q_clip_tsv->rows[0][2].text, std::string("王小明"));
+    AURRY_EXPECT_EQ(q_clip_tsv->rows[1][0].text, std::string("622202123456789012"));
+    AURRY_EXPECT_EQ(q_clip_tsv->rows[1][1].text, std::string("000888"));
+    AURRY_EXPECT_EQ(q_clip_tsv->rows[2][0].text, std::string("11010119900101999X"));
+
+    // 逗号分隔剪贴板数据（带引号内逗号与前导零保护）
+    const std::string csv_clipboard =
+        "card_no,zip_code,remark,qty\n"
+        "123456789012345678,010000,\"北京,海淀\",5\n"
+        "987654321098765432,020000,\"广州,天河\",12\n";
+    auto prev_clip_csv = ingest->preview_text(csv_clipboard);
+    AURRY_EXPECT_TRUE(prev_clip_csv.has_value());
+    AURRY_EXPECT_EQ(prev_clip_csv->detected_delimiter, ',');
+    AURRY_EXPECT_TRUE(prev_clip_csv->columns[0].is_code_like);
+    AURRY_EXPECT_TRUE(prev_clip_csv->columns[1].is_code_like);
+
+    ImportRequest req_clip_csv;
+    req_clip_csv.format = SourceFormat::ClipboardText;
+    req_clip_csv.target_name = "t_clip_csv";
+    req_clip_csv.inline_text = csv_clipboard;
+    auto imp_clip_csv = ingest->import_data(req_clip_csv);
+    AURRY_EXPECT_TRUE(imp_clip_csv.has_value());
+    AURRY_EXPECT_EQ(imp_clip_csv->row_count, static_cast<int64_t>(2));
+
+    auto q_clip_csv = engine->execute_sync(
+        "SELECT card_no, zip_code, remark, qty FROM \"t_clip_csv\" ORDER BY zip_code");
+    AURRY_EXPECT_TRUE(q_clip_csv.has_value());
+    AURRY_EXPECT_EQ(q_clip_csv->columns[0].duckdb_type, std::string("VARCHAR"));
+    AURRY_EXPECT_EQ(q_clip_csv->columns[1].duckdb_type, std::string("VARCHAR"));
+    AURRY_EXPECT_EQ(q_clip_csv->rows[0][0].text, std::string("123456789012345678"));
+    AURRY_EXPECT_EQ(q_clip_csv->rows[0][1].text, std::string("010000"));
+    AURRY_EXPECT_EQ(q_clip_csv->rows[0][2].text, std::string("北京,海淀"));
+    AURRY_EXPECT_EQ(q_clip_csv->rows[1][3].text, std::string("12"));
+
+    // 空白剪贴板文本与 ExternalView 模式应优雅报错
+    auto bad_empty_clip = ingest->preview_text("   \n\t \r\n");
+    AURRY_EXPECT_FALSE(bad_empty_clip.has_value());
+    AURRY_EXPECT_EQ(static_cast<int>(bad_empty_clip.error().code),
+                    static_cast<int>(ErrorCode::InvalidArgument));
+
+    ImportRequest bad_clip_view = req_clip_tsv;
+    bad_clip_view.target_name = "v_clip_should_fail";
+    bad_clip_view.mode = ImportMode::ExternalView;
+    auto bad_clip_view_res = ingest->import_data(bad_clip_view);
+    AURRY_EXPECT_FALSE(bad_clip_view_res.has_value());
+    AURRY_EXPECT_EQ(static_cast<int>(bad_clip_view_res.error().code),
+                    static_cast<int>(ErrorCode::InvalidArgument));
 }
 
 } // namespace

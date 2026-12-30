@@ -1,92 +1,465 @@
 #include "ui/theme/theme_manager.hpp"
 
 #include "ui/theme/aurry_icons.hpp"
+#include "ui/theme/embedded_resources.hpp"
 
+#include <QAbstractSpinBox>
 #include <QApplication>
-#include <QDir>
-#include <QFile>
-#include <QImage>
+#include <QComboBox>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
 #include <QStringList>
+#include <QStyleFactory>
+#include <QStyleOption>
+#include <QStyleOptionComboBox>
+#include <QStyleOptionComplex>
+#include <QStyleOptionHeader>
+#include <QStyleOptionSpinBox>
+#include <QWidget>
 
 #include <algorithm>
 #include <cmath>
-#include <functional>
 
 namespace aurry::ui {
 
 namespace {
 
-// 生成 2x HiDPI 抗锯齿矢量控件图标（下拉箭头 / 数值微调箭头 / 复选框勾选）供 Qt QSS 无损加载
-QString ensureIconPng(const QString& name, const QSize& logicalSize,
-                      const std::function<void(QPainter&, const QRectF&)>& drawFn) {
-    const QString dirPath = QDir::tempPath() + QStringLiteral("/aurry_theme_icons_v2");
-    QDir().mkpath(dirPath);
-    const QString filePath = dirPath + QLatin1Char('/') + name + QStringLiteral(".png");
-    if (QFile::exists(filePath)) {
-        return filePath;
+void drawChevronPath(QPainter& p, const QRectF& rect, const QColor& color, int direction,
+                     qreal penWidth, qreal maxSpan) {
+    // direction: 0 = down, 1 = up, 2 = left, 3 = right
+    const QPointF c = rect.center();
+    const qreal span = std::clamp(std::min(rect.width(), rect.height()) * 0.56, 4.5, maxSpan);
+    const qreal halfMajor = span * 0.46;
+    const qreal halfMinor = span * 0.27;
+
+    QPainterPath path;
+    switch (direction) {
+        case 1: // Up
+            path.moveTo(c.x() - halfMajor, c.y() + halfMinor);
+            path.lineTo(c.x(), c.y() - halfMinor);
+            path.lineTo(c.x() + halfMajor, c.y() + halfMinor);
+            break;
+        case 2: // Left
+            path.moveTo(c.x() + halfMinor, c.y() - halfMajor);
+            path.lineTo(c.x() - halfMinor, c.y());
+            path.lineTo(c.x() + halfMinor, c.y() + halfMajor);
+            break;
+        case 3: // Right
+            path.moveTo(c.x() - halfMinor, c.y() - halfMajor);
+            path.lineTo(c.x() + halfMinor, c.y());
+            path.lineTo(c.x() - halfMinor, c.y() + halfMajor);
+            break;
+        default: // Down
+            path.moveTo(c.x() - halfMajor, c.y() - halfMinor);
+            path.lineTo(c.x(), c.y() + halfMinor);
+            path.lineTo(c.x() + halfMajor, c.y() - halfMinor);
+            break;
     }
 
-    constexpr int kScale = 2;
-    QImage img(logicalSize * kScale, QImage::Format_ARGB32_Premultiplied);
-    img.setDevicePixelRatio(kScale);
-    img.fill(Qt::transparent);
-
-    QPainter painter(&img);
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    drawFn(painter, QRectF(QPointF(0.0, 0.0), QSizeF(logicalSize)));
-    painter.end();
-
-    img.save(filePath, "PNG");
-    return filePath;
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(QPen(color, penWidth, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(Qt::NoBrush);
+    p.drawPath(path);
+    p.restore();
 }
 
-QString chevronIconPath(const QString& tag, const QColor& color, bool up,
-                        const QSize& size = QSize(12, 12)) {
-    const QString key = QStringLiteral("%1_%2_%3x%4")
-                            .arg(tag, color.name().mid(1))
-                            .arg(size.width())
-                            .arg(size.height());
-    return ensureIconPng(key, size, [color, up](QPainter& p, const QRectF& r) {
-        const QPointF c = r.center();
-        const double hw = r.width() * 0.27;
-        const double hh = r.height() * 0.16;
-        QPainterPath path;
-        if (up) {
-            path.moveTo(c.x() - hw, c.y() + hh);
-            path.lineTo(c.x(), c.y() - hh);
-            path.lineTo(c.x() + hw, c.y() + hh);
-        } else {
-            path.moveTo(c.x() - hw, c.y() - hh);
-            path.lineTo(c.x(), c.y() + hh);
-            path.lineTo(c.x() + hw, c.y() - hh);
-        }
-        p.setPen(QPen(color, 1.55, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        p.setBrush(Qt::NoBrush);
-        p.drawPath(path);
-    });
-}
-
-QString checkmarkIconPath(const QColor& bgColor, const QColor& fgColor) {
-    const QString key =
-        QStringLiteral("check_%1_%2").arg(bgColor.name().mid(1), fgColor.name().mid(1));
-    return ensureIconPng(key, QSize(15, 15), [bgColor, fgColor](QPainter& p, const QRectF& r) {
-        p.setPen(Qt::NoPen);
-        p.setBrush(bgColor);
-        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 4.0, 4.0);
-        QPainterPath check;
-        check.moveTo(r.left() + r.width() * 0.24, r.top() + r.height() * 0.52);
-        check.lineTo(r.left() + r.width() * 0.43, r.top() + r.height() * 0.72);
-        check.lineTo(r.left() + r.width() * 0.78, r.top() + r.height() * 0.30);
-        p.setPen(QPen(fgColor, 1.75, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        p.setBrush(Qt::NoBrush);
-        p.drawPath(check);
-    });
+bool widgetHasPrimaryChrome(const QWidget* widget) {
+    if (!widget) return false;
+    const QString variant = widget->property("variant").toString();
+    return variant == QLatin1String("primary") || variant == QLatin1String("accent") ||
+           widget->property("accent").toBool();
 }
 
 } // namespace
+
+// ============================================================================
+// AurryCraftStyle — In-memory HiDPI QProxyStyle over Qt Fusion (ZERO disk writes)
+// ============================================================================
+
+AurryCraftStyle::AurryCraftStyle(QStyle* baseStyle)
+    : QProxyStyle(baseStyle ? baseStyle : QStyleFactory::create(QStringLiteral("Fusion"))) {}
+
+int AurryCraftStyle::pixelMetric(PixelMetric metric, const QStyleOption* option,
+                                 const QWidget* widget) const {
+    switch (metric) {
+        case PM_IndicatorWidth:
+        case PM_IndicatorHeight:
+        case PM_ExclusiveIndicatorWidth:
+        case PM_ExclusiveIndicatorHeight:
+            return 15;
+        case PM_CheckBoxLabelSpacing:
+        case PM_RadioButtonLabelSpacing:
+            return 7;
+        case PM_MenuButtonIndicator:
+            return 14;
+        case PM_FocusFrameHMargin:
+        case PM_FocusFrameVMargin:
+            return 0;
+        default:
+            return QProxyStyle::pixelMetric(metric, option, widget);
+    }
+}
+
+void AurryCraftStyle::drawPrimitive(PrimitiveElement element, const QStyleOption* option,
+                                    QPainter* painter, const QWidget* widget) const {
+    if (!option || !painter) {
+        QProxyStyle::drawPrimitive(element, option, painter, widget);
+        return;
+    }
+
+    const auto& tm = ThemeManager::instance();
+    const auto& pal = tm.palette();
+    const bool isDark = (tm.mode() == ThemeMode::Dark);
+    const bool enabled = (option->state & QStyle::State_Enabled) != 0;
+    const bool hovered = (option->state & QStyle::State_MouseOver) != 0;
+    const bool sunken = (option->state & QStyle::State_Sunken) != 0;
+
+    switch (element) {
+        case PE_FrameFocusRect:
+            // Suppress native Fusion dotted focus rectangle; focus uses crisp 1px Prussian borders.
+            return;
+
+        case PE_PanelButtonBevel:
+        case PE_PanelButtonCommand: {
+            if (qobject_cast<const QComboBox*>(widget) ||
+                qobject_cast<const QAbstractSpinBox*>(widget)) {
+                // Eliminate QStyleSheetStyle's default 3D bevel behind combo/spin arrows;
+                // paint only an honest matte hover/pressed wash inside the sub-button rect.
+                if (enabled && (hovered || sunken)) {
+                    const QRectF r = QRectF(option->rect).adjusted(1.5, 1.5, -1.5, -1.5);
+                    if (r.width() > 2.0 && r.height() > 2.0) {
+                        painter->save();
+                        painter->setRenderHint(QPainter::Antialiasing, true);
+                        painter->setPen(Qt::NoPen);
+                        painter->setBrush(sunken ? pal.bg_pressed : pal.bg_hover);
+                        painter->drawRoundedRect(r, 3.5, 3.5);
+                        painter->restore();
+                    }
+                }
+                return;
+            }
+            break;
+        }
+
+        case PE_IndicatorCheckBox: {
+            const bool checked = (option->state & QStyle::State_On) != 0;
+            const bool partial = (option->state & QStyle::State_NoChange) != 0;
+            const QRectF raw(option->rect);
+            const qreal side = std::min({15.0, raw.width(), raw.height()});
+            const QRectF r(raw.center().x() - side * 0.5, raw.center().y() - side * 0.5, side, side);
+
+            painter->save();
+            painter->setRenderHint(QPainter::Antialiasing, true);
+
+            if (checked || partial) {
+                const QColor fillCol =
+                    !enabled ? pal.border_strong
+                             : (sunken ? pal.primary_bottom
+                                       : (hovered ? pal.primary_hover : pal.primary_bg));
+                painter->setBrush(fillCol);
+                if (isDark && enabled) {
+                    painter->setPen(QPen(pal.primary_border, 0.85));
+                } else {
+                    painter->setPen(Qt::NoPen);
+                }
+                painter->drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 4.0, 4.0);
+
+                const QColor markCol = enabled ? pal.primary_fg : pal.bg_surface;
+                painter->setPen(QPen(markCol, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                painter->setBrush(Qt::NoBrush);
+                if (partial) {
+                    painter->drawLine(QPointF(r.left() + r.width() * 0.27, r.center().y()),
+                                      QPointF(r.right() - r.width() * 0.27, r.center().y()));
+                } else {
+                    QPainterPath check;
+                    check.moveTo(r.left() + r.width() * 0.25, r.top() + r.height() * 0.52);
+                    check.lineTo(r.left() + r.width() * 0.44, r.top() + r.height() * 0.71);
+                    check.lineTo(r.left() + r.width() * 0.76, r.top() + r.height() * 0.30);
+                    painter->drawPath(check);
+                }
+            } else {
+                const QColor bgCol =
+                    !enabled ? pal.bg_subtle : (sunken ? pal.bg_pressed : pal.bg_surface);
+                const QColor rimCol =
+                    !enabled ? pal.border_hairline : (hovered ? pal.accent : pal.border_strong);
+                painter->setPen(QPen(rimCol, 1.15));
+                painter->setBrush(bgCol);
+                painter->drawRoundedRect(r.adjusted(0.85, 0.85, -0.85, -0.85), 4.0, 4.0);
+            }
+
+            painter->restore();
+            return;
+        }
+
+        case PE_IndicatorRadioButton: {
+            const bool checked = (option->state & QStyle::State_On) != 0;
+            const QRectF raw(option->rect);
+            const qreal side = std::min({15.0, raw.width(), raw.height()});
+            const QRectF r(raw.center().x() - side * 0.5, raw.center().y() - side * 0.5, side, side);
+
+            painter->save();
+            painter->setRenderHint(QPainter::Antialiasing, true);
+
+            if (checked) {
+                const QColor fillCol =
+                    !enabled ? pal.border_strong
+                             : (sunken ? pal.primary_bottom
+                                       : (hovered ? pal.primary_hover : pal.primary_bg));
+                painter->setBrush(fillCol);
+                if (isDark && enabled) {
+                    painter->setPen(QPen(pal.primary_border, 0.85));
+                } else {
+                    painter->setPen(Qt::NoPen);
+                }
+                painter->drawEllipse(r.adjusted(0.55, 0.55, -0.55, -0.55));
+
+                // Crisp centered HiDPI inner dot (eliminates blurry QSS border-blob artifacts)
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(enabled ? pal.primary_fg : pal.bg_surface);
+                const qreal dotR = std::max(2.2, side * 0.19);
+                painter->drawEllipse(r.center(), dotR, dotR);
+            } else {
+                const QColor bgCol =
+                    !enabled ? pal.bg_subtle : (sunken ? pal.bg_pressed : pal.bg_surface);
+                const QColor rimCol =
+                    !enabled ? pal.border_hairline : (hovered ? pal.accent : pal.border_strong);
+                painter->setPen(QPen(rimCol, 1.2));
+                painter->setBrush(bgCol);
+                painter->drawEllipse(r.adjusted(0.95, 0.95, -0.95, -0.95));
+            }
+
+            painter->restore();
+            return;
+        }
+
+        case PE_IndicatorArrowDown:
+        case PE_IndicatorArrowUp:
+        case PE_IndicatorArrowLeft:
+        case PE_IndicatorArrowRight: {
+            QColor fg = !enabled ? pal.text_faint
+                                 : (widgetHasPrimaryChrome(widget)
+                                        ? pal.primary_fg
+                                        : ((hovered || sunken) ? pal.text_primary
+                                                               : pal.text_secondary));
+            int dir = 0;
+            if (element == PE_IndicatorArrowUp) dir = 1;
+            else if (element == PE_IndicatorArrowLeft) dir = 2;
+            else if (element == PE_IndicatorArrowRight) dir = 3;
+            drawChevronPath(*painter, QRectF(option->rect), fg, dir, 1.5, 9.0);
+            return;
+        }
+
+        case PE_IndicatorSpinUp:
+        case PE_IndicatorSpinDown: {
+            const QColor fg = !enabled ? pal.text_faint
+                                       : ((hovered || sunken) ? pal.text_primary
+                                                              : pal.text_secondary);
+            drawChevronPath(*painter, QRectF(option->rect), fg,
+                            element == PE_IndicatorSpinUp ? 1 : 0, 1.4, 7.2);
+            return;
+        }
+
+        case PE_IndicatorHeaderArrow: {
+            const auto* hdrOpt = qstyleoption_cast<const QStyleOptionHeader*>(option);
+            const bool isUp = hdrOpt && (hdrOpt->sortIndicator == QStyleOptionHeader::SortUp);
+            drawChevronPath(*painter, QRectF(option->rect),
+                            enabled ? pal.accent : pal.text_faint, isUp ? 1 : 0, 1.5, 8.0);
+            return;
+        }
+
+        case PE_IndicatorMenuCheckMark: {
+            const QRectF raw(option->rect);
+            const qreal side = std::min({14.0, raw.width(), raw.height()});
+            const QRectF r(raw.center().x() - side * 0.5, raw.center().y() - side * 0.5, side, side);
+            QPainterPath check;
+            check.moveTo(r.left() + r.width() * 0.18, r.top() + r.height() * 0.52);
+            check.lineTo(r.left() + r.width() * 0.42, r.top() + r.height() * 0.76);
+            check.lineTo(r.left() + r.width() * 0.84, r.top() + r.height() * 0.24);
+            painter->save();
+            painter->setRenderHint(QPainter::Antialiasing, true);
+            painter->setPen(QPen(enabled ? pal.accent : pal.text_faint, 1.75, Qt::SolidLine,
+                                 Qt::RoundCap, Qt::RoundJoin));
+            painter->setBrush(Qt::NoBrush);
+            painter->drawPath(check);
+            painter->restore();
+            return;
+        }
+
+        default:
+            break;
+    }
+
+    QProxyStyle::drawPrimitive(element, option, painter, widget);
+}
+
+QRect AurryCraftStyle::subControlRect(ComplexControl cc, const QStyleOptionComplex* opt,
+                                      SubControl sc, const QWidget* widget) const {
+    if (cc == CC_ComboBox) {
+        const QRect r = opt->rect;
+        constexpr int kArrowW = 24;
+        switch (sc) {
+            case SC_ComboBoxFrame:
+                return r;
+            case SC_ComboBoxArrow:
+                return QRect(r.right() - kArrowW + 1, r.top() + 1, kArrowW - 2,
+                             std::max(1, r.height() - 2));
+            case SC_ComboBoxEditField:
+                return QRect(r.left() + 8, r.top() + 2,
+                             std::max(1, r.width() - kArrowW - 8),
+                             std::max(1, r.height() - 4));
+            default:
+                break;
+        }
+    } else if (cc == CC_SpinBox) {
+        const QRect r = opt->rect;
+        constexpr int kBtnW = 20;
+        const int halfH = std::max(1, (r.height() - 2) / 2);
+        const int btnX = r.right() - kBtnW;
+        switch (sc) {
+            case SC_SpinBoxFrame:
+                return r;
+            case SC_SpinBoxUp:
+                return QRect(btnX, r.top() + 1, kBtnW - 1, halfH);
+            case SC_SpinBoxDown:
+                return QRect(btnX, r.top() + 1 + halfH, kBtnW - 1,
+                             std::max(1, r.height() - 2 - halfH));
+            case SC_SpinBoxEditField:
+                return QRect(r.left() + 8, r.top() + 2,
+                             std::max(1, r.width() - kBtnW - 10),
+                             std::max(1, r.height() - 4));
+            default:
+                break;
+        }
+    }
+    return QProxyStyle::subControlRect(cc, opt, sc, widget);
+}
+
+QSize AurryCraftStyle::sizeFromContents(ContentsType type, const QStyleOption* option,
+                                        const QSize& contentsSize,
+                                        const QWidget* widget) const {
+    QSize sz = QProxyStyle::sizeFromContents(type, option, contentsSize, widget);
+    if (type == CT_ComboBox) {
+        sz.setHeight(std::max(28, sz.height()));
+        sz.setWidth(std::max(sz.width(), contentsSize.width() + 34));
+    } else if (type == CT_SpinBox) {
+        sz.setHeight(std::max(28, sz.height()));
+        sz.setWidth(std::max(sz.width(), contentsSize.width() + 32));
+    }
+    return sz;
+}
+
+void AurryCraftStyle::drawComplexControl(ComplexControl control,
+                                         const QStyleOptionComplex* option,
+                                         QPainter* painter, const QWidget* widget) const {
+    if (!option || !painter) {
+        QProxyStyle::drawComplexControl(control, option, painter, widget);
+        return;
+    }
+
+    const auto& tm = ThemeManager::instance();
+    const auto& pal = tm.palette();
+    const bool enabled = (option->state & QStyle::State_Enabled) != 0;
+    const bool hovered = (option->state & QStyle::State_MouseOver) != 0;
+    const bool focused = (option->state & QStyle::State_HasFocus) != 0;
+
+    if (control == CC_ComboBox) {
+        const auto* cbOpt = qstyleoption_cast<const QStyleOptionComboBox*>(option);
+        const bool popupOpen = (option->state & QStyle::State_On) != 0 ||
+                               (option->state & QStyle::State_Sunken) != 0;
+        const QRectF frameRect = QRectF(option->rect).adjusted(0.5, 0.5, -0.5, -0.5);
+        const QColor bg = enabled ? pal.bg_surface : pal.bg_subtle;
+        const QColor rim = !enabled ? pal.border_hairline
+                                    : ((focused || popupOpen) ? pal.accent
+                                                              : (hovered ? pal.border_strong
+                                                                         : pal.border_control));
+
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+        painter->setPen(QPen(rim, 1.0));
+        painter->setBrush(bg);
+        painter->drawRoundedRect(frameRect, 6.0, 6.0);
+
+        const QRect arrowRect = subControlRect(CC_ComboBox, option, SC_ComboBoxArrow, widget);
+        if (enabled && ((option->activeSubControls & SC_ComboBoxArrow) || popupOpen) && hovered) {
+            const QRectF hr = QRectF(arrowRect).adjusted(2.0, 2.0, -2.0, -2.0);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(popupOpen ? pal.bg_pressed : pal.bg_hover);
+            painter->drawRoundedRect(hr, 4.0, 4.0);
+        }
+
+        const QColor arrowCol =
+            !enabled ? pal.text_faint
+                     : ((hovered || popupOpen) ? pal.text_primary : pal.text_secondary);
+        drawChevronPath(*painter, QRectF(arrowRect), arrowCol, 0, 1.5, 8.6);
+        painter->restore();
+
+        (void)cbOpt;
+        return;
+    }
+
+    if (control == CC_SpinBox) {
+        const auto* sbOpt = qstyleoption_cast<const QStyleOptionSpinBox*>(option);
+        const QRectF frameRect = QRectF(option->rect).adjusted(0.5, 0.5, -0.5, -0.5);
+        const QColor bg = enabled ? pal.bg_surface : pal.bg_subtle;
+        const QColor rim = !enabled ? pal.border_hairline
+                                    : (focused ? pal.accent
+                                               : (hovered ? pal.border_strong
+                                                          : pal.border_control));
+
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+        painter->setPen(QPen(rim, 1.0));
+        painter->setBrush(bg);
+        painter->drawRoundedRect(frameRect, 6.0, 6.0);
+
+        const QRect upRect = subControlRect(CC_SpinBox, option, SC_SpinBoxUp, widget);
+        const QRect dnRect = subControlRect(CC_SpinBox, option, SC_SpinBoxDown, widget);
+
+        // Quiet 1px vertical hairline separating edit field from stepper column
+        painter->setPen(QPen(pal.border_hairline, 1.0));
+        painter->drawLine(QPointF(upRect.left() - 0.5, frameRect.top() + 3.0),
+                          QPointF(upRect.left() - 0.5, frameRect.bottom() - 3.0));
+
+        const bool upEnabled =
+            enabled && (!sbOpt || (sbOpt->stepEnabled & QAbstractSpinBox::StepUpEnabled));
+        const bool dnEnabled =
+            enabled && (!sbOpt || (sbOpt->stepEnabled & QAbstractSpinBox::StepDownEnabled));
+        const bool upHover = hovered && (option->activeSubControls & SC_SpinBoxUp);
+        const bool dnHover = hovered && (option->activeSubControls & SC_SpinBoxDown);
+        const bool sunken = (option->state & QStyle::State_Sunken) != 0;
+
+        if (upEnabled && upHover) {
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(sunken ? pal.bg_pressed : pal.bg_hover);
+            painter->drawRoundedRect(QRectF(upRect).adjusted(1.5, 1.0, -1.5, -0.5), 3.0, 3.0);
+        }
+        if (dnEnabled && dnHover) {
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(sunken ? pal.bg_pressed : pal.bg_hover);
+            painter->drawRoundedRect(QRectF(dnRect).adjusted(1.5, 0.5, -1.5, -1.0), 3.0, 3.0);
+        }
+
+        drawChevronPath(*painter, QRectF(upRect).translated(0.0, 0.5),
+                        !upEnabled ? pal.text_faint
+                                   : (upHover ? pal.text_primary : pal.text_secondary),
+                        1, 1.35, 6.8);
+        drawChevronPath(*painter, QRectF(dnRect).translated(0.0, -0.5),
+                        !dnEnabled ? pal.text_faint
+                                   : (dnHover ? pal.text_primary : pal.text_secondary),
+                        0, 1.35, 6.8);
+
+        painter->restore();
+        return;
+    }
+
+    QProxyStyle::drawComplexControl(control, option, painter, widget);
+}
+
+// ============================================================================
+// ThemeManager — Kogei & Swiss Folio (纸墨工造 · 瑞士精工)
+// ============================================================================
 
 ThemeManager& ThemeManager::instance() {
     static ThemeManager mgr;
@@ -94,32 +467,56 @@ ThemeManager& ThemeManager::instance() {
 }
 
 ThemeManager::ThemeManager(QObject* parent) : QObject(parent) {
+    (void)initializeEmbeddedResources();
     rebuildPalette();
+    ensureCraftStyleInstalled(qApp);
+}
+
+void ThemeManager::ensureCraftStyleInstalled(QApplication* app) {
+    (void)initializeEmbeddedResources();
+    if (!app) return;
+    if (styledApp_ == app && !craftStyle_.isNull()) {
+        return;
+    }
+    auto* craft = new AurryCraftStyle();
+    app->setStyle(craft);
+    craftStyle_ = craft;
+    styledApp_ = app;
+    app->setFont(uiFont(13));
+}
+
+void ThemeManager::applyToApplication(QApplication* app) {
+    if (!app) {
+        app = qobject_cast<QApplication*>(QCoreApplication::instance());
+    }
+    ensureCraftStyleInstalled(app);
+    if (!app) return;
+
+    QPalette appPal;
+    appPal.setColor(QPalette::Window, palette_.bg_canvas);
+    appPal.setColor(QPalette::WindowText, palette_.text_primary);
+    appPal.setColor(QPalette::Base, palette_.bg_surface);
+    appPal.setColor(QPalette::AlternateBase, palette_.bg_surface);
+    appPal.setColor(QPalette::ToolTipBase, palette_.bg_popover);
+    appPal.setColor(QPalette::ToolTipText, palette_.text_primary);
+    appPal.setColor(QPalette::Text, palette_.text_primary);
+    appPal.setColor(QPalette::Button, palette_.bg_surface);
+    appPal.setColor(QPalette::ButtonText, palette_.text_primary);
+    appPal.setColor(QPalette::Highlight, palette_.bg_selection);
+    appPal.setColor(QPalette::HighlightedText, palette_.text_primary);
+    appPal.setColor(QPalette::PlaceholderText, palette_.text_muted);
+    appPal.setColor(QPalette::Disabled, QPalette::Text, palette_.text_faint);
+    appPal.setColor(QPalette::Disabled, QPalette::ButtonText, palette_.text_faint);
+    app->setPalette(appPal);
+    app->setFont(uiFont(13));
+    app->setStyleSheet(buildStylesheet());
 }
 
 void ThemeManager::setMode(ThemeMode mode) {
     const bool changed = (mode_ != mode);
     mode_ = mode;
     rebuildPalette();
-    if (qApp) {
-        QPalette appPal;
-        appPal.setColor(QPalette::Window, palette_.bg_canvas);
-        appPal.setColor(QPalette::WindowText, palette_.text_primary);
-        appPal.setColor(QPalette::Base, palette_.bg_surface);
-        appPal.setColor(QPalette::AlternateBase, palette_.bg_subtle);
-        appPal.setColor(QPalette::ToolTipBase, palette_.bg_surface);
-        appPal.setColor(QPalette::ToolTipText, palette_.text_primary);
-        appPal.setColor(QPalette::Text, palette_.text_primary);
-        appPal.setColor(QPalette::Button, palette_.bg_surface);
-        appPal.setColor(QPalette::ButtonText, palette_.text_primary);
-        appPal.setColor(QPalette::Highlight, palette_.bg_selection);
-        appPal.setColor(QPalette::HighlightedText, palette_.text_primary);
-        appPal.setColor(QPalette::PlaceholderText, palette_.text_muted);
-        appPal.setColor(QPalette::Disabled, QPalette::Text, palette_.text_muted);
-        appPal.setColor(QPalette::Disabled, QPalette::ButtonText, palette_.text_muted);
-        qApp->setPalette(appPal);
-        qApp->setStyleSheet(buildStylesheet());
-    }
+    applyToApplication(qApp);
     if (changed) {
         emit themeChanged(mode_);
     }
@@ -131,56 +528,128 @@ void ThemeManager::toggle() {
 
 void ThemeManager::rebuildPalette() {
     if (mode_ == ThemeMode::Light) {
-        // Aurry v2 Porcelain Light: 宣纸瓷白 × 徽墨深青（克制奢华，全局强调色 < 5%）
+        // Aurry v4 Light — "Museum Rag & Prussian-Sumi" (宣纸普鲁士蓝 · 墨韵精工)
         palette_ = ThemePalette{
-            .bg_canvas = QColor("#F5F6F8"),
+            .bg_canvas = QColor("#F1F0EC"),
             .bg_surface = QColor("#FFFFFF"),
-            .bg_subtle = QColor("#F1F2F6"),
-            .bg_hover = QColor("#EAECEF"),
-            .bg_selection = QColor("#E8EEFD"),
-            .border_hairline = QColor("#E5E7EB"),
-            .border_strong = QColor("#D1D5DB"),
-            .text_primary = QColor("#111827"),
-            .text_secondary = QColor("#4B5563"),
-            .text_muted = QColor("#8C95A6"),
-            .accent = QColor("#3B5BDB"),
-            .accent_hover = QColor("#2F4FDE"),
-            .accent_subtle = QColor("#EEF2FF"),
-            .semantic_added = QColor("#0F766E"),
-            .semantic_added_bg = QColor("#ECFDF5"),
-            .semantic_changed = QColor("#B45309"),
-            .semantic_changed_bg = QColor("#FFFBEB"),
-            .semantic_removed = QColor("#B91C1C"),
-            .semantic_removed_bg = QColor("#FEF2F2"),
-            .sparkline_bar = QColor("#C5CEDB"),
-            .sparkline_bar_hover = QColor("#3B5BDB"),
-            .null_bar = QColor("#F59E0B"),
+            .bg_subtle = QColor("#F8F7F4"),
+            .bg_hover = QColor("#EAE8E2"),
+            .bg_selection = QColor("#EBF1F8"),
+            .border_hairline = QColor("#E2E0DA"),
+            .border_strong = QColor("#9E9A90"),
+            .text_primary = QColor("#181715"),
+            .text_secondary = QColor("#4E4B45"),
+            .text_muted = QColor("#6B6760"),
+            .accent = QColor("#1D4E89"),
+            .accent_hover = QColor("#163D6B"),
+            .accent_subtle = QColor("#EDF2F8"),
+            .semantic_added = QColor("#1F6F54"),
+            .semantic_added_bg = QColor("#EEF6F2"),
+            .semantic_changed = QColor("#9A5B13"),
+            .semantic_changed_bg = QColor("#FBF5EC"),
+            .semantic_removed = QColor("#B83B2A"),
+            .semantic_removed_bg = QColor("#FBF0EE"),
+            .sparkline_bar = QColor("#636A73"),
+            .sparkline_bar_hover = QColor("#1D4E89"),
+            .null_bar = QColor("#B87A2A"),
+            .bg_chrome = QColor("#F1F0EC"),
+            .bg_recessed = QColor("#E6E4DE"),
+            .bg_elevated = QColor("#FFFFFF"),
+            .bg_popover = QColor("#FCFBF9"),
+            .bg_pressed = QColor("#E0DDD5"),
+            .border_control = QColor("#CCC9C0"),
+            .grid_line = QColor("#EFEDE8"),
+            .specular_top = QColor(255, 255, 255, 140),
+            .text_faint = QColor("#9C9890"),
+            .primary_bg = QColor("#1D4E89"),
+            .primary_hover = QColor("#163D6B"),
+            .primary_fg = QColor("#FFFFFF"),
+            .chart_series = {
+                QColor("#1D4E89"), // 0: Prussian
+                QColor("#B83B2A"), // 1: Editorial Vermilion
+                QColor("#2B7A62"), // 2: Botanical Patina
+                QColor("#B57614"), // 3: Mineral Ochre
+                QColor("#6B5B8A"), // 4: Slate-Plum
+                QColor("#6E6A63"), // 5: Warm Graphite
+            },
+            .border_accent = QColor(29, 78, 137, 71),
+            .primary_top = QColor("#225899"),
+            .primary_bottom = QColor("#19457A"),
+            .primary_border = QColor("#153B68"),
+            .primary_shadow = QColor(0, 0, 0, 0),
+            .control_top = QColor("#FFFFFF"),
+            .control_bottom = QColor("#FAF9F6"),
+            .ambient_glow = QColor(0, 0, 0, 0),
+            .shadow_color = QColor("#181715"),
+            .chart_ramp = {
+                QColor("#1D4E89"), // Rank #1 Prussian Focus
+                QColor("#4E749E"),
+                QColor("#7C96B4"),
+                QColor("#A8B0BA"), // Below-Mean Architectural Stone
+                QColor("#C5C9CE"),
+            },
         };
     } else {
-        // Aurry v2 Obsidian Carbon: 玄墨深空（高对比温润炭黑 + 柔和靛蓝微光）
+        // Aurry v4 Dark — "Leica Basalt & Silver Print" (徕卡玄岩 · 银盐暗房)
         palette_ = ThemePalette{
-            .bg_canvas = QColor("#0D0F13"),
-            .bg_surface = QColor("#13161C"),
-            .bg_subtle = QColor("#191D26"),
-            .bg_hover = QColor("#222734"),
-            .bg_selection = QColor("#1E2942"),
-            .border_hairline = QColor("#232834"),
-            .border_strong = QColor("#323949"),
-            .text_primary = QColor("#F1F5F9"),
-            .text_secondary = QColor("#94A0B4"),
-            .text_muted = QColor("#647084"),
-            .accent = QColor("#5C7CFA"),
-            .accent_hover = QColor("#748FFC"),
-            .accent_subtle = QColor("#1B2440"),
-            .semantic_added = QColor("#34D399"),
-            .semantic_added_bg = QColor("#0A2E26"),
-            .semantic_changed = QColor("#FBBF24"),
-            .semantic_changed_bg = QColor("#2E2209"),
-            .semantic_removed = QColor("#F87171"),
-            .semantic_removed_bg = QColor("#331215"),
-            .sparkline_bar = QColor("#3A4356"),
-            .sparkline_bar_hover = QColor("#6382FF"),
-            .null_bar = QColor("#F59E0B"),
+            .bg_canvas = QColor("#141413"),
+            .bg_surface = QColor("#1B1B19"),
+            .bg_subtle = QColor("#21211E"),
+            .bg_hover = QColor("#2B2B28"),
+            .bg_selection = QColor("#1F2D3D"),
+            .border_hairline = QColor("#2A2A27"),
+            .border_strong = QColor("#52514C"),
+            .text_primary = QColor("#ECEAE4"),
+            .text_secondary = QColor("#A6A29A"),
+            .text_muted = QColor("#827E77"),
+            .accent = QColor("#6C9CD2"),
+            .accent_hover = QColor("#84B0E0"),
+            .accent_subtle = QColor("#1E2C3C"),
+            .semantic_added = QColor("#5EA88A"),
+            .semantic_added_bg = QColor("#182922"),
+            .semantic_changed = QColor("#D49B4B"),
+            .semantic_changed_bg = QColor("#2B2316"),
+            .semantic_removed = QColor("#D96B5C"),
+            .semantic_removed_bg = QColor("#2D1B19"),
+            .sparkline_bar = QColor("#807D75"),
+            .sparkline_bar_hover = QColor("#6C9CD2"),
+            .null_bar = QColor("#C89242"),
+            .bg_chrome = QColor("#141413"),
+            .bg_recessed = QColor("#1C1C1A"),
+            .bg_elevated = QColor("#282825"),
+            .bg_popover = QColor("#222220"),
+            .bg_pressed = QColor("#33332F"),
+            .border_control = QColor("#3A3A36"),
+            .grid_line = QColor("#242421"),
+            .specular_top = QColor(255, 255, 255, 11),
+            .text_faint = QColor("#575550"),
+            .primary_bg = QColor("#2D629E"),
+            .primary_hover = QColor("#3772B5"),
+            .primary_fg = QColor("#F5F4F0"),
+            .chart_series = {
+                QColor("#6C9CD2"), // 0: Prussian Silver-Blue
+                QColor("#D96B5C"), // 1: Editorial Vermilion
+                QColor("#5EA88A"), // 2: Botanical Patina
+                QColor("#D49B4B"), // 3: Mineral Ochre
+                QColor("#9D8EC0"), // 4: Slate-Plum
+                QColor("#969188"), // 5: Warm Graphite
+            },
+            .border_accent = QColor(108, 156, 210, 87),
+            .primary_top = QColor("#346CAD"),
+            .primary_bottom = QColor("#27578E"),
+            .primary_border = QColor("#4A82C0"),
+            .primary_shadow = QColor(0, 0, 0, 0),
+            .control_top = QColor("#252522"),
+            .control_bottom = QColor("#20201D"),
+            .ambient_glow = QColor(0, 0, 0, 0),
+            .shadow_color = QColor("#000000"),
+            .chart_ramp = {
+                QColor("#6C9CD2"), // Rank #1 Prussian Silver-Blue
+                QColor("#557CA8"),
+                QColor("#446080"),
+                QColor("#4F4E4A"),
+                QColor("#3C3B38"),
+            },
         };
     }
 }
@@ -189,35 +658,27 @@ QString ThemeManager::buildStylesheet() const {
     const auto& p = palette_;
     const bool isDark = (mode_ == ThemeMode::Dark);
 
-    // Linear / Raycast / Vercel 级克制主操作按钮：深炭墨（浅色）/ 纯净银白（深色）
-    const QString primaryBg = isDark ? QStringLiteral("#F3F4F6") : QStringLiteral("#18181B");
-    const QString primaryHover = isDark ? QStringLiteral("#FFFFFF") : QStringLiteral("#27272A");
-    const QString primaryPressed = isDark ? QStringLiteral("#E5E7EB") : QStringLiteral("#09090B");
-    const QString primaryFg = isDark ? QStringLiteral("#0F1115") : QStringLiteral("#FFFFFF");
-
-    const QString inputBorder = isDark ? QStringLiteral("#2A303C") : QStringLiteral("#DFE2E8");
-    const QString inputHoverBorder = isDark ? QStringLiteral("#3B4457") : QStringLiteral("#C5CBD5");
-    const QString subtleHover = isDark ? QStringLiteral("#242A38") : QStringLiteral("#ECEEF2");
-    const QString pressedBg = isDark ? QStringLiteral("#2A3242") : QStringLiteral("#E2E6EC");
-    const QString dangerHover = isDark ? QStringLiteral("#4C1D24") : QStringLiteral("#FEE2E2");
-    const QString zebraRow = isDark ? QStringLiteral("#151921") : QStringLiteral("#FAFBFD");
-    const QString scrollHandle = isDark ? QStringLiteral("rgba(148, 160, 180, 0.24)")
-                                        : QStringLiteral("rgba(15, 23, 42, 0.16)");
-    const QString scrollHandleHover = isDark ? QStringLiteral("rgba(148, 160, 180, 0.42)")
-                                             : QStringLiteral("rgba(15, 23, 42, 0.30)");
+    const QString dangerHover = isDark ? QStringLiteral("#3B2320") : QStringLiteral("#F6DFDC");
+    const QString dangerPrimaryBg = isDark ? QStringLiteral("#B54537") : p.semantic_removed.name();
+    const QString dangerPrimaryHover = isDark ? QStringLiteral("#C45041") : QStringLiteral("#9E3122");
+    const QString dangerPrimaryBorder = isDark ? p.semantic_removed.name() : QStringLiteral("#8A291C");
+    const QString scrollHandle = isDark ? QStringLiteral("rgba(166, 162, 154, 0.24)")
+                                        : QStringLiteral("rgba(24, 23, 21, 0.16)");
+    const QString scrollHandleHover = isDark ? QStringLiteral("rgba(166, 162, 154, 0.42)")
+                                             : QStringLiteral("rgba(24, 23, 21, 0.30)");
 
     QString qss;
-    qss.reserve(10240);
+    qss.reserve(12288);
 
     qss += QStringLiteral(R"(
-/* ==================== Aurry Studio v2 Design System ==================== */
+/* ==================== Aurry v4 Design System (Kogei & Swiss Folio) ==================== */
 QMainWindow, QDialog {
     background-color: %BG_CANVAS%;
     color: %TEXT_PRIMARY%;
 }
 QWidget {
     color: %TEXT_PRIMARY%;
-    font-family: "PingFang SC", "Hiragino Sans GB", "SF Pro Text", "Helvetica Neue", sans-serif;
+    font-family: "Inter", "IBM Plex Sans SC", "JetBrains Mono";
     font-size: 13px;
     selection-background-color: %BG_SELECTION%;
     selection-color: %TEXT_PRIMARY%;
@@ -234,10 +695,20 @@ QLabel[muted="true"] {
     color: %TEXT_MUTED%;
     font-size: 12px;
 }
+QLabel[kbd="true"] {
+    background-color: %BG_RECESSED%;
+    color: %TEXT_MUTED%;
+    border: 1px solid %BORDER_HAIRLINE%;
+    border-radius: 4px;
+    padding: 1px 5px;
+    font-family: "JetBrains Mono", "IBM Plex Sans SC", "Inter";
+    font-size: 11px;
+    font-weight: 500;
+}
 
 /* ==================== ToolBar & MenuBar ==================== */
 QToolBar {
-    background-color: %BG_SURFACE%;
+    background-color: %BG_CHROME%;
     border: none;
     border-bottom: 1px solid %BORDER_HAIRLINE%;
     spacing: 4px;
@@ -256,18 +727,18 @@ QToolButton {
     padding: 4px 8px;
 }
 QToolButton:hover {
-    background-color: %SUBTLE_HOVER%;
+    background-color: %BG_HOVER%;
     color: %TEXT_PRIMARY%;
 }
 QToolButton:pressed {
-    background-color: %PRESSED_BG%;
+    background-color: %BG_PRESSED%;
 }
 QToolButton:checked {
     background-color: %ACCENT_SUBTLE%;
     color: %ACCENT%;
 }
 QMenuBar {
-    background-color: %BG_SURFACE%;
+    background-color: %BG_CHROME%;
     color: %TEXT_PRIMARY%;
     border-bottom: 1px solid %BORDER_HAIRLINE%;
 }
@@ -276,13 +747,13 @@ QMenuBar::item {
     background: transparent;
 }
 QMenuBar::item:selected {
-    background-color: %SUBTLE_HOVER%;
+    background-color: %BG_HOVER%;
     border-radius: 5px;
 }
 
 /* ==================== Context & Dropdown Menus ==================== */
 QMenu {
-    background-color: %BG_SURFACE%;
+    background-color: %BG_POPOVER%;
     color: %TEXT_PRIMARY%;
     border: 1px solid %BORDER_STRONG%;
     border-radius: 8px;
@@ -292,13 +763,14 @@ QMenu::item {
     padding: 6px 24px 6px 12px;
     border-radius: 5px;
     margin: 1px 0px;
+    font-size: 13px;
 }
 QMenu::item:selected {
     background-color: %BG_HOVER%;
     color: %TEXT_PRIMARY%;
 }
 QMenu::item:disabled {
-    color: %TEXT_MUTED%;
+    color: %TEXT_FAINT%;
 }
 QMenu::separator {
     height: 1px;
@@ -306,7 +778,7 @@ QMenu::separator {
     margin: 4px 8px;
 }
 
-/* ==================== Tabs ==================== */
+/* ==================== Fallback QTabWidget (Custom AurryTabBar preferred) ==================== */
 QTabWidget::pane {
     border: none;
     border-top: 1px solid %BORDER_HAIRLINE%;
@@ -321,13 +793,14 @@ QTabBar::tab {
     color: %TEXT_SECONDARY%;
     border: none;
     border-bottom: 2px solid transparent;
-    padding: 7px 14px;
+    padding: 6px 12px;
     margin-right: 2px;
+    font-size: 13px;
     font-weight: 500;
 }
 QTabBar::tab:hover {
     color: %TEXT_PRIMARY%;
-    background-color: %SUBTLE_HOVER%;
+    background-color: %BG_HOVER%;
     border-top-left-radius: 6px;
     border-top-right-radius: 6px;
 }
@@ -351,7 +824,7 @@ QTreeView::item, QListView::item {
     min-height: 24px;
 }
 QTreeView::item:hover, QListView::item:hover {
-    background-color: %SUBTLE_HOVER%;
+    background-color: %BG_HOVER%;
 }
 QTreeView::item:selected, QListView::item:selected {
     background-color: %ACCENT_SUBTLE%;
@@ -361,25 +834,25 @@ QTreeView::branch {
     background: transparent;
 }
 
-/* ==================== TableView & HeaderView ==================== */
+/* ==================== TableView & HeaderView (Swiss Museum Folio Canvas) ==================== */
 QTableView {
     background-color: %BG_SURFACE%;
-    alternate-background-color: %ZEBRA_ROW%;
+    alternate-background-color: %BG_SURFACE%;
     color: %TEXT_PRIMARY%;
-    gridline-color: %BORDER_HAIRLINE%;
+    gridline-color: %GRID_LINE%;
     border: none;
     selection-background-color: %BG_SELECTION%;
     selection-color: %TEXT_PRIMARY%;
     outline: none;
 }
 QTableView::item {
-    padding: 0px 8px;
+    padding: 0px 10px;
 }
 QTableView QTableCornerButton::section {
     background-color: %BG_SUBTLE%;
     border: none;
     border-right: 1px solid %BORDER_HAIRLINE%;
-    border-bottom: 1px solid %BORDER_HAIRLINE%;
+    border-bottom: 1px solid %BORDER_STRONG%;
 }
 QHeaderView {
     background-color: %BG_SUBTLE%;
@@ -390,27 +863,31 @@ QHeaderView::section {
     color: %TEXT_SECONDARY%;
     border: none;
     border-right: 1px solid %BORDER_HAIRLINE%;
-    border-bottom: 1px solid %BORDER_HAIRLINE%;
-    padding: 4px 8px;
-    font-size: 12px;
-    font-weight: 500;
+    border-bottom: 1px solid %BORDER_STRONG%;
+    padding: 4px 10px;
+    font-size: 13px;
+    font-weight: 600;
 }
 QHeaderView::section:hover {
-    background-color: %SUBTLE_HOVER%;
+    background-color: %BG_HOVER%;
     color: %TEXT_PRIMARY%;
 }
 QHeaderView::section:vertical {
     background-color: %BG_SURFACE%;
     padding: 0px 8px 0px 4px;
-    font-family: "SF Mono", "Menlo", "Monaco", monospace;
+    font-family: "JetBrains Mono", "IBM Plex Sans SC", "Inter";
     font-size: 11px;
     color: %TEXT_MUTED%;
     border: none;
     border-right: 1px solid %BORDER_HAIRLINE%;
-    border-bottom: 1px solid %BORDER_HAIRLINE%;
+    border-bottom: 1px solid %GRID_LINE%;
+}
+QAbstractScrollArea::corner {
+    background: transparent;
+    border: none;
 }
 
-/* ==================== Splitters (1px Hairline) ==================== */
+/* ==================== Splitters (1px Swiss Plane Seam) ==================== */
 QSplitter::handle {
     background-color: %BORDER_HAIRLINE%;
 }
@@ -424,24 +901,25 @@ QSplitter::handle:hover {
     background-color: %ACCENT%;
 }
 
-/* ==================== Buttons (default ghost-refined / primary charcoal / accent / outline / danger) ==================== */
+/* ==================== Buttons (Matte Anodized Prussian Primary / Paper-Sheen Secondary) ==================== */
 QPushButton {
     background-color: transparent;
     color: %TEXT_PRIMARY%;
     border: 1px solid transparent;
     border-radius: 6px;
-    padding: 5px 11px;
+    padding: 4px 10px;
+    font-size: 13px;
     font-weight: 500;
     min-height: 18px;
 }
 QPushButton:hover {
-    background-color: %SUBTLE_HOVER%;
+    background-color: %BG_HOVER%;
 }
 QPushButton:pressed {
-    background-color: %PRESSED_BG%;
+    background-color: %BG_PRESSED%;
 }
 QPushButton:disabled {
-    color: %TEXT_MUTED%;
+    color: %TEXT_FAINT%;
     background-color: transparent;
 }
 QPushButton:checked {
@@ -449,51 +927,44 @@ QPushButton:checked {
     color: %ACCENT%;
 }
 QPushButton[variant="outline"], QPushButton[variant="secondary"] {
-    background-color: %BG_SURFACE%;
+    background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 %CONTROL_TOP%, stop:1 %CONTROL_BOTTOM%);
     color: %TEXT_PRIMARY%;
-    border: 1px solid %INPUT_BORDER%;
+    border: 1px solid %BORDER_CONTROL%;
 }
 QPushButton[variant="outline"]:hover, QPushButton[variant="secondary"]:hover {
-    background-color: %SUBTLE_HOVER%;
-    border-color: %INPUT_HOVER_BORDER%;
+    background-color: %BG_HOVER%;
+    border-color: %BORDER_STRONG%;
 }
-QPushButton[variant="primary"] {
-    background-color: %PRIMARY_BG%;
+QPushButton[variant="outline"]:pressed, QPushButton[variant="secondary"]:pressed {
+    background-color: %BG_PRESSED%;
+    border-color: %BORDER_STRONG%;
+}
+QPushButton[variant="outline"]:disabled, QPushButton[variant="secondary"]:disabled {
+    background-color: %BG_SUBTLE%;
+    border-color: %BORDER_HAIRLINE%;
+    color: %TEXT_FAINT%;
+}
+QPushButton[variant="primary"], QPushButton[variant="accent"], QPushButton[accent="true"] {
+    background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 %PRIMARY_TOP%, stop:1 %PRIMARY_BOTTOM%);
     color: %PRIMARY_FG%;
-    border: 1px solid %PRIMARY_BG%;
+    border: 1px solid %PRIMARY_BORDER%;
     font-weight: 600;
-    padding: 5px 13px;
+    padding: 4px 13px;
 }
-QPushButton[variant="primary"]:hover {
+QPushButton[variant="primary"]:hover, QPushButton[variant="accent"]:hover, QPushButton[accent="true"]:hover {
     background-color: %PRIMARY_HOVER%;
-    border-color: %PRIMARY_HOVER%;
+    border-color: %PRIMARY_BORDER%;
 }
-QPushButton[variant="primary"]:pressed {
-    background-color: %PRIMARY_PRESSED%;
+QPushButton[variant="primary"]:pressed, QPushButton[variant="accent"]:pressed, QPushButton[accent="true"]:pressed {
+    background-color: %PRIMARY_BOTTOM%;
+    border-color: %PRIMARY_BORDER%;
 }
-QPushButton[variant="primary"]:disabled {
-    background-color: %BORDER_STRONG%;
-    border-color: %BORDER_STRONG%;
-    color: %TEXT_MUTED%;
-}
-QPushButton[variant="accent"], QPushButton[accent="true"] {
-    background-color: %ACCENT%;
-    color: #FFFFFF;
-    border: 1px solid %ACCENT%;
-    font-weight: 600;
-    padding: 5px 13px;
-}
-QPushButton[variant="accent"]:hover, QPushButton[accent="true"]:hover {
-    background-color: %ACCENT_HOVER%;
-    border-color: %ACCENT_HOVER%;
-}
-QPushButton[variant="accent"]:pressed, QPushButton[accent="true"]:pressed {
-    background-color: %ACCENT%;
-}
-QPushButton[variant="accent"]:disabled, QPushButton[accent="true"]:disabled {
-    background-color: %BORDER_STRONG%;
-    border-color: %BORDER_STRONG%;
-    color: %TEXT_MUTED%;
+QPushButton[variant="primary"]:disabled, QPushButton[variant="accent"]:disabled, QPushButton[accent="true"]:disabled {
+    background-color: %BG_RECESSED%;
+    border-color: %BORDER_HAIRLINE%;
+    color: %TEXT_FAINT%;
 }
 QPushButton[variant="ghost"] {
     background-color: transparent;
@@ -502,11 +973,11 @@ QPushButton[variant="ghost"] {
     padding: 4px 8px;
 }
 QPushButton[variant="ghost"]:hover {
-    background-color: %SUBTLE_HOVER%;
+    background-color: %BG_HOVER%;
     color: %TEXT_PRIMARY%;
 }
 QPushButton[variant="ghost"]:pressed {
-    background-color: %PRESSED_BG%;
+    background-color: %BG_PRESSED%;
 }
 QPushButton[variant="ghost"]:checked {
     background-color: %ACCENT_SUBTLE%;
@@ -520,49 +991,68 @@ QPushButton[variant="danger"] {
 QPushButton[variant="danger"]:hover {
     background-color: %DANGER_HOVER%;
 }
+QPushButton[variant="danger-primary"] {
+    background-color: %DANGER_PRIMARY_BG%;
+    color: %PRIMARY_FG%;
+    border: 1px solid %DANGER_PRIMARY_BORDER%;
+    font-weight: 600;
+    padding: 4px 13px;
+}
+QPushButton[variant="danger-primary"]:hover {
+    background-color: %DANGER_PRIMARY_HOVER%;
+    border-color: %DANGER_PRIMARY_BORDER%;
+}
+QPushButton[variant="danger-primary"]:pressed {
+    background-color: %DANGER_PRIMARY_BORDER%;
+    border-color: %DANGER_PRIMARY_BORDER%;
+}
+QPushButton[variant="danger-primary"]:disabled {
+    background-color: %BG_RECESSED%;
+    border-color: %BORDER_HAIRLINE%;
+    color: %TEXT_FAINT%;
+}
 
-/* ==================== Inputs & Editors (Soft Hairline + 1.5px Indigo Focus) ==================== */
-QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {
+/* ==================== Unified 28px Inputs & Editors (In-Memory AurryCraftStyle Combo/Spin) ==================== */
+QLineEdit {
     background-color: %BG_SURFACE%;
     color: %TEXT_PRIMARY%;
-    border: 1px solid %INPUT_BORDER%;
+    border: 1px solid %BORDER_CONTROL%;
+    border-radius: 6px;
+    padding: 3px 8px;
+    min-height: 20px;
+    font-size: 13px;
+}
+QSpinBox, QDoubleSpinBox, QComboBox {
+    color: %TEXT_PRIMARY%;
+    font-size: 13px;
+}
+QSpinBox QLineEdit, QDoubleSpinBox QLineEdit, QComboBox QLineEdit {
+    background: transparent;
+    border: none;
+    border-radius: 0px;
+    padding: 0px;
+    min-height: 0px;
+}
+QPlainTextEdit, QTextEdit {
+    background-color: %BG_SURFACE%;
+    color: %TEXT_PRIMARY%;
+    border: 1px solid %BORDER_CONTROL%;
     border-radius: 6px;
     padding: 4px 8px;
-    min-height: 18px;
 }
-QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {
-    border-color: %INPUT_HOVER_BORDER%;
+QLineEdit:hover {
+    border-color: %BORDER_STRONG%;
 }
-QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus,
-QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-    border: 1.5px solid %ACCENT%;
+QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus {
+    border: 1px solid %ACCENT%;
 }
-QLineEdit:disabled, QPlainTextEdit:disabled, QComboBox:disabled, QSpinBox:disabled {
+QLineEdit:disabled, QPlainTextEdit:disabled, QTextEdit:disabled {
     background-color: %BG_SUBTLE%;
-    color: %TEXT_MUTED%;
+    color: %TEXT_FAINT%;
     border-color: %BORDER_HAIRLINE%;
 }
-QComboBox {
-    padding-right: 24px;
-}
-QComboBox::drop-down {
-    subcontrol-origin: padding;
-    subcontrol-position: top right;
-    width: 22px;
-    border: none;
-    border-top-right-radius: 6px;
-    border-bottom-right-radius: 6px;
-}
-QComboBox::down-arrow {
-    image: url(%ICON_COMBO_DOWN%);
-    width: 12px;
-    height: 12px;
-}
-QComboBox::down-arrow:disabled {
-    image: url(%ICON_COMBO_DOWN_DIS%);
-}
 QComboBox QAbstractItemView {
-    background-color: %BG_SURFACE%;
+    background-color: %BG_POPOVER%;
     color: %TEXT_PRIMARY%;
     border: 1px solid %BORDER_STRONG%;
     border-radius: 8px;
@@ -571,64 +1061,22 @@ QComboBox QAbstractItemView {
     outline: none;
     padding: 3px;
 }
-QSpinBox::up-button, QSpinBox::down-button,
-QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
-    width: 18px;
-    border: none;
-    background: transparent;
-}
-QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
-    image: url(%ICON_SPIN_UP%);
-    width: 10px;
-    height: 8px;
-}
-QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
-    image: url(%ICON_SPIN_DOWN%);
-    width: 10px;
-    height: 8px;
-}
-QSpinBox::up-button:hover, QSpinBox::down-button:hover,
-QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {
-    background-color: %SUBTLE_HOVER%;
-    border-radius: 3px;
-}
 
-/* ==================== CheckBox & RadioButton ==================== */
+/* ==================== CheckBox & RadioButton (Indicators painted in-memory by AurryCraftStyle) ==================== */
 QCheckBox, QRadioButton {
-    spacing: 6px;
+    spacing: 7px;
     background: transparent;
     color: %TEXT_PRIMARY%;
+    font-size: 13px;
 }
-QCheckBox::indicator {
-    width: 15px;
-    height: 15px;
-    border-radius: 4px;
-    border: 1px solid %INPUT_HOVER_BORDER%;
-    background-color: %BG_SURFACE%;
-}
-QCheckBox::indicator:hover {
-    border-color: %ACCENT%;
-}
-QCheckBox::indicator:checked {
-    border: none;
-    image: url(%ICON_CHECK%);
-}
-QRadioButton::indicator {
-    width: 15px;
-    height: 15px;
-    border-radius: 8px;
-    border: 1px solid %INPUT_HOVER_BORDER%;
-    background-color: %BG_SURFACE%;
-}
-QRadioButton::indicator:checked {
-    background-color: %ACCENT%;
-    border: 3px solid %BG_SURFACE%;
+QCheckBox:disabled, QRadioButton:disabled {
+    color: %TEXT_FAINT%;
 }
 
-/* ==================== macOS Overlay-Style Sleek ScrollBars ==================== */
+/* ==================== 6px Floating Overlay ScrollBars ==================== */
 QScrollBar:vertical {
     background: transparent;
-    width: 8px;
+    width: 6px;
     margin: 3px 1px 3px 1px;
 }
 QScrollBar::handle:vertical {
@@ -646,7 +1094,7 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
 }
 QScrollBar:horizontal {
     background: transparent;
-    height: 8px;
+    height: 6px;
     margin: 1px 3px 1px 3px;
 }
 QScrollBar::handle:horizontal {
@@ -663,9 +1111,9 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
     width: 0px;
 }
 
-/* ==================== StatusBar, ProgressBar, ToolTip, GroupBox ==================== */
+/* ==================== StatusBar, ProgressBar, ToolTip, Borderless Section GroupBox ==================== */
 QStatusBar {
-    background-color: %BG_CANVAS%;
+    background-color: %BG_CHROME%;
     color: %TEXT_SECONDARY%;
     border-top: 1px solid %BORDER_HAIRLINE%;
     min-height: 26px;
@@ -675,40 +1123,40 @@ QStatusBar::item {
     border: none;
 }
 QProgressBar {
-    background-color: %BG_SUBTLE%;
+    background-color: %BG_RECESSED%;
     border: none;
-    border-radius: 4px;
+    border-radius: 3px;
     text-align: center;
     color: %TEXT_SECONDARY%;
-    font-size: 11px;
-    min-height: 6px;
-    max-height: 14px;
+    font-size: 12px;
+    min-height: 5px;
+    max-height: 12px;
 }
 QProgressBar::chunk {
     background-color: %ACCENT%;
-    border-radius: 4px;
+    border-radius: 3px;
 }
 QToolTip {
-    background-color: %BG_SURFACE%;
+    background-color: %BG_POPOVER%;
     color: %TEXT_PRIMARY%;
     border: 1px solid %BORDER_STRONG%;
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 6px 10px;
     font-size: 12px;
 }
 QGroupBox {
-    background-color: %BG_SUBTLE%;
-    border: 1px solid %BORDER_HAIRLINE%;
-    border-radius: 8px;
-    margin-top: 12px;
-    padding: 12px 10px 10px 10px;
+    background: transparent;
+    border: none;
+    margin-top: 16px;
+    padding: 6px 0px 0px 0px;
+    font-size: 13px;
     font-weight: 600;
 }
 QGroupBox::title {
     subcontrol-origin: margin;
     subcontrol-position: top left;
-    left: 10px;
-    padding: 0 5px;
+    left: 0px;
+    padding: 0px 2px;
     color: %TEXT_SECONDARY%;
 }
 QScrollArea {
@@ -717,46 +1165,39 @@ QScrollArea {
 }
 )");
 
-    const QString comboDownIcon =
-        chevronIconPath(QStringLiteral("combo_down"), p.text_secondary, false, QSize(12, 12));
-    const QString comboDownDisIcon =
-        chevronIconPath(QStringLiteral("combo_down_dis"), p.text_muted, false, QSize(12, 12));
-    const QString spinUpIcon =
-        chevronIconPath(QStringLiteral("spin_up"), p.text_secondary, true, QSize(10, 8));
-    const QString spinDownIcon =
-        chevronIconPath(QStringLiteral("spin_down"), p.text_secondary, false, QSize(10, 8));
-    const QString checkIcon = checkmarkIconPath(p.accent, QColor("#FFFFFF"));
-
-    qss.replace(QStringLiteral("%ICON_COMBO_DOWN%"), comboDownIcon);
-    qss.replace(QStringLiteral("%ICON_COMBO_DOWN_DIS%"), comboDownDisIcon);
-    qss.replace(QStringLiteral("%ICON_SPIN_UP%"), spinUpIcon);
-    qss.replace(QStringLiteral("%ICON_SPIN_DOWN%"), spinDownIcon);
-    qss.replace(QStringLiteral("%ICON_CHECK%"), checkIcon);
     qss.replace(QStringLiteral("%BG_CANVAS%"), p.bg_canvas.name());
+    qss.replace(QStringLiteral("%BG_CHROME%"), p.bg_chrome.name());
+    qss.replace(QStringLiteral("%BG_RECESSED%"), p.bg_recessed.name());
     qss.replace(QStringLiteral("%BG_SURFACE%"), p.bg_surface.name());
     qss.replace(QStringLiteral("%BG_SUBTLE%"), p.bg_subtle.name());
+    qss.replace(QStringLiteral("%BG_POPOVER%"), p.bg_popover.name());
     qss.replace(QStringLiteral("%BG_HOVER%"), p.bg_hover.name());
+    qss.replace(QStringLiteral("%BG_PRESSED%"), p.bg_pressed.name());
     qss.replace(QStringLiteral("%BG_SELECTION%"), p.bg_selection.name());
     qss.replace(QStringLiteral("%BORDER_HAIRLINE%"), p.border_hairline.name());
+    qss.replace(QStringLiteral("%BORDER_CONTROL%"), p.border_control.name());
     qss.replace(QStringLiteral("%BORDER_STRONG%"), p.border_strong.name());
+    qss.replace(QStringLiteral("%GRID_LINE%"), p.grid_line.name());
     qss.replace(QStringLiteral("%TEXT_PRIMARY%"), p.text_primary.name());
     qss.replace(QStringLiteral("%TEXT_SECONDARY%"), p.text_secondary.name());
     qss.replace(QStringLiteral("%TEXT_MUTED%"), p.text_muted.name());
+    qss.replace(QStringLiteral("%TEXT_FAINT%"), p.text_faint.name());
     qss.replace(QStringLiteral("%ACCENT%"), p.accent.name());
     qss.replace(QStringLiteral("%ACCENT_HOVER%"), p.accent_hover.name());
     qss.replace(QStringLiteral("%ACCENT_SUBTLE%"), p.accent_subtle.name());
     qss.replace(QStringLiteral("%SEMANTIC_REMOVED%"), p.semantic_removed.name());
     qss.replace(QStringLiteral("%SEMANTIC_REMOVED_BG%"), p.semantic_removed_bg.name());
-    qss.replace(QStringLiteral("%PRIMARY_BG%"), primaryBg);
-    qss.replace(QStringLiteral("%PRIMARY_HOVER%"), primaryHover);
-    qss.replace(QStringLiteral("%PRIMARY_PRESSED%"), primaryPressed);
-    qss.replace(QStringLiteral("%PRIMARY_FG%"), primaryFg);
-    qss.replace(QStringLiteral("%INPUT_BORDER%"), inputBorder);
-    qss.replace(QStringLiteral("%INPUT_HOVER_BORDER%"), inputHoverBorder);
-    qss.replace(QStringLiteral("%SUBTLE_HOVER%"), subtleHover);
-    qss.replace(QStringLiteral("%PRESSED_BG%"), pressedBg);
+    qss.replace(QStringLiteral("%PRIMARY_TOP%"), p.primary_top.name());
+    qss.replace(QStringLiteral("%PRIMARY_BOTTOM%"), p.primary_bottom.name());
+    qss.replace(QStringLiteral("%PRIMARY_BORDER%"), p.primary_border.name());
+    qss.replace(QStringLiteral("%PRIMARY_HOVER%"), p.primary_hover.name());
+    qss.replace(QStringLiteral("%PRIMARY_FG%"), p.primary_fg.name());
+    qss.replace(QStringLiteral("%CONTROL_TOP%"), p.control_top.name());
+    qss.replace(QStringLiteral("%CONTROL_BOTTOM%"), p.control_bottom.name());
     qss.replace(QStringLiteral("%DANGER_HOVER%"), dangerHover);
-    qss.replace(QStringLiteral("%ZEBRA_ROW%"), zebraRow);
+    qss.replace(QStringLiteral("%DANGER_PRIMARY_BG%"), dangerPrimaryBg);
+    qss.replace(QStringLiteral("%DANGER_PRIMARY_HOVER%"), dangerPrimaryHover);
+    qss.replace(QStringLiteral("%DANGER_PRIMARY_BORDER%"), dangerPrimaryBorder);
     qss.replace(QStringLiteral("%SCROLL_HANDLE%"), scrollHandle);
     qss.replace(QStringLiteral("%SCROLL_HANDLE_HOVER%"), scrollHandleHover);
 
@@ -764,34 +1205,78 @@ QScrollArea {
 }
 
 QFont ThemeManager::uiFont(int pixelSize, bool bold) const {
+    return uiFont(pixelSize, bold ? QFont::DemiBold : QFont::Normal);
+}
+
+QFont ThemeManager::uiFont(int pixelSize, QFont::Weight weight) const {
+    const auto& emb = initializeEmbeddedResources();
+    QStringList families;
+    if (!emb.ui_latin.isEmpty()) families.append(emb.ui_latin);
+    if (!emb.ui_cjk.isEmpty()) families.append(emb.ui_cjk);
+    if (!emb.mono.isEmpty()) families.append(emb.mono);
+    if (families.isEmpty()) {
+        families << QStringLiteral("Inter") << QStringLiteral("IBM Plex Sans SC")
+                 << QStringLiteral("JetBrains Mono");
+    }
+    families.removeDuplicates();
+
     QFont f;
-    f.setFamilies({
-        QStringLiteral("PingFang SC"),
-        QStringLiteral("Hiragino Sans GB"),
-        QStringLiteral("SF Pro Text"),
-        QStringLiteral("Helvetica Neue"),
-        QStringLiteral("Arial"),
-    });
+    f.setFamilies(families);
     f.setStyleHint(QFont::SansSerif);
-    f.setPixelSize(std::max(9, pixelSize));
-    f.setWeight(bold ? QFont::DemiBold : QFont::Normal);
+    f.setStyleStrategy(QFont::PreferAntialias);
+    f.setHintingPreference(QFont::PreferVerticalHinting);
+    // Strict >= 12px floor for Chinese UI legibility (pure-Latin micro-tags use monoFont(11)).
+    f.setPixelSize(std::max(12, pixelSize));
+    f.setWeight(weight);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
+    // Inter OpenType features: zero-jitter tabular digits (tnum) + distinct hooked lowercase l (cv05).
+    f.setFeature(QFont::Tag("tnum"), 1);
+    f.setFeature(QFont::Tag("cv05"), 1);
+#endif
     return f;
 }
 
-QFont ThemeManager::monoFont(double pixelSize, bool bold) const {
-    QFont f;
-    f.setFamilies({
-        QStringLiteral("SF Mono"),
-        QStringLiteral("Menlo"),
-        QStringLiteral("JetBrains Mono"),
-        QStringLiteral("Monaco"),
-        QStringLiteral("Courier New"),
-    });
-    f.setStyleHint(QFont::Monospace);
-    f.setFixedPitch(true);
-    f.setPixelSize(std::max(9, static_cast<int>(std::lround(pixelSize))));
-    f.setWeight(bold ? QFont::DemiBold : QFont::Normal);
+QFont ThemeManager::displayFont(int pixelSize) const {
+    QFont f = uiFont(std::max(15, pixelSize), QFont::DemiBold);
+    const qreal tracking = (pixelSize >= 24) ? -0.5 : ((pixelSize >= 18) ? -0.3 : -0.2);
+    f.setLetterSpacing(QFont::AbsoluteSpacing, tracking);
     return f;
+}
+
+QFont ThemeManager::captionFont(int pixelSize, bool medium) const {
+    return uiFont(std::max(12, pixelSize), medium ? QFont::Medium : QFont::Normal);
+}
+
+QFont ThemeManager::monoFont(double pixelSize, bool bold) const {
+    const auto& emb = initializeEmbeddedResources();
+    QStringList families;
+    if (!emb.mono.isEmpty()) families.append(emb.mono);
+    if (!emb.ui_cjk.isEmpty()) families.append(emb.ui_cjk);
+    if (!emb.ui_latin.isEmpty()) families.append(emb.ui_latin);
+    if (families.isEmpty()) {
+        families << QStringLiteral("JetBrains Mono") << QStringLiteral("IBM Plex Sans SC")
+                 << QStringLiteral("Inter");
+    }
+    families.removeDuplicates();
+
+    QFont f;
+    f.setFamilies(families);
+    f.setStyleHint(QFont::Monospace);
+    f.setStyleStrategy(QFont::PreferAntialias);
+    f.setHintingPreference(QFont::PreferVerticalHinting);
+    f.setFixedPitch(true);
+    // >= 11px floor (11px reserved for pure-Latin/digit badges such as ⌘K, ESC, row indices).
+    f.setPixelSize(std::max(11, static_cast<int>(std::lround(pixelSize))));
+    f.setWeight(bold ? QFont::DemiBold : QFont::Normal);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
+    // Keep SQL & tabular operators (>=, <=, !=, <>, --) 100% literal ASCII (disable coding ligatures).
+    f.setFeature(QFont::Tag("calt"), 0);
+#endif
+    return f;
+}
+
+QFont ThemeManager::codeFont(int pixelSize, bool bold) const {
+    return monoFont(static_cast<double>(std::max(12, pixelSize)), bold);
 }
 
 } // namespace aurry::ui

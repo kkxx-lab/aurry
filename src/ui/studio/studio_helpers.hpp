@@ -9,7 +9,6 @@
 
 #include <QAbstractButton>
 #include <QApplication>
-#include <QDir>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
@@ -56,18 +55,7 @@ inline void applyButtonVariant(QAbstractButton* btn, const char* variant) {
 }
 
 [[nodiscard]] inline QColor primaryButtonFgColor() {
-    return ThemeManager::instance().mode() == ThemeMode::Dark ? QColor("#0F1115") : QColor("#FFFFFF");
-}
-
-[[nodiscard]] inline QString menuChevronIconPath(bool darkMode) {
-    const QString path =
-        QDir::tempPath() +
-        (darkMode ? QStringLiteral("/aurry_v2_chevron_primary_dark_2x.png")
-                  : QStringLiteral("/aurry_v2_chevron_primary_light_2x.png"));
-    QPixmap pm = renderIconPixmap(IconId::ChevronDown,
-                                  darkMode ? QColor("#0F1115") : QColor("#FFFFFF"), 12, 1.7);
-    pm.save(path, "PNG");
-    return path;
+    return ThemeManager::instance().palette().primary_fg;
 }
 
 [[nodiscard]] inline IconId iconForStepKind(StepKind kind) noexcept {
@@ -84,106 +72,117 @@ inline void applyButtonVariant(QAbstractButton* btn, const char* variant) {
     return IconId::Sliders;
 }
 
-[[nodiscard]] inline QColor accentForStepKind(StepKind kind, bool dark) {
+// v4 Kogei & Swiss Folio restrained graphite / Prussian / muted slate ink (ZERO rainbow soup)
+[[nodiscard]] inline QColor accentForStepKind(StepKind kind, bool /*dark*/) {
+    const auto& p = ThemeManager::instance().palette();
     switch (kind) {
-        case StepKind::ColumnOps: return dark ? QColor("#60A5FA") : QColor("#2563EB");
-        case StepKind::Filter: return dark ? QColor("#818CF8") : QColor("#4F46E5");
-        case StepKind::ComputeWindow: return dark ? QColor("#A78BFA") : QColor("#7C3AED");
-        case StepKind::AggregatePivot: return dark ? QColor("#34D399") : QColor("#0D9488");
-        case StepKind::JoinSetOp: return dark ? QColor("#FBBF24") : QColor("#D97706");
-        case StepKind::DedupeSample: return dark ? QColor("#F472B6") : QColor("#DB2777");
-        case StepKind::SortSlice: return dark ? QColor("#38BDF8") : QColor("#0284C7");
-        case StepKind::RawSql: return dark ? QColor("#94A3B8") : QColor("#475569");
+        case StepKind::Filter:
+        case StepKind::AggregatePivot:
+        case StepKind::SortSlice:
+            return p.accent;          // Mineral Prussian Ink
+        case StepKind::JoinSetOp:
+        case StepKind::ComputeWindow:
+            return p.chart_ramp[1];   // Calm Slate-Prussian
+        case StepKind::ColumnOps:
+        case StepKind::DedupeSample:
+        case StepKind::RawSql:
+            return p.text_secondary;  // Architectural Graphite / Pewter
     }
-    return dark ? QColor("#5C7CFA") : QColor("#3B5BDB");
+    return p.text_secondary;
 }
 
-// Aurry Studio v2 Flat Hairline Chrome QSS（Linear × macOS Sonoma × Raycast 材质层次）
+// Aurry v4 Kogei & Swiss Folio Studio Chrome QSS (ZERO temp PNG files, >= 12px CJK floor)
 [[nodiscard]] inline QString buildStudioChromeQss() {
     const auto& p = ThemeManager::instance().palette();
-    const bool dark = (ThemeManager::instance().mode() == ThemeMode::Dark);
-    const QString chevronUrl = menuChevronIconPath(dark);
-    const QString segBg = dark ? QStringLiteral("#171B24") : QStringLiteral("#ECEEF3");
-    const QString segActiveBg = dark ? QStringLiteral("#252B39") : QStringLiteral("#FFFFFF");
-    const QString segActiveBorder = dark ? QStringLiteral("#343C4F") : QStringLiteral("#E0E3EB");
-    const QString cmdPillBg = dark ? QStringLiteral("#161A23") : QStringLiteral("#F3F4F7");
-    const QString cmdPillHover = dark ? QStringLiteral("#1E2431") : QStringLiteral("#EAECEF");
-    const QString kbdBg = dark ? QStringLiteral("#232937") : QStringLiteral("#FFFFFF");
-    const QString kbdBorder = dark ? QStringLiteral("#333B4E") : QStringLiteral("#DCDEE5");
-    const QString codeBg = dark ? QStringLiteral("#101319") : QStringLiteral("#F8F9FB");
-    const QString cardSurface = dark ? QStringLiteral("#151922") : QStringLiteral("#FFFFFF");
-    const QString cardActiveBg = dark ? QStringLiteral("#192033") : QStringLiteral("#FFFFFF");
 
     QString qss = QStringLiteral(R"(
 QWidget#studioTopBar {
-  background: %BG_SURFACE%; border-bottom: 1px solid %BORDER_HAIRLINE%;
+  background: %BG_CHROME%; border-bottom: 1px solid %BORDER_HAIRLINE%;
 }
 QWidget#studioStatusBar {
-  background: %BG_CANVAS%; border-top: 1px solid %BORDER_HAIRLINE%;
+  background: %BG_CHROME%; border-top: 1px solid %BORDER_HAIRLINE%;
 }
 QWidget#catalogPanel {
-  background: %BG_CANVAS%; border-right: 1px solid %BORDER_HAIRLINE%;
+  background: %BG_CHROME%; border: none;
 }
 QWidget#pipelinePanel {
-  background: %BG_CANVAS%; border-left: 1px solid %BORDER_HAIRLINE%;
+  background: %BG_CHROME%; border: none;
 }
-QWidget#drillBar {
+QWidget#pipelineRibbon {
   background: %BG_SURFACE%; border-bottom: 1px solid %BORDER_HAIRLINE%;
 }
+QWidget#drillBar {
+  background: %BG_SUBTLE%; border-bottom: 1px solid %BORDER_HAIRLINE%;
+}
 QWidget#welcomeCanvas {
-  background: %BG_SURFACE%;
-}
-QWidget#segmentedHost {
-  background: %SEG_BG%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 8px;
-}
-QPushButton[segment="true"] {
-  background: transparent; color: %TEXT_SECONDARY%; border: 1px solid transparent;
-  border-radius: 6px; padding: 3px 12px; font-weight: 500; min-height: 16px;
-}
-QPushButton[segment="true"]:hover {
-  color: %TEXT_PRIMARY%;
-}
-QPushButton[segment="true"]:checked {
-  background: %SEG_ACTIVE_BG%; color: %TEXT_PRIMARY%; font-weight: 600; border: 1px solid %SEG_ACTIVE_BORDER%;
+  background: %BG_CHROME%;
 }
 QPushButton#workspacePillBtn {
   background: transparent; color: %TEXT_PRIMARY%; border: 1px solid transparent;
-  border-radius: 6px; padding: 4px 8px; font-size: 13px; font-weight: 500; min-height: 18px;
+  border-radius: 6px; padding: 2px 18px 2px 7px; font-size: 13px; font-weight: 500; min-height: 22px;
 }
 QPushButton#workspacePillBtn:hover {
   background: %BG_HOVER%;
 }
+QPushButton#workspacePillBtn::menu-indicator {
+  subcontrol-origin: padding;
+  subcontrol-position: right center;
+  right: 4px;
+  width: 11px;
+  height: 11px;
+}
 QPushButton#cmdPalettePill {
-  background: %CMD_PILL_BG%; color: %TEXT_SECONDARY%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 7px;
-  padding: 4px 10px; font-size: 12px; font-weight: 500; text-align: left; min-height: 20px;
+  background: %BG_SURFACE%; color: %TEXT_MUTED%; border: 1px solid %BORDER_CONTROL%;
+  border-radius: 6px; padding: 0px 8px; font-size: 13px; font-weight: 400; text-align: left; min-height: 26px;
 }
 QPushButton#cmdPalettePill:hover {
-  background: %CMD_PILL_HOVER%; color: %TEXT_PRIMARY%; border-color: %SEG_ACTIVE_BORDER%;
+  background: %BG_ELEVATED%; color: %TEXT_PRIMARY%; border-color: %BORDER_STRONG%;
 }
 QPushButton#iconOnlyBtn {
   background: transparent; border: 1px solid transparent; border-radius: 6px;
-  padding: 4px; min-height: 0px;
+  padding: 0px; min-height: 0px;
 }
 QPushButton#iconOnlyBtn:hover {
   background: %BG_HOVER%;
 }
+QPushButton#iconOnlyBtn:checked {
+  background: %BG_HOVER%; border-color: %BORDER_HAIRLINE%;
+}
 QPushButton#addStepBtn {
-  padding: 5px 26px 5px 11px; border-radius: 6px;
+  background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+      stop:0 %CONTROL_TOP%, stop:1 %CONTROL_BOTTOM%);
+  color: %TEXT_PRIMARY%; border: 1px solid %BORDER_CONTROL%;
+  padding: 3px 22px 3px 9px; border-radius: 6px; font-size: 13px; font-weight: 500; min-height: 24px;
+}
+QPushButton#addStepBtn:hover {
+  background: %BG_HOVER%; border-color: %BORDER_STRONG%;
 }
 QPushButton#addStepBtn::menu-indicator {
   subcontrol-origin: padding;
   subcontrol-position: right center;
-  right: 8px;
+  right: 6px;
   width: 11px;
   height: 11px;
-  image: url(%CHEVRON_URL%);
+}
+QPushButton[ribbonAction="true"] {
+  background: transparent; color: %TEXT_SECONDARY%; border: 1px solid transparent;
+  border-radius: 6px; padding: 2px 8px; font-size: 13px; font-weight: 500; min-height: 22px;
+}
+QPushButton[ribbonAction="true"]:hover {
+  background: %BG_HOVER%; color: %TEXT_PRIMARY%;
+}
+QPushButton[ribbonAction="true"]:checked {
+  background: %ACCENT_SUBTLE%; color: %ACCENT%; border-color: transparent; font-weight: 600;
+}
+QPushButton[ribbonAction="true"]::menu-indicator {
+  image: none; width: 0px;
 }
 QPushButton[chip="true"] {
-  background: transparent; color: %TEXT_SECONDARY%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 11px;
-  min-height: 0px; padding: 2px 10px; font-size: 12px; font-weight: 500;
+  background: %BG_SUBTLE%; color: %TEXT_SECONDARY%; border: 1px solid %BORDER_HAIRLINE%;
+  border-radius: 6px; min-height: 0px; padding: 2px 9px; font-size: 12px; font-weight: 500;
 }
 QPushButton[chip="true"]:hover {
-  background: %BG_HOVER%; color: %TEXT_PRIMARY%;
+  background: %BG_HOVER%; color: %TEXT_PRIMARY%; border-color: %BORDER_CONTROL%;
 }
 QPushButton[chip="true"]:checked {
   background: %ACCENT_SUBTLE%; color: %ACCENT%; border-color: %ACCENT%; font-weight: 600;
@@ -195,14 +194,11 @@ QPushButton[stepIcon="true"] {
 QPushButton[stepIcon="true"]:hover {
   background: %BG_HOVER%;
 }
-QFrame[card="true"] {
-  background: %CARD_SURFACE%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 8px;
-}
-QFrame[card="true"][active="true"] {
-  background: %CARD_ACTIVE_BG%; border: 1px solid %SEG_ACTIVE_BORDER%; border-radius: 8px;
+QFrame[sectionCard="true"] {
+  background: %BG_SUBTLE%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 6px;
 }
 QPlainTextEdit#sqlPreviewCode {
-  background: %CODE_BG%; color: %TEXT_PRIMARY%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 8px; padding: 6px 8px;
+  background: %BG_SURFACE%; color: %TEXT_PRIMARY%; border: none; padding: 10px 12px;
 }
 QTreeWidget#catalogTree {
   background: transparent; border: none; outline: none; padding: 2px 0px;
@@ -214,30 +210,31 @@ QTreeWidget#catalogTree::item {
   border: none; padding: 0px;
 }
 QLabel[kbd="true"] {
-  background: %KBD_BG%; color: %TEXT_SECONDARY%; border: 1px solid %KBD_BORDER%; border-radius: 4px;
-  padding: 1px 6px; font-size: 11px; font-weight: 500;
+  background: %BG_RECESSED%; color: %TEXT_MUTED%; border: 1px solid %BORDER_HAIRLINE%;
+  border-radius: 4px; padding: 1px 5px; font-family: "JetBrains Mono", "IBM Plex Sans SC", "Inter";
+  font-size: 11px; font-weight: 500;
+}
+QAbstractScrollArea::corner {
+  background: transparent;
 }
 )");
 
+    qss.replace(QStringLiteral("%BG_CHROME%"), p.bg_chrome.name());
     qss.replace(QStringLiteral("%BG_SURFACE%"), p.bg_surface.name());
-    qss.replace(QStringLiteral("%BORDER_HAIRLINE%"), p.border_hairline.name());
-    qss.replace(QStringLiteral("%BG_CANVAS%"), p.bg_canvas.name());
-    qss.replace(QStringLiteral("%TEXT_SECONDARY%"), p.text_secondary.name());
+    qss.replace(QStringLiteral("%BG_SUBTLE%"), p.bg_subtle.name());
+    qss.replace(QStringLiteral("%BG_ELEVATED%"), p.bg_elevated.name());
+    qss.replace(QStringLiteral("%BG_RECESSED%"), p.bg_recessed.name());
     qss.replace(QStringLiteral("%BG_HOVER%"), p.bg_hover.name());
+    qss.replace(QStringLiteral("%BORDER_HAIRLINE%"), p.border_hairline.name());
+    qss.replace(QStringLiteral("%BORDER_CONTROL%"), p.border_control.name());
+    qss.replace(QStringLiteral("%BORDER_STRONG%"), p.border_strong.name());
+    qss.replace(QStringLiteral("%CONTROL_TOP%"), p.control_top.name());
+    qss.replace(QStringLiteral("%CONTROL_BOTTOM%"), p.control_bottom.name());
     qss.replace(QStringLiteral("%TEXT_PRIMARY%"), p.text_primary.name());
+    qss.replace(QStringLiteral("%TEXT_SECONDARY%"), p.text_secondary.name());
+    qss.replace(QStringLiteral("%TEXT_MUTED%"), p.text_muted.name());
     qss.replace(QStringLiteral("%ACCENT%"), p.accent.name());
     qss.replace(QStringLiteral("%ACCENT_SUBTLE%"), p.accent_subtle.name());
-    qss.replace(QStringLiteral("%CHEVRON_URL%"), chevronUrl);
-    qss.replace(QStringLiteral("%SEG_BG%"), segBg);
-    qss.replace(QStringLiteral("%SEG_ACTIVE_BG%"), segActiveBg);
-    qss.replace(QStringLiteral("%SEG_ACTIVE_BORDER%"), segActiveBorder);
-    qss.replace(QStringLiteral("%CMD_PILL_BG%"), cmdPillBg);
-    qss.replace(QStringLiteral("%CMD_PILL_HOVER%"), cmdPillHover);
-    qss.replace(QStringLiteral("%KBD_BG%"), kbdBg);
-    qss.replace(QStringLiteral("%KBD_BORDER%"), kbdBorder);
-    qss.replace(QStringLiteral("%CODE_BG%"), codeBg);
-    qss.replace(QStringLiteral("%CARD_SURFACE%"), cardSurface);
-    qss.replace(QStringLiteral("%CARD_ACTIVE_BG%"), cardActiveBg);
     return qss;
 }
 
@@ -265,6 +262,32 @@ QLabel[kbd="true"] {
         case FilterOp::NotInList: return QStringLiteral("不在列表中 (NOT IN)");
     }
     return QStringLiteral("等于 (=)");
+}
+
+[[nodiscard]] inline QString filterOpCompactSymbol(FilterOp op) {
+    switch (op) {
+        case FilterOp::Eq: return QStringLiteral("=");
+        case FilterOp::Neq: return QStringLiteral("≠");
+        case FilterOp::Gt: return QStringLiteral(">");
+        case FilterOp::Gte: return QStringLiteral("≥");
+        case FilterOp::Lt: return QStringLiteral("<");
+        case FilterOp::Lte: return QStringLiteral("≤");
+        case FilterOp::Between: return QStringLiteral("介于");
+        case FilterOp::NotBetween: return QStringLiteral("外于");
+        case FilterOp::Contains: return QStringLiteral("含");
+        case FilterOp::NotContains: return QStringLiteral("不含");
+        case FilterOp::StartsWith: return QStringLiteral("前缀");
+        case FilterOp::EndsWith: return QStringLiteral("后缀");
+        case FilterOp::Regex: return QStringLiteral("~");
+        case FilterOp::NotRegex: return QStringLiteral("!~");
+        case FilterOp::IsNull: return QStringLiteral("为空");
+        case FilterOp::IsNotNull: return QStringLiteral("非空");
+        case FilterOp::IsBlank: return QStringLiteral("空白");
+        case FilterOp::IsNotBlank: return QStringLiteral("非空白");
+        case FilterOp::InList: return QStringLiteral("∈");
+        case FilterOp::NotInList: return QStringLiteral("∉");
+    }
+    return QStringLiteral("=");
 }
 
 [[nodiscard]] inline bool filterOpNeedsNoValue(FilterOp op) noexcept {
@@ -357,13 +380,14 @@ QLabel[kbd="true"] {
 [[nodiscard]] inline QString sourceFormatLabelZh(SourceFormat f) {
     switch (f) {
         case SourceFormat::Auto: return QStringLiteral("自动识别");
-        case SourceFormat::Csv: return QStringLiteral("CSV / 文本表格");
-        case SourceFormat::Xlsx: return QStringLiteral("Excel 工作簿 (.xlsx)");
-        case SourceFormat::Parquet: return QStringLiteral("Parquet 列式文件");
-        case SourceFormat::Json: return QStringLiteral("JSON / NDJSON");
-        case SourceFormat::Sqlite: return QStringLiteral("SQLite 数据库");
-        case SourceFormat::DuckDb: return QStringLiteral("DuckDB / Aurry 数据库");
+        case SourceFormat::Csv: return QStringLiteral("CSV");
+        case SourceFormat::Xlsx: return QStringLiteral("Excel (.xlsx)");
+        case SourceFormat::Parquet: return QStringLiteral("Parquet");
+        case SourceFormat::Json: return QStringLiteral("JSON");
+        case SourceFormat::Sqlite: return QStringLiteral("SQLite");
+        case SourceFormat::DuckDb: return QStringLiteral("DuckDB");
         case SourceFormat::FolderBatch: return QStringLiteral("文件夹批量合并");
+        case SourceFormat::ClipboardText: return QStringLiteral("剪贴板文本");
     }
     return QStringLiteral("未知格式");
 }
@@ -390,20 +414,23 @@ QLabel[kbd="true"] {
         if (node.column.empty()) return QStringLiteral("未配置条件");
         QString col = toQ(node.column);
         if (filterOpNeedsNoValue(node.op)) {
-            return QStringLiteral("%1 %2").arg(col, filterOpLabelZh(node.op));
+            return QStringLiteral("%1 %2").arg(col, filterOpCompactSymbol(node.op));
         }
         if (filterOpIsList(node.op)) {
             return QStringLiteral("%1 %2 (%3 项)")
-                .arg(col, filterOpLabelZh(node.op))
+                .arg(col, filterOpCompactSymbol(node.op))
                 .arg(node.values.size());
         }
         if (filterOpNeedsTwoValues(node.op)) {
             return QStringLiteral("%1 %2 [%3, %4]")
-                .arg(col, filterOpLabelZh(node.op), toQ(node.value), toQ(node.value2));
+                .arg(col, filterOpCompactSymbol(node.op), toQ(node.value), toQ(node.value2));
         }
         QString rhs = node.compare_to_column ? QStringLiteral("列[%1]").arg(toQ(node.value))
                                              : toQ(node.value);
-        return QStringLiteral("%1 %2 %3").arg(col, filterOpLabelZh(node.op), rhs);
+        if (!node.compare_to_column && node.value_type == "number") {
+            rhs = toQ(format_number_grouped(node.value, true));
+        }
+        return QStringLiteral("%1 %2 %3").arg(col, filterOpCompactSymbol(node.op), rhs);
     }
     if (node.children.empty()) return QStringLiteral("空条件组");
     QStringList parts;
@@ -429,7 +456,7 @@ QLabel[kbd="true"] {
                 bits << QStringLiteral("隐藏 %1 列").arg(s.hidden_columns.size());
             }
             if (!s.actions.empty()) {
-                bits << QStringLiteral("%1 项清洗变换").arg(s.actions.size());
+                bits << QStringLiteral("%1 项清洗").arg(s.actions.size());
             }
             return bits.isEmpty() ? QStringLiteral("保持全部列") : bits.join(QStringLiteral(" · "));
         }
@@ -444,7 +471,7 @@ QLabel[kbd="true"] {
             for (size_t i = 0; i < s.items.size() && i < 3; ++i) {
                 names << toQ(s.items[i].output_column);
             }
-            return QStringLiteral("新增/计算 %1 列: %2")
+            return QStringLiteral("新增 %1 列: %2")
                 .arg(s.items.size())
                 .arg(names.join(QStringLiteral(", ")));
         }
@@ -462,7 +489,7 @@ QLabel[kbd="true"] {
             QString grp = s.group_by.empty()
                               ? QStringLiteral("全表汇总")
                               : QStringLiteral("按 %1 维度").arg(s.group_by.size());
-            QString extra = s.rollup ? QStringLiteral(" · 含小计总计") : QString();
+            QString extra = s.rollup ? QStringLiteral(" · 含小计") : QString();
             return QStringLiteral("%1 · %2 项指标%3")
                 .arg(grp)
                 .arg(s.aggregations.size())
@@ -486,38 +513,108 @@ QLabel[kbd="true"] {
                     .arg(s.keep == KeepWhich::First ? QStringLiteral("首条") : QStringLiteral("末条"));
             }
             if (s.mode == DedupeSampleMode::FindDuplicates) {
-                return QStringLiteral("按 %1 列查重（频次 >= %2）")
+                return QStringLiteral("按 %1 列查重（≥ %2 次）")
                     .arg(s.key_columns.size())
                     .arg(s.min_dup_count);
             }
             QString unit = (s.sample_size_mode == SampleSizeMode::Percent)
                                ? QStringLiteral("%1%").arg(s.sample_value, 0, 'f', 1)
                                : QStringLiteral("%1 行").arg(static_cast<int64_t>(s.sample_value));
-            return QStringLiteral("可复现抽样 %1 (种子 %2)").arg(unit).arg(s.seed);
+            return QStringLiteral("抽样 %1 (种子 %2)").arg(unit).arg(s.seed);
         }
         case StepKind::SortSlice: {
             const auto& s = std::get<SortSliceSpec>(step.spec);
             QStringList bits;
             if (!s.sort_keys.empty()) {
-                bits << QStringLiteral("%1 键排序").arg(s.sort_keys.size());
+                QStringList ks;
+                for (size_t i = 0; i < s.sort_keys.size() && i < 2; ++i) {
+                    ks << QStringLiteral("%1 %2").arg(
+                        toQ(s.sort_keys[i].column),
+                        s.sort_keys[i].ascending ? QStringLiteral("↑") : QStringLiteral("↓"));
+                }
+                if (s.sort_keys.size() > 2) ks << QStringLiteral("…");
+                bits << ks.join(QStringLiteral(", "));
             }
             if (s.slice_mode == SliceMode::LimitOffset) {
-                bits << QStringLiteral("取 %1 行 (偏移 %2)").arg(s.limit).arg(s.offset);
+                bits << QStringLiteral("取 %1 行").arg(s.limit);
             } else if (s.slice_mode == SliceMode::TopN) {
-                bits << QStringLiteral("Top %1 (%2)").arg(s.limit).arg(toQ(s.rank_column));
+                bits << QStringLiteral("Top %1").arg(s.limit);
             } else if (s.slice_mode == SliceMode::BottomN) {
-                bits << QStringLiteral("Bottom %1 (%2)").arg(s.limit).arg(toQ(s.rank_column));
+                bits << QStringLiteral("Bottom %1").arg(s.limit);
             }
-            return bits.isEmpty() ? QStringLiteral("未配置排序或切片") : bits.join(QStringLiteral(" · "));
+            return bits.isEmpty() ? QStringLiteral("未配置排序") : bits.join(QStringLiteral(" · "));
         }
         case StepKind::RawSql: {
             const auto& s = std::get<RawSqlSpec>(step.spec);
             QString compact = toQ(s.sql).simplified();
-            if (compact.size() > 48) compact = compact.left(48) + QStringLiteral("…");
+            if (compact.size() > 44) compact = compact.left(44) + QStringLiteral("…");
             return compact.isEmpty() ? QStringLiteral("自定义 SQL 节点") : compact;
         }
     }
     return {};
+}
+
+// 38px 内联 PipelineRibbon 芯片短文案（精炼单行，强制 CJK 与数字半角空格）
+[[nodiscard]] inline QString describeStepChipShort(const PipelineStep& step) {
+    switch (step.kind) {
+        case StepKind::ColumnOps: {
+            const auto& s = std::get<ColumnOpsSpec>(step.spec);
+            if (!s.actions.empty()) return QStringLiteral("清洗：%1 项").arg(s.actions.size());
+            if (!s.selected_columns.empty()) return QStringLiteral("选列：%1 列").arg(s.selected_columns.size());
+            if (!s.hidden_columns.empty()) return QStringLiteral("隐藏：%1 列").arg(s.hidden_columns.size());
+            return QStringLiteral("列管理");
+        }
+        case StepKind::Filter: {
+            const auto& s = std::get<FilterSpec>(step.spec);
+            if (s.root.is_group && s.root.children.size() == 1 && !s.root.children[0].is_group) {
+                return QStringLiteral("筛选：%1").arg(summarizeFilterNode(s.root.children[0]));
+            }
+            if (!s.root.is_group) {
+                return QStringLiteral("筛选：%1").arg(summarizeFilterNode(s.root));
+            }
+            return QStringLiteral("筛选：%1 条件").arg(s.root.children.size());
+        }
+        case StepKind::ComputeWindow: {
+            const auto& s = std::get<ComputeWindowSpec>(step.spec);
+            if (s.items.size() == 1) {
+                return QStringLiteral("派生：%1").arg(toQ(s.items[0].output_column));
+            }
+            return QStringLiteral("派生：%1 列").arg(s.items.size());
+        }
+        case StepKind::AggregatePivot: {
+            const auto& s = std::get<AggregatePivotSpec>(step.spec);
+            if (s.mode == AggregateMode::Pivot) return QStringLiteral("透视：%1").arg(toQ(s.pivot.pivot_column));
+            if (s.mode == AggregateMode::Unpivot) return QStringLiteral("逆透视：%1 列").arg(s.unpivot.unpivot_columns.size());
+            if (s.group_by.empty()) return QStringLiteral("汇总：%1 指标").arg(s.aggregations.size());
+            return QStringLiteral("汇总：%1 维度").arg(s.group_by.size());
+        }
+        case StepKind::JoinSetOp: {
+            const auto& s = std::get<JoinSetOpSpec>(step.spec);
+            return (s.mode == JoinSetMode::SetOp ? QStringLiteral("合并：%1") : QStringLiteral("关联：%1"))
+                .arg(toQ(s.right_source));
+        }
+        case StepKind::DedupeSample: {
+            const auto& s = std::get<DedupeSampleSpec>(step.spec);
+            if (s.mode == DedupeSampleMode::Deduplicate) return QStringLiteral("去重：%1 列").arg(s.key_columns.size());
+            if (s.mode == DedupeSampleMode::FindDuplicates) return QStringLiteral("查重：%1 列").arg(s.key_columns.size());
+            return QStringLiteral("抽样");
+        }
+        case StepKind::SortSlice: {
+            const auto& s = std::get<SortSliceSpec>(step.spec);
+            if (!s.sort_keys.empty()) {
+                return QStringLiteral("排序：%1 %2").arg(
+                    toQ(s.sort_keys[0].column),
+                    s.sort_keys[0].ascending ? QStringLiteral("↑") : QStringLiteral("↓"));
+            }
+            if (s.slice_mode == SliceMode::TopN) return QStringLiteral("Top %1").arg(s.limit);
+            if (s.slice_mode == SliceMode::BottomN) return QStringLiteral("Bottom %1").arg(s.limit);
+            if (s.slice_mode == SliceMode::LimitOffset) return QStringLiteral("取 %1 行").arg(s.limit);
+            return QStringLiteral("排序切片");
+        }
+        case StepKind::RawSql:
+            return step.label.empty() ? QStringLiteral("SQL 节点") : toQ(step.label);
+    }
+    return toQ(step_kind_label_zh(step.kind));
 }
 
 [[nodiscard]] inline QString formatGroupedInt(int64_t value, bool grouped = true) {
@@ -537,25 +634,21 @@ QLabel[kbd="true"] {
 
 [[nodiscard]] inline QString formatSelectionStatsZh(const SelectionStats& st, bool grouped) {
     if (st.cell_count <= 0) {
-        return QStringLiteral("选区: 未选中单元格");
+        return QString();
     }
     QStringList parts;
-    parts << QStringLiteral("计数 %1").arg(formatGroupedInt(st.cell_count, grouped));
-    parts << QStringLiteral("非空 %1").arg(formatGroupedInt(st.non_null_count, grouped));
-    parts << QStringLiteral("去重 %1").arg(formatGroupedInt(st.distinct_count, grouped));
+    parts << QStringLiteral("%1 格").arg(formatGroupedInt(st.cell_count, grouped));
     if (st.sum.has_value()) {
         parts << QStringLiteral("求和 %1").arg(formatGroupedDouble(*st.sum, grouped));
     }
     if (st.avg.has_value()) {
         parts << QStringLiteral("均值 %1").arg(formatGroupedDouble(*st.avg, grouped));
     }
-    if (st.min_val.has_value()) {
-        parts << QStringLiteral("最小 %1").arg(formatGroupedDouble(*st.min_val, grouped));
+    if (!st.sum.has_value()) {
+        parts << QStringLiteral("非空 %1").arg(formatGroupedInt(st.non_null_count, grouped));
+        parts << QStringLiteral("去重 %1").arg(formatGroupedInt(st.distinct_count, grouped));
     }
-    if (st.max_val.has_value()) {
-        parts << QStringLiteral("最大 %1").arg(formatGroupedDouble(*st.max_val, grouped));
-    }
-    return QStringLiteral("选区: ") + parts.join(QStringLiteral(" · "));
+    return parts.join(QStringLiteral(" · "));
 }
 
 // 模糊子序列匹配打分（返回 < 0 表示不匹配，越高越靠前）

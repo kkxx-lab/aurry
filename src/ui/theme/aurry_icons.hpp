@@ -26,12 +26,27 @@ enum class IconId {
     Filter, Columns, Sigma, GroupPivot, LinkJoin, Sparkles, Sort, Code,
     Play, PlayAll, Stop, Format, Explain, Sliders,
     ChartBar, ChartLine, ChartScatter, ChartBox,
-    Clock, AlertTriangle, Info, UploadCloud, Maximize
+    Clock, AlertTriangle, Info, UploadCloud, Maximize,
+    // v3 additive icons
+    LocalImport,    // Offline local file tray + stacked rows (replaces UploadCloud on Welcome)
+    SidebarLeft,    // Collapsible left catalog toggle (⌘B)
+    SidebarRight,   // Collapsible right inspector toggle (⌘\)
+    PanelBottom,    // Bottom chart pane toggle (⌘G)
+    ArrowLeftRight, // Swap Left/Right tables in Table Diff
+    History,        // Time-travel clock/branch glyph
+    MoreHorizontal, // Clean ⋯ overflow menu trigger
+    ShieldCheck,    // Long-ID VARCHAR protection badge in Import Wizard
+    // v4 additive icons (appended to preserve enum order)
+    Key,            // Primary key glyph for Table Diff & schema keys
+    ArrowRight,     // Quiet editorial forward arrow (→)
+    Flame,          // Execution bottleneck telemetry glyph
+    Layers,         // Multi-layer / stacked dataset glyph
+    SlidersTune     // Precision tuning fader glyph (options popover)
 };
 
 namespace detail {
 
-// 以 24x24 标准化设计网格绘制 Lucide / SF-Symbols 级圆角 1.5px 矢量图标
+// 以 24x24 标准化设计网格绘制 Lucide / SF-Symbols 级光学精校矢量图标
 inline void drawVectorIcon24(QPainter& p, IconId id, const QColor& color, double strokeWidth) {
     QPen pen(color, strokeWidth, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
     p.setPen(pen);
@@ -689,6 +704,180 @@ inline void drawVectorIcon24(QPainter& p, IconId id, const QColor& color, double
             p.drawPath(br);
             break;
         }
+
+        case IconId::LocalImport: {
+            // 离线本地文件托盘 + 叠层数据行（零云端语义）
+            QPainterPath tray;
+            tray.moveTo(3.6, 13.8);
+            tray.lineTo(3.6, 18.2);
+            tray.quadTo(3.6, 20.0, 5.4, 20.0);
+            tray.lineTo(18.6, 20.0);
+            tray.quadTo(20.4, 20.0, 20.4, 18.2);
+            tray.lineTo(20.4, 13.8);
+            p.drawPath(tray);
+
+            // 托盘内精致数据表水平切槽
+            line(7.4, 16.8, 16.6, 16.8);
+
+            // 顶部离线文档卡入箭
+            rrect(7.2, 3.8, 9.6, 6.4, 1.5);
+            line(9.6, 6.8, 14.4, 6.8);
+            line(12.0, 10.2, 12.0, 14.2);
+            QPainterPath ar;
+            ar.moveTo(9.6, 12.0);
+            ar.lineTo(12.0, 14.4);
+            ar.lineTo(14.4, 12.0);
+            p.drawPath(ar);
+            break;
+        }
+
+        case IconId::SidebarLeft:
+            rrect(3.2, 4.2, 17.6, 15.6, 2.4);
+            line(9.2, 4.2, 9.2, 19.8);
+            line(5.4, 8.6, 7.2, 8.6);
+            line(5.4, 11.8, 7.2, 11.8);
+            break;
+
+        case IconId::SidebarRight:
+            rrect(3.2, 4.2, 17.6, 15.6, 2.4);
+            line(14.8, 4.2, 14.8, 19.8);
+            line(16.8, 8.6, 18.6, 8.6);
+            line(16.8, 11.8, 18.6, 11.8);
+            break;
+
+        case IconId::PanelBottom:
+            rrect(3.2, 4.2, 17.6, 15.6, 2.4);
+            line(3.2, 14.2, 20.8, 14.2);
+            line(9.2, 17.0, 14.8, 17.0);
+            break;
+
+        case IconId::ArrowLeftRight: {
+            line(4.5, 8.2, 19.5, 8.2);
+            QPainterPath rAr;
+            rAr.moveTo(15.8, 4.8);
+            rAr.lineTo(19.5, 8.2);
+            rAr.lineTo(15.8, 11.6);
+            p.drawPath(rAr);
+
+            line(19.5, 15.8, 4.5, 15.8);
+            QPainterPath lAr;
+            lAr.moveTo(8.2, 12.4);
+            lAr.lineTo(4.5, 15.8);
+            lAr.lineTo(8.2, 19.2);
+            p.drawPath(lAr);
+            break;
+        }
+
+        case IconId::History: {
+            QPainterPath arc;
+            arc.arcMoveTo(QRectF(4.2, 4.2, 15.6, 15.6), 145);
+            arc.arcTo(QRectF(4.2, 4.2, 15.6, 15.6), 145, -295);
+            p.drawPath(arc);
+            QPainterPath head;
+            head.moveTo(4.2, 5.2);
+            head.lineTo(4.2, 9.4);
+            head.lineTo(8.4, 9.4);
+            p.drawPath(head);
+            line(12.0, 7.6, 12.0, 12.2);
+            line(12.0, 12.2, 15.4, 14.2);
+            break;
+        }
+
+        case IconId::MoreHorizontal:
+            dot(6.4, 12.0, 1.35);
+            dot(12.0, 12.0, 1.35);
+            dot(17.6, 12.0, 1.35);
+            break;
+
+        case IconId::ShieldCheck: {
+            QPainterPath sh;
+            sh.moveTo(12.0, 3.2);
+            sh.lineTo(19.2, 6.0);
+            sh.lineTo(19.2, 11.6);
+            sh.cubicTo(19.2, 16.2, 16.1, 19.1, 12.0, 20.8);
+            sh.cubicTo(7.9, 19.1, 4.8, 16.2, 4.8, 11.6);
+            sh.lineTo(4.8, 6.0);
+            sh.closeSubpath();
+            p.drawPath(sh);
+
+            QPainterPath ck;
+            ck.moveTo(8.6, 12.1);
+            ck.lineTo(10.9, 14.4);
+            ck.lineTo(15.6, 9.6);
+            p.drawPath(ck);
+            break;
+        }
+
+        case IconId::Key: {
+            p.drawEllipse(QPointF(8.2, 15.4), 3.6, 3.6);
+            line(10.8, 12.8, 19.4, 4.2);
+            line(16.8, 6.8, 19.2, 9.2);
+            line(19.0, 4.6, 20.8, 6.4);
+            break;
+        }
+
+        case IconId::ArrowRight: {
+            line(5.2, 12.0, 18.8, 12.0);
+            QPainterPath ar;
+            ar.moveTo(13.6, 6.8);
+            ar.lineTo(18.8, 12.0);
+            ar.lineTo(13.6, 17.2);
+            p.drawPath(ar);
+            break;
+        }
+
+        case IconId::Flame: {
+            QPainterPath fl;
+            fl.moveTo(12.2, 3.6);
+            fl.cubicTo(15.6, 6.8, 18.2, 10.0, 18.2, 14.0);
+            fl.cubicTo(18.2, 17.7, 15.5, 20.2, 12.0, 20.2);
+            fl.cubicTo(8.5, 20.2, 5.8, 17.7, 5.8, 14.0);
+            fl.cubicTo(5.8, 11.7, 7.0, 9.6, 8.6, 8.2);
+            fl.cubicTo(8.4, 10.1, 9.3, 11.3, 10.4, 11.5);
+            fl.cubicTo(10.0, 8.6, 10.7, 5.8, 12.2, 3.6);
+            fl.closeSubpath();
+            p.drawPath(fl);
+            break;
+        }
+
+        case IconId::Layers: {
+            QPainterPath top;
+            top.moveTo(12.0, 3.8);
+            top.lineTo(20.2, 8.1);
+            top.lineTo(12.0, 12.4);
+            top.lineTo(3.8, 8.1);
+            top.closeSubpath();
+            p.drawPath(top);
+
+            QPainterPath mid;
+            mid.moveTo(3.8, 12.2);
+            mid.lineTo(12.0, 16.5);
+            mid.lineTo(20.2, 12.2);
+            p.drawPath(mid);
+
+            QPainterPath bot;
+            bot.moveTo(3.8, 16.2);
+            bot.lineTo(12.0, 20.5);
+            bot.lineTo(20.2, 16.2);
+            p.drawPath(bot);
+            break;
+        }
+
+        case IconId::SlidersTune: {
+            // Braun vertical precision fader sliders
+            line(6.2, 4.2, 6.2, 7.2);
+            p.drawEllipse(QPointF(6.2, 9.2), 2.0, 2.0);
+            line(6.2, 11.2, 6.2, 19.8);
+
+            line(12.0, 4.2, 12.0, 13.0);
+            p.drawEllipse(QPointF(12.0, 15.0), 2.0, 2.0);
+            line(12.0, 17.0, 12.0, 19.8);
+
+            line(17.8, 4.2, 17.8, 8.6);
+            p.drawEllipse(QPointF(17.8, 10.6), 2.0, 2.0);
+            line(17.8, 12.6, 17.8, 19.8);
+            break;
+        }
     }
 }
 
@@ -706,9 +895,11 @@ inline QPixmap renderIconPixmap(IconId id, const QColor& color, int logicalPx = 
     painter.setRenderHint(QPainter::Antialiasing, true);
     const double scale = static_cast<double>(px) / 24.0;
     painter.scale(scale, scale);
-    // 保持视觉描边在小字号下同样清晰锐利
-    const double normalizedStroke = strokeWidth / std::max(0.55, scale);
-    detail::drawVectorIcon24(painter, id, color, std::clamp(normalizedStroke, 1.45, 2.3));
+
+    // Explicit optical stroke width in 24x24 design space by logical pixel tier:
+    const double opticalStroke = (px <= 13) ? 1.95 : (px <= 16) ? 1.70 : 1.45;
+    const double ratio = (strokeWidth > 0.0) ? (strokeWidth / 1.55) : 1.0;
+    detail::drawVectorIcon24(painter, id, color, std::clamp(opticalStroke * ratio, 1.25, 2.35));
     painter.end();
     return pix;
 }
@@ -723,7 +914,9 @@ inline QIcon renderIcon(IconId id, const QColor& color, int logicalPx = 16,
     return icon;
 }
 
-// 精致几何棱镜/数据透镜品牌徽标（非简单字母方块）
+// Aurry v4 Monolithic Matte Architectural Emblem (Braun x Leica):
+// Matte Sumi-Prussian anodized squircle hosting a crisp geometric architectural caliper 'A'
+// with silver-paper vs Prussian-ink tonal contrast — ZERO crystal facets, ZERO neon glow.
 inline QPixmap renderBrandMark(int logicalPx = 28, bool darkMode = false) {
     const int px = std::max(16, logicalPx);
     constexpr int kDpr = 2;
@@ -736,67 +929,55 @@ inline QPixmap renderBrandMark(int logicalPx = 28, bool darkMode = false) {
     const double s = static_cast<double>(px) / 32.0;
     p.scale(s, s);
 
-    // 1. 细腻温润深炭/深靛圆角微棱镜底座
-    QRectF base(1.5, 1.5, 29.0, 29.0);
-    QLinearGradient bgGrad(base.topLeft(), base.bottomRight());
+    // 1. Matte anodized Sumi-Prussian (Light) / Leica Basalt (Dark) squircle
+    const QRectF base(1.5, 1.5, 29.0, 29.0);
+    QLinearGradient bgGrad(base.topLeft(), base.bottomLeft());
     if (darkMode) {
-        bgGrad.setColorAt(0.0, QColor("#25304A"));
-        bgGrad.setColorAt(0.55, QColor("#182034"));
-        bgGrad.setColorAt(1.0, QColor("#121726"));
+        bgGrad.setColorAt(0.0, QColor("#282825"));
+        bgGrad.setColorAt(1.0, QColor("#1E1E1C"));
     } else {
-        bgGrad.setColorAt(0.0, QColor("#232736"));
-        bgGrad.setColorAt(0.6, QColor("#161925"));
-        bgGrad.setColorAt(1.0, QColor("#11131C"));
+        bgGrad.setColorAt(0.0, QColor("#212731"));
+        bgGrad.setColorAt(1.0, QColor("#171C24"));
     }
-    p.setPen(QPen(darkMode ? QColor(116, 143, 252, 90) : QColor(255, 255, 255, 36), 1.0));
+    p.setPen(QPen(darkMode ? QColor("#43423D") : QColor("#12161D"), 0.95));
     p.setBrush(bgGrad);
-    p.drawRoundedRect(base, 8.2, 8.2);
+    p.drawRoundedRect(base, 7.4, 7.4);
 
-    // 2. 顶部极微弱高光内切边
-    QPainterPath topHighlight;
-    topHighlight.moveTo(7.5, 2.5);
-    topHighlight.lineTo(24.5, 2.5);
-    p.setPen(QPen(QColor(255, 255, 255, darkMode ? 55 : 42), 0.9, Qt::SolidLine, Qt::RoundCap));
-    p.drawPath(topHighlight);
+    // Whisper-subtle machined top chamfer edge (non-glossy)
+    p.setPen(QPen(QColor(255, 255, 255, darkMode ? 24 : 20), 0.75, Qt::SolidLine, Qt::RoundCap));
+    p.drawLine(QPointF(8.2, 2.35), QPointF(23.8, 2.35));
 
-    // 3. 几何折光数据棱镜（左面冷银白 + 右面矿物靛蓝光束 + 中央聚焦切面）
-    QPainterPath leftFacet;
-    leftFacet.moveTo(16.0, 6.2);
-    leftFacet.lineTo(8.2, 23.8);
-    leftFacet.lineTo(13.6, 23.8);
-    leftFacet.lineTo(16.0, 17.8);
-    leftFacet.closeSubpath();
+    // 2. Architectural Caliper 'A' — Left upright beam (flat matte archival rag paper)
+    const QColor paperInk = darkMode ? QColor("#ECEAE4") : QColor("#F4F2EC");
+    const QColor prussianInk = darkMode ? QColor("#6C9CD2") : QColor("#4F83BC");
 
-    QLinearGradient leftGrad(8.2, 6.2, 16.0, 23.8);
-    leftGrad.setColorAt(0.0, QColor("#FFFFFF"));
-    leftGrad.setColorAt(1.0, QColor("#CBD5E1"));
+    QPainterPath leftBeam;
+    leftBeam.moveTo(15.3, 7.0);
+    leftBeam.lineTo(16.0, 7.0);
+    leftBeam.lineTo(16.0, 12.6);
+    leftBeam.lineTo(11.9, 24.2);
+    leftBeam.lineTo(8.1, 24.2);
+    leftBeam.closeSubpath();
     p.setPen(Qt::NoPen);
-    p.setBrush(leftGrad);
-    p.drawPath(leftFacet);
+    p.setBrush(paperInk);
+    p.drawPath(leftBeam);
 
-    QPainterPath rightFacet;
-    rightFacet.moveTo(16.0, 6.2);
-    rightFacet.lineTo(16.0, 17.8);
-    rightFacet.lineTo(18.4, 23.8);
-    rightFacet.lineTo(23.8, 23.8);
-    rightFacet.closeSubpath();
+    // 3. Opposing right caliper arm (flat matte Prussian ink — zero facet gradients)
+    QPainterPath rightBeam;
+    rightBeam.moveTo(16.0, 7.0);
+    rightBeam.lineTo(16.7, 7.0);
+    rightBeam.lineTo(23.9, 24.2);
+    rightBeam.lineTo(20.1, 24.2);
+    rightBeam.lineTo(16.0, 12.6);
+    rightBeam.closeSubpath();
+    p.setBrush(prussianInk);
+    p.drawPath(rightBeam);
 
-    QLinearGradient rightGrad(16.0, 6.2, 23.8, 23.8);
-    rightGrad.setColorAt(0.0, QColor("#91A7FF"));
-    rightGrad.setColorAt(0.55, QColor("#5C7CFA"));
-    rightGrad.setColorAt(1.0, QColor("#3B5BDB"));
-    p.setBrush(rightGrad);
-    p.drawPath(rightFacet);
-
-    // 4. 中央水平光学折射线（象征数据切面与精密洞察）
-    QPainterPath lensBar;
-    lensBar.moveTo(11.6, 18.8);
-    lensBar.lineTo(20.4, 18.8);
-    lensBar.lineTo(19.2, 21.3);
-    lensBar.lineTo(12.8, 21.3);
-    lensBar.closeSubpath();
-    p.setBrush(QColor(255, 255, 255, 225));
-    p.drawPath(lensBar);
+    // 4. Precision horizontal caliper vernier bar with surgical alignment gap
+    p.setBrush(paperInk);
+    p.drawRoundedRect(QRectF(11.5, 18.6, 6.2, 2.1), 0.5, 0.5);
+    p.setBrush(prussianInk);
+    p.drawRoundedRect(QRectF(18.5, 18.6, 2.0, 2.1), 0.5, 0.5);
 
     p.end();
     return pix;

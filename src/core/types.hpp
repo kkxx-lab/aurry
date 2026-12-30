@@ -152,10 +152,20 @@ struct ColumnFullProfile {
     std::vector<TopValueEntry> top_values;
 };
 
+enum class JoinOp : uint8_t {
+    Eq = 0,
+    Neq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+};
+
 struct JoinKeyPair {
     std::string left_column;
     std::string right_column;
-    bool null_safe = false; // true -> IS NOT DISTINCT FROM
+    bool null_safe = false; // true -> IS NOT DISTINCT FROM（当 op == JoinOp::Eq）
+    JoinOp op = JoinOp::Eq;
 };
 
 struct JoinPreflightReport {

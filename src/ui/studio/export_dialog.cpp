@@ -1,23 +1,29 @@
 #include "ui/studio/export_dialog.hpp"
 
+#include "ui/studio/sql_workbench.hpp"
 #include "ui/studio/studio_helpers.hpp"
+#include "ui/theme/aurry_controls.hpp"
+#include "ui/theme/aurry_icons.hpp"
 #include "ui/theme/theme_manager.hpp"
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDesktopServices>
 #include <QDir>
-#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QFrame>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
-#include <QMessageBox>
 #include <QMetaObject>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QShortcut>
+#include <QUrl>
 #include <QVBoxLayout>
 
 namespace aurry::ui {
@@ -27,7 +33,6 @@ namespace {
 QString extensionForChoice(ExportDialog::FormatChoice c) {
     switch (c) {
         case ExportDialog::FormatChoice::CsvUtf8Bom:
-        case ExportDialog::FormatChoice::CsvUtf8Plain:
         case ExportDialog::FormatChoice::CsvGb18030:
             return QStringLiteral(".csv");
         case ExportDialog::FormatChoice::Xlsx:
@@ -47,7 +52,6 @@ QString extensionForChoice(ExportDialog::FormatChoice c) {
 QString fileFilterForChoice(ExportDialog::FormatChoice c) {
     switch (c) {
         case ExportDialog::FormatChoice::CsvUtf8Bom:
-        case ExportDialog::FormatChoice::CsvUtf8Plain:
         case ExportDialog::FormatChoice::CsvGb18030:
             return QStringLiteral("CSV 文件 (*.csv);;所有文件 (*)");
         case ExportDialog::FormatChoice::Xlsx:
@@ -64,48 +68,54 @@ QString fileFilterForChoice(ExportDialog::FormatChoice c) {
     return QStringLiteral("所有文件 (*)");
 }
 
-bool stripUtf8BomInPlace(const QString& path) {
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) return false;
-    QByteArray data = f.readAll();
-    f.close();
-    if (data.size() >= 3 && static_cast<unsigned char>(data[0]) == 0xEF &&
-        static_cast<unsigned char>(data[1]) == 0xBB &&
-        static_cast<unsigned char>(data[2]) == 0xBF) {
-        QFile out(path);
-        if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
-        out.write(data.mid(3));
-        out.close();
-    }
-    return true;
-}
-
 } // namespace
 
 ExportDialog::ExportDialog(IIngestService* ingest,
                            const QString& sql,
                            const QString& defaultName,
                            QWidget* parent)
-    : QDialog(parent), ingest_(ingest), sql_(sql), defaultName_(defaultName) {
+    : AurryDialogSheet(parent, /*dismissOnOutsideClick=*/false),
+      ingest_(ingest),
+      sql_(sql),
+      defaultName_(defaultName) {
     setWindowTitle(QStringLiteral("导出数据与脚本"));
-    resize(560, 400);
+    setObjectName(QStringLiteral("aurryExportDialog"));
+    setModal(true);
+    resize(620, 446);
 
-    auto* mainLay = new QVBoxLayout(this);
-    mainLay->setContentsMargins(20, 18, 20, 18);
-    mainLay->setSpacing(12);
+    auto* outerLay = new QVBoxLayout(this);
+    outerLay->setContentsMargins(14, 14, 14, 14);
+    outerLay->setSpacing(0);
 
-    auto* titleLbl = new QLabel(QStringLiteral("导出当前结果集或可复现 SQL 脚本"), this);
-    titleLbl->setFont(ThemeManager::instance().uiFont(15, true));
-    mainLay->addWidget(titleLbl);
+    sheetHeader_ = new AurrySheetHeader(
+        IconId::Export,
+        QStringLiteral("导出数据与脚本"),
+        QStringLiteral("本地离线流式导出当前结果集或可复现 SQL 脚本"),
+        this);
+    outerLay->addWidget(sheetHeader_);
+
+    auto* body = new QWidget(this);
+    body->setObjectName(QStringLiteral("exportBody"));
+    auto* bodyLay = new QVBoxLayout(body);
+    bodyLay->setContentsMargins(20, 16, 20, 14);
+    bodyLay->setSpacing(12);
+
+    auto makeFieldLbl = [](const QString& text, QWidget* pw) {
+        auto* l = new QLabel(text, pw);
+        l->setProperty("secondary", true);
+        l->setFont(ThemeManager::instance().captionFont(12, true));
+        return l;
+    };
 
     auto* form = new QFormLayout();
-    form->setSpacing(10);
+    form->setHorizontalSpacing(14);
+    form->setVerticalSpacing(10);
+    form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
 
-    formatCombo_ = new QComboBox(this);
-    formatCombo_->addItem(QStringLiteral("CSV — UTF-8 (带 BOM，兼容 Excel 中文)"),
+    formatCombo_ = new QComboBox(body);
+    formatCombo_->setFixedHeight(30);
+    formatCombo_->addItem(QStringLiteral("CSV — UTF-8 BOM (兼容 Excel 中文与通用分析工具)"),
                           static_cast<int>(FormatChoice::CsvUtf8Bom));
-    formatCombo_->addItem(QStringLiteral("CSV — UTF-8 (无 BOM，通用标准)"),
-                          static_cast<int>(FormatChoice::CsvUtf8Plain));
     formatCombo_->addItem(QStringLiteral("CSV — GB18030 / GBK (简体中文传统编码)"),
                           static_cast<int>(FormatChoice::CsvGb18030));
     formatCombo_->addItem(QStringLiteral("Excel 工作簿 (.xlsx，长编码精确保真)"),
@@ -118,91 +128,113 @@ ExportDialog::ExportDialog(IIngestService* ingest,
                           static_cast<int>(FormatChoice::Ndjson));
     formatCombo_->addItem(QStringLiteral("可复现 SQL 脚本 (.sql)"),
                           static_cast<int>(FormatChoice::SqlScript));
-    form->addRow(QStringLiteral("导出格式:"), formatCombo_);
+    form->addRow(makeFieldLbl(QStringLiteral("导出格式"), body), formatCombo_);
 
     auto* pathRow = new QHBoxLayout();
-    pathRow->setSpacing(6);
-    pathEdit_ = new QLineEdit(this);
+    pathRow->setSpacing(8);
+    pathEdit_ = new QLineEdit(body);
+    pathEdit_->setFixedHeight(30);
     const QString safeBase =
         defaultName_.trimmed().isEmpty() ? QStringLiteral("export_result") : defaultName_.trimmed();
     pathEdit_->setText(QDir::homePath() + QLatin1Char('/') + safeBase + QStringLiteral(".csv"));
-    browseBtn_ = new QPushButton(QStringLiteral("浏览…"), this);
+    browseBtn_ = new QPushButton(QStringLiteral("浏览…"), body);
+    studio::applyButtonVariant(browseBtn_, "outline");
+    browseBtn_->setFixedHeight(30);
     pathRow->addWidget(pathEdit_, 1);
     pathRow->addWidget(browseBtn_);
-    form->addRow(QStringLiteral("保存路径:"), pathRow);
+    form->addRow(makeFieldLbl(QStringLiteral("保存路径"), body), pathRow);
 
-    mainLay->addLayout(form);
+    bodyLay->addLayout(form);
+
+    auto* sep = new QFrame(body);
+    sep->setObjectName(QStringLiteral("exportHairline"));
+    sep->setFixedHeight(1);
+    bodyLay->addWidget(sep);
 
     // CSV 选项行
-    csvRow_ = new QWidget(this);
+    csvRow_ = new QWidget(body);
     auto* csvLay = new QHBoxLayout(csvRow_);
     csvLay->setContentsMargins(0, 0, 0, 0);
     includeHeaderCheck_ = new QCheckBox(QStringLiteral("包含首行列名表头"), csvRow_);
     includeHeaderCheck_->setChecked(true);
     csvLay->addWidget(includeHeaderCheck_);
     csvLay->addStretch(1);
-    mainLay->addWidget(csvRow_);
+    bodyLay->addWidget(csvRow_);
 
     // XLSX 选项行
-    xlsxRow_ = new QWidget(this);
+    xlsxRow_ = new QWidget(body);
     auto* xlsxLay = new QHBoxLayout(xlsxRow_);
     xlsxLay->setContentsMargins(0, 0, 0, 0);
-    xlsxLay->addWidget(new QLabel(QStringLiteral("工作表名称:"), xlsxRow_));
+    xlsxLay->setSpacing(10);
+    xlsxLay->addWidget(makeFieldLbl(QStringLiteral("工作表名称"), xlsxRow_));
     sheetNameEdit_ = new QLineEdit(QStringLiteral("数据结果"), xlsxRow_);
+    sheetNameEdit_->setFixedHeight(30);
     xlsxLay->addWidget(sheetNameEdit_, 1);
-    mainLay->addWidget(xlsxRow_);
+    bodyLay->addWidget(xlsxRow_);
 
-    // SQL 脚本选项与预览
-    sqlRow_ = new QWidget(this);
+    // SQL 脚本选项与语法高亮预览
+    sqlRow_ = new QWidget(body);
     auto* sqlLay = new QVBoxLayout(sqlRow_);
     sqlLay->setContentsMargins(0, 0, 0, 0);
-    sqlLay->setSpacing(6);
+    sqlLay->setSpacing(8);
     auto* sqlTitleRow = new QHBoxLayout();
-    sqlTitleRow->addWidget(new QLabel(QStringLiteral("脚本标题注释:"), sqlRow_));
+    sqlTitleRow->setSpacing(10);
+    sqlTitleRow->addWidget(makeFieldLbl(QStringLiteral("脚本标题注释"), sqlRow_));
     sqlTitleEdit_ = new QLineEdit(safeBase, sqlRow_);
+    sqlTitleEdit_->setFixedHeight(30);
     sqlTitleRow->addWidget(sqlTitleEdit_, 1);
     sqlLay->addLayout(sqlTitleRow);
+
     sqlPreview_ = new QPlainTextEdit(sqlRow_);
     sqlPreview_->setReadOnly(true);
-    sqlPreview_->setFont(ThemeManager::instance().monoFont(12));
+    sqlPreview_->setFont(ThemeManager::instance().codeFont(13));
     sqlPreview_->setPlainText(sql_);
-    sqlPreview_->setMaximumHeight(110);
+    sqlPreview_->setFixedHeight(118);
+    sqlHighlighter_ = new DuckDbSqlHighlighter(sqlPreview_->document());
     sqlLay->addWidget(sqlPreview_);
-    mainLay->addWidget(sqlRow_);
+    bodyLay->addWidget(sqlRow_);
 
-    progressBar_ = new QProgressBar(this);
+    progressBar_ = new QProgressBar(body);
     progressBar_->setRange(0, 100);
     progressBar_->setValue(0);
+    progressBar_->setFixedHeight(5);
+    progressBar_->setTextVisible(false);
     progressBar_->setVisible(false);
-    mainLay->addWidget(progressBar_);
+    bodyLay->addWidget(progressBar_);
 
-    statusLabel_ = new QLabel(QStringLiteral("就绪，导出过程全程本地离线执行。"), this);
-    mainLay->addWidget(statusLabel_);
+    bodyLay->addStretch(1);
+    outerLay->addWidget(body, 1);
 
-    mainLay->addStretch(1);
+    sheetFooter_ = new AurrySheetFooter(QStringLiteral("开始导出"), QStringLiteral("取消"), this);
+    sheetFooter_->setStatusText(QStringLiteral("就绪 · 导出过程全程本地离线流式执行"));
+    sheetFooter_->primaryButton()->setDefault(false);
+    sheetFooter_->primaryButton()->setAutoDefault(false);
+    sheetFooter_->cancelButton()->setAutoDefault(false);
+    outerLay->addWidget(sheetFooter_);
 
-    auto* btnRow = new QHBoxLayout();
-    btnRow->addStretch(1);
-    cancelBtn_ = new QPushButton(QStringLiteral("取消"), this);
-    studio::applyButtonVariant(cancelBtn_, "ghost");
-    exportBtn_ = new QPushButton(QStringLiteral("开始导出"), this);
-    studio::applyButtonVariant(exportBtn_, "primary");
-    btnRow->addWidget(cancelBtn_);
-    btnRow->addWidget(exportBtn_);
-    mainLay->addLayout(btnRow);
+    // ⌘↵ / Ctrl+Return 从任意子输入框（含 SQL 预览框）立即触发导出
+    auto* commitShortcut1 = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Return), this);
+    commitShortcut1->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(commitShortcut1, &QShortcut::activated, this, &ExportDialog::startExport);
+    auto* commitShortcut2 = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Enter), this);
+    commitShortcut2->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(commitShortcut2, &QShortcut::activated, this, &ExportDialog::startExport);
 
-    connect(formatCombo_, &QComboBox::currentIndexChanged, this,
-            [this](int) { updateFormatDependentUi(); });
-    connect(browseBtn_, &QPushButton::clicked, this, &ExportDialog::browseOutputPath);
-    connect(exportBtn_, &QPushButton::clicked, this, &ExportDialog::startExport);
-    connect(cancelBtn_, &QPushButton::clicked, this, [this]() {
+    auto onCancelOrClose = [this]() {
         if (running_.load()) {
             cancelRequested_.store(true);
-            statusLabel_->setText(QStringLiteral("正在取消导出…"));
+            sheetFooter_->setStatusText(QStringLiteral("正在取消导出…"));
         } else {
             reject();
         }
-    });
+    };
+
+    connect(sheetHeader_, &AurrySheetHeader::closeRequested, this, onCancelOrClose);
+    connect(sheetFooter_, &AurrySheetFooter::cancelRequested, this, onCancelOrClose);
+    connect(sheetFooter_, &AurrySheetFooter::acceptRequested, this, &ExportDialog::startExport);
+    connect(formatCombo_, &QComboBox::currentIndexChanged, this,
+            [this](int) { updateFormatDependentUi(); });
+    connect(browseBtn_, &QPushButton::clicked, this, &ExportDialog::browseOutputPath);
     connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
             [this](ThemeMode) { applyTheme(); });
 
@@ -213,6 +245,22 @@ ExportDialog::ExportDialog(IIngestService* ingest,
 ExportDialog::~ExportDialog() {
     cancelRequested_.store(true);
     finishWorkerThread();
+}
+
+void ExportDialog::keyPressEvent(QKeyEvent* event) {
+    if (event->key() == Qt::Key_Escape && running_.load()) {
+        cancelRequested_.store(true);
+        sheetFooter_->setStatusText(QStringLiteral("正在取消导出…"));
+        event->accept();
+        return;
+    }
+    if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) &&
+        (event->modifiers() & Qt::ControlModifier)) {
+        startExport();
+        event->accept();
+        return;
+    }
+    AurryDialogSheet::keyPressEvent(event);
 }
 
 void ExportDialog::finishWorkerThread() {
@@ -250,7 +298,6 @@ ExportRequest ExportDialog::buildRequest() const {
     req.title = studio::toStd(sqlTitleEdit_->text().trimmed());
     switch (formatChoice()) {
         case FormatChoice::CsvUtf8Bom:
-        case FormatChoice::CsvUtf8Plain:
             req.format = ExportFormat::CsvUtf8Bom;
             break;
         case FormatChoice::CsvGb18030:
@@ -277,9 +324,8 @@ ExportRequest ExportDialog::buildRequest() const {
 
 void ExportDialog::updateFormatDependentUi() {
     const auto choice = formatChoice();
-    const bool isCsv = (choice == FormatChoice::CsvUtf8Bom ||
-                        choice == FormatChoice::CsvUtf8Plain ||
-                        choice == FormatChoice::CsvGb18030);
+    const bool isCsv =
+        (choice == FormatChoice::CsvUtf8Bom || choice == FormatChoice::CsvGb18030);
     const bool isXlsx = (choice == FormatChoice::Xlsx);
     const bool isSql = (choice == FormatChoice::SqlScript);
 
@@ -287,7 +333,6 @@ void ExportDialog::updateFormatDependentUi() {
     xlsxRow_->setVisible(isXlsx);
     sqlRow_->setVisible(isSql);
 
-    // 同步调整输出路径后缀
     const QString curPath = pathEdit_->text().trimmed();
     if (!curPath.isEmpty()) {
         QFileInfo fi(curPath);
@@ -295,6 +340,8 @@ void ExportDialog::updateFormatDependentUi() {
         const QString rebuilt = fi.path() + QLatin1Char('/') + fi.completeBaseName() + newExt;
         pathEdit_->setText(rebuilt);
     }
+
+    resize(width(), isSql ? 464 : 332);
 }
 
 void ExportDialog::browseOutputPath() {
@@ -314,24 +361,24 @@ void ExportDialog::browseOutputPath() {
 void ExportDialog::startExport() {
     if (running_.load()) return;
     if (!ingest_) {
-        statusLabel_->setText(QStringLiteral("导出服务未初始化。"));
+        sheetFooter_->setStatusText(QStringLiteral("导出服务未初始化。"));
         return;
     }
     const QString outPath = outputPath();
     if (outPath.isEmpty()) {
-        statusLabel_->setText(QStringLiteral("请先指定有效的导出文件路径。"));
+        sheetFooter_->setStatusText(QStringLiteral("请先指定有效的导出文件路径。"));
         return;
     }
 
     finishWorkerThread();
     cancelRequested_.store(false);
     running_.store(true);
-    exportBtn_->setEnabled(false);
+    sheetFooter_->primaryButton()->setEnabled(false);
     formatCombo_->setEnabled(false);
     browseBtn_->setEnabled(false);
     progressBar_->setVisible(true);
     progressBar_->setRange(0, 0);
-    statusLabel_->setText(QStringLiteral("正在导出…"));
+    sheetFooter_->setStatusText(QStringLiteral("正在导出…"));
 
     const ExportRequest req = buildRequest();
     const FormatChoice choice = formatChoice();
@@ -356,37 +403,51 @@ void ExportDialog::startExport() {
                             progressBar_->setValue(static_cast<int>(prog * 100.0));
                         }
                         if (!qMsg.isEmpty()) {
-                            statusLabel_->setText(qMsg);
+                            sheetFooter_->setStatusText(qMsg);
                         }
                     },
                     Qt::QueuedConnection);
                 return !cancelRequested_.load();
             });
-            if (res.has_value() && choice == FormatChoice::CsvUtf8Plain) {
-                stripUtf8BomInPlace(studio::toQ(req.output_path));
-            }
         }
 
         QMetaObject::invokeMethod(
             this,
-            [this, res = std::move(res)]() mutable {
+            [this, choice, res = std::move(res)]() mutable {
                 running_.store(false);
-                exportBtn_->setEnabled(true);
+                sheetFooter_->primaryButton()->setEnabled(true);
                 formatCombo_->setEnabled(true);
                 browseBtn_->setEnabled(true);
                 progressBar_->setRange(0, 100);
                 if (res.has_value()) {
                     lastResult_ = res.value();
                     progressBar_->setValue(100);
-                    statusLabel_->setText(
-                        QStringLiteral("导出成功：共 %1 行，耗时 %2 ms")
+                    const QString outPathQ = studio::toQ(res->output_path);
+                    const QFileInfo outFi(outPathQ);
+                    const QString dirPath = outFi.absolutePath();
+                    const QString toastMsg =
+                        (choice == FormatChoice::SqlScript)
+                            ? QStringLiteral("已导出 SQL 脚本至 %1").arg(outFi.fileName())
+                            : QStringLiteral("已导出 %1 行至 %2")
+                                  .arg(studio::formatGroupedInt(res->rows_exported))
+                                  .arg(outFi.fileName());
+                    sheetFooter_->setStatusText(
+                        QStringLiteral("导出成功：共 %1 行 · 耗时 %2 ms")
                             .arg(studio::formatGroupedInt(res->rows_exported))
                             .arg(res->elapsed_ms, 0, 'f', 1));
                     emit exportCompleted(res.value());
+                    if (auto* host = AurryToastHost::forWidget(parentWidget())) {
+                        host->success(
+                            toastMsg,
+                            QStringLiteral("打开目录"),
+                            [dirPath]() {
+                                QDesktopServices::openUrl(QUrl::fromLocalFile(dirPath));
+                            });
+                    }
                     accept();
                 } else {
                     progressBar_->setVisible(false);
-                    statusLabel_->setText(
+                    sheetFooter_->setStatusText(
                         QStringLiteral("导出失败：%1").arg(studio::toQ(res.error().full_message())));
                 }
             },
@@ -396,7 +457,22 @@ void ExportDialog::startExport() {
 
 void ExportDialog::applyTheme() {
     const auto& p = ThemeManager::instance().palette();
-    statusLabel_->setStyleSheet(QStringLiteral("color:%1; font-size:12px;").arg(p.text_secondary.name()));
+
+    QString qss = QStringLiteral(R"(
+QDialog#aurryExportDialog { background: transparent; border: none; }
+QWidget#exportBody { background: transparent; }
+QFrame#exportHairline { background: %BORDER_HAIRLINE%; border: none; }
+)");
+    qss.replace(QStringLiteral("%BORDER_HAIRLINE%"), p.border_hairline.name());
+    setStyleSheet(qss);
+
+    if (sqlPreview_) {
+        sqlPreview_->setStyleSheet(
+            QStringLiteral("background: %1; color: %2; border: 1px solid %3; "
+                           "border-radius: 6px; padding: 6px 8px;")
+                .arg(p.bg_subtle.name(), p.text_primary.name(), p.border_hairline.name()));
+    }
+    update();
 }
 
 } // namespace aurry::ui

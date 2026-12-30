@@ -179,6 +179,8 @@ std::string window_frame_to_str(WindowFrameMode f) {
             return "unbounded_preceding_to_current";
         case WindowFrameMode::UnboundedPrecedingToUnboundedFollowing:
             return "unbounded_preceding_to_unbounded_following";
+        case WindowFrameMode::SlidingRows:
+            return "sliding_rows";
     }
     return "auto";
 }
@@ -189,6 +191,9 @@ WindowFrameMode window_frame_from_str(std::string_view s) {
     }
     if (s == "unbounded_preceding_to_unbounded_following") {
         return WindowFrameMode::UnboundedPrecedingToUnboundedFollowing;
+    }
+    if (s == "sliding_rows") {
+        return WindowFrameMode::SlidingRows;
     }
     return WindowFrameMode::Auto;
 }
@@ -258,6 +263,27 @@ JoinType join_type_from_str(std::string_view s) {
     if (s == "semi") return JoinType::Semi;
     if (s == "anti") return JoinType::Anti;
     return JoinType::Left;
+}
+
+std::string join_op_to_str(JoinOp op) {
+    switch (op) {
+        case JoinOp::Eq: return "eq";
+        case JoinOp::Neq: return "neq";
+        case JoinOp::Gt: return "gt";
+        case JoinOp::Gte: return "gte";
+        case JoinOp::Lt: return "lt";
+        case JoinOp::Lte: return "lte";
+    }
+    return "eq";
+}
+
+JoinOp join_op_from_str(std::string_view s) {
+    if (s == "neq") return JoinOp::Neq;
+    if (s == "gt") return JoinOp::Gt;
+    if (s == "gte") return JoinOp::Gte;
+    if (s == "lt") return JoinOp::Lt;
+    if (s == "lte") return JoinOp::Lte;
+    return JoinOp::Eq;
 }
 
 std::string set_op_to_str(SetOpType t) {
@@ -419,6 +445,8 @@ Json pipeline_to_json_internal(const PipelineDef& p) {
                 ao.set("new_name", a.new_name);
                 ao.set("target_type", a.target_type);
                 ao.set("safe_try_cast", a.safe_try_cast);
+                ao.set("clean_numeric", a.clean_numeric);
+                ao.set("parse_format", a.parse_format);
                 ao.set("fill_value", a.fill_value);
                 ao.set("value_type", a.value_type);
                 ao.set("trim_mode", a.trim_mode);
@@ -464,6 +492,8 @@ Json pipeline_to_json_internal(const PipelineDef& p) {
                 io.set("offset", it.offset);
                 io.set("default_expr", it.default_expr);
                 io.set("frame", window_frame_to_str(it.frame));
+                io.set("frame_preceding", it.frame_preceding);
+                io.set("frame_following", it.frame_following);
                 items.push_back(std::move(io));
             }
             spec.set("items", std::move(items));
@@ -512,6 +542,7 @@ Json pipeline_to_json_internal(const PipelineDef& p) {
                 ko.set("left_column", k.left_column);
                 ko.set("right_column", k.right_column);
                 ko.set("null_safe", k.null_safe);
+                ko.set("op", join_op_to_str(k.op));
                 ks.push_back(std::move(ko));
             }
             spec.set("keys", std::move(ks));
@@ -592,6 +623,8 @@ PipelineDef pipeline_from_json_internal(const Json& j) {
                         a.new_name = ao.at_or_null("new_name").as_string();
                         a.target_type = ao.at_or_null("target_type").as_string();
                         a.safe_try_cast = ao.at_or_null("safe_try_cast").as_bool(true);
+                        a.clean_numeric = ao.at_or_null("clean_numeric").as_bool(false);
+                        a.parse_format = ao.at_or_null("parse_format").as_string();
                         a.fill_value = ao.at_or_null("fill_value").as_string();
                         a.value_type = ao.at_or_null("value_type").as_string("text");
                         a.trim_mode = ao.at_or_null("trim_mode").as_string("both");
@@ -649,6 +682,8 @@ PipelineDef pipeline_from_json_internal(const Json& j) {
                         it.offset = static_cast<int32_t>(io.at_or_null("offset").as_int(1));
                         it.default_expr = io.at_or_null("default_expr").as_string();
                         it.frame = window_frame_from_str(io.at_or_null("frame").as_string("auto"));
+                        it.frame_preceding = static_cast<int32_t>(io.at_or_null("frame_preceding").as_int(6));
+                        it.frame_following = static_cast<int32_t>(io.at_or_null("frame_following").as_int(0));
                         cw.items.push_back(std::move(it));
                     }
                 }
@@ -709,6 +744,7 @@ PipelineDef pipeline_from_json_internal(const Json& j) {
                         kp.left_column = ko.at_or_null("left_column").as_string();
                         kp.right_column = ko.at_or_null("right_column").as_string();
                         kp.null_safe = ko.at_or_null("null_safe").as_bool(false);
+                        kp.op = join_op_from_str(ko.at_or_null("op").as_string("eq"));
                         js.keys.push_back(std::move(kp));
                     }
                 }

@@ -18,6 +18,11 @@ public:
         const XlsxImportOptions& xlsx_hint = {},
         int32_t max_sample_rows = 100) override;
 
+    [[nodiscard]] Result<ImportPreview> preview_text(
+        std::string_view text,
+        const CsvImportOptions& hint = {},
+        int32_t max_sample_rows = 100) override;
+
     [[nodiscard]] Result<FolderPreview> preview_folder(
         std::string_view dir_path,
         const FolderImportOptions& opts = {}) override;

@@ -1,30 +1,94 @@
 #include "ui/studio/command_palette.hpp"
 
 #include "ui/studio/studio_helpers.hpp"
+#include "ui/theme/aurry_controls.hpp"
 #include "ui/theme/aurry_icons.hpp"
 #include "ui/theme/theme_manager.hpp"
 
 #include <QEvent>
-#include <QFrame>
-#include <QGraphicsDropShadowEffect>
+#include <QFontMetrics>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QListWidgetItem>
+#include <QPainter>
+#include <QPainterPath>
+#include <QSignalBlocker>
+#include <QStyledItemDelegate>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <array>
 
 namespace aurry::ui {
 
 namespace {
 
+constexpr int kRoleFilteredIdx = Qt::UserRole;
+constexpr int kRoleTitle = Qt::UserRole + 1;
+constexpr int kRoleSubtitle = Qt::UserRole + 2;
+constexpr int kRoleShortcut = Qt::UserRole + 3;
+constexpr int kRoleIconId = Qt::UserRole + 4;
+constexpr int kRoleCategory = Qt::UserRole + 5;
+constexpr int kRoleShowCategory = Qt::UserRole + 6;
+
+const std::array<QString, 5>& scopeTabLabels() {
+    static const std::array<QString, 5> kLabels = {
+        QStringLiteral("全部"),
+        QStringLiteral("操作"),
+        QStringLiteral("数据表"),
+        QStringLiteral("工作表"),
+        QStringLiteral("步骤"),
+    };
+    return kLabels;
+}
+
+QString normalizeScopeKey(const QString& scope) {
+    const QString trimmed = scope.trimmed();
+    if (trimmed.isEmpty() || trimmed == QStringLiteral("全部")) {
+        return {};
+    }
+    return trimmed;
+}
+
+int scopeIndexForKey(const QString& scopeKey) {
+    if (scopeKey.isEmpty()) return 0;
+    const auto& labels = scopeTabLabels();
+    for (int i = 1; i < static_cast<int>(labels.size()); ++i) {
+        if (labels[static_cast<size_t>(i)] == scopeKey) return i;
+    }
+    return -1;
+}
+
+bool isTableCommand(const PaletteCommand& c) {
+    return c.category == QStringLiteral("数据表") || c.id.startsWith(QStringLiteral("rel_"));
+}
+
+bool isSheetCommand(const PaletteCommand& c) {
+    return c.category == QStringLiteral("工作表") || c.id.startsWith(QStringLiteral("sheet_"));
+}
+
+bool isStepCommand(const PaletteCommand& c) {
+    return c.category == QStringLiteral("步骤") || c.id.startsWith(QStringLiteral("step_"));
+}
+
+bool commandMatchesScope(const PaletteCommand& c, const QString& activeScope) {
+    if (activeScope.isEmpty()) return true;
+    if (activeScope == QStringLiteral("数据表")) return isTableCommand(c);
+    if (activeScope == QStringLiteral("工作表")) return isSheetCommand(c);
+    if (activeScope == QStringLiteral("步骤")) return isStepCommand(c);
+    if (activeScope == QStringLiteral("操作")) {
+        return !isTableCommand(c) && !isSheetCommand(c) && !isStepCommand(c);
+    }
+    return c.category == activeScope;
+}
+
 IconId inferCommandIcon(const PaletteCommand& c) {
     if (c.icon.has_value()) return *c.icon;
     const QString id = c.id.toLower();
-    if (id.contains(QStringLiteral("import"))) return IconId::Import;
+    if (id.contains(QStringLiteral("import"))) return IconId::LocalImport;
     if (id.contains(QStringLiteral("export"))) return IconId::Export;
     if (id.contains(QStringLiteral("open"))) return IconId::FolderOpen;
     if (id.contains(QStringLiteral("save"))) return IconId::Save;
@@ -41,93 +105,315 @@ IconId inferCommandIcon(const PaletteCommand& c) {
     return IconId::Command;
 }
 
+// 保证每条命令均具备克制、统一节奏的第二行副标题（绝不出现空行与单行碰撞）
+QString inferCommandSubtitle(const PaletteCommand& c) {
+    if (!c.subtitle.trimmed().isEmpty()) {
+        // 统一修正可能遗漏的 CJK + 数字半角空格（例如 "2步" -> "2 步"）
+        QString s = c.subtitle.trimmed();
+        if (s.endsWith(QStringLiteral("步")) && s.size() >= 2 && s[s.size() - 2].isDigit()) {
+            s.insert(s.size() - 1, QLatin1Char(' '));
+        }
+        return s;
+    }
+
+    const QString id = c.id.toLower();
+    if (id == QStringLiteral("view_analysis")) {
+        return QStringLiteral("返回非破坏性流水线网格与探索性图表画布");
+    }
+    if (id == QStringLiteral("view_sql") || id == QStringLiteral("sql")) {
+        return QStringLiteral("打开多标签 DuckDB SQL 编辑器与执行计划剖析");
+    }
+    if (id == QStringLiteral("view_diff")) {
+        return QStringLiteral("按主键逐行比对两张数据表的增删改差异");
+    }
+    if (id == QStringLiteral("toggle_catalog")) {
+        return QStringLiteral("显示或隐藏左侧数据表、外部视图与工作表目录");
+    }
+    if (id == QStringLiteral("toggle_inspector")) {
+        return QStringLiteral("显示或隐藏右侧步骤详情、编译 SQL 与列画像面板");
+    }
+    if (id == QStringLiteral("toggle_chart")) {
+        return QStringLiteral("在当前分析工作表下方展开或收起探索性图表");
+    }
+    if (id == QStringLiteral("open_ws")) {
+        return QStringLiteral("从本地磁盘加载已保存的单文件分析工程");
+    }
+    if (id == QStringLiteral("save_ws")) {
+        return QStringLiteral("将全部工作表、流水线与视图状态写入单文件工程");
+    }
+    if (id.contains(QStringLiteral("theme"))) {
+        return QStringLiteral("在浅色宣纸普鲁士蓝与深色徕卡玄岩外观间切换");
+    }
+    if (id == QStringLiteral("toggle_sep")) {
+        return QStringLiteral("开启或关闭表格数值与统计读数的千分位分隔符");
+    }
+    if (id == QStringLiteral("manage_hier")) {
+        return QStringLiteral("配置多列路径或日期年季月日下钻维度层级");
+    }
+    if (id == QStringLiteral("step_0")) {
+        return QStringLiteral("筛选显示列、调整列序或执行类型转换与文本清洗");
+    }
+    if (id == QStringLiteral("step_1")) {
+        return QStringLiteral("构建 AND / OR / NOT 条件树或粘贴批量 IN 列表");
+    }
+    if (id == QStringLiteral("step_2")) {
+        return QStringLiteral("编写派生公式、CASE WHEN 分支或可视化窗口函数");
+    }
+    if (id == QStringLiteral("step_3")) {
+        return QStringLiteral("配置 GROUP BY 分组汇总、ROLLUP 小计或透视表");
+    }
+    if (id == QStringLiteral("step_4")) {
+        return QStringLiteral("多表关联实时扇出预检或 UNION / INTERSECT 集合运算");
+    }
+    if (id == QStringLiteral("step_5")) {
+        return QStringLiteral("按键列去重、筛查重复记录或执行固定种子抽样");
+    }
+    if (id == QStringLiteral("step_6")) {
+        return QStringLiteral("配置多键排序规则以及 LIMIT / Top-N / Bottom-N 切片");
+    }
+    if (id == QStringLiteral("step_7")) {
+        return QStringLiteral("基于 _prev 编写自定义 DuckDB SQL 流水线节点");
+    }
+    if (isTableCommand(c)) {
+        return QStringLiteral("基于此数据表新建分析工作表");
+    }
+    if (isSheetCommand(c)) {
+        return QStringLiteral("切换至该分析工作表并定位当前流水线");
+    }
+    if (isStepCommand(c)) {
+        return QStringLiteral("向当前工作表追加非破坏性流水线转换步骤");
+    }
+    const QString cat = c.category.trimmed().isEmpty() ? QStringLiteral("操作") : c.category.trimmed();
+    return QStringLiteral("%1 · 按回车立即执行").arg(cat);
+}
+
+class PaletteItemDelegate final : public QStyledItemDelegate {
+public:
+    explicit PaletteItemDelegate(QObject* parent = nullptr) : QStyledItemDelegate(parent) {}
+
+    QSize sizeHint(const QStyleOptionViewItem&, const QModelIndex&) const override {
+        return QSize(0, 46);
+    }
+
+    void paint(QPainter* painter, const QStyleOptionViewItem& option,
+               const QModelIndex& index) const override {
+        const auto& tm = ThemeManager::instance();
+        const auto& p = tm.palette();
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+        painter->setRenderHint(QPainter::TextAntialiasing, true);
+
+        const bool selected = (option.state & QStyle::State_Selected) != 0;
+        const bool hovered = (option.state & QStyle::State_MouseOver) != 0;
+        const QRectF rowRect = QRectF(option.rect).adjusted(8.0, 1.0, -8.0, -1.0);
+
+        if (selected) {
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(p.bg_selection);
+            painter->drawRoundedRect(rowRect, 6.0, 6.0);
+
+            // Crisp 2px solid Prussian Ink left rail (ZERO neon glow)
+            painter->setBrush(p.accent);
+            painter->drawRoundedRect(
+                QRectF(rowRect.left() + 1.0, rowRect.top() + 8.0, 2.0, rowRect.height() - 16.0),
+                1.0, 1.0);
+        } else if (hovered) {
+            QColor wash = p.bg_hover;
+            wash.setAlpha(155);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(wash);
+            painter->drawRoundedRect(rowRect, 6.0, 6.0);
+        }
+
+        // Left: bare 15px monochrome outline glyph (ZERO 28x28 tinted icon square!)
+        const auto iconId = static_cast<IconId>(index.data(kRoleIconId).toInt());
+        const QPixmap pm =
+            renderIconPixmap(iconId, selected ? p.accent : p.text_secondary, 15, 1.55);
+        painter->drawPixmap(QPointF(rowRect.left() + 13.0, rowRect.center().y() - 7.5), pm);
+
+        // Right-to-left: crisp 11px mono shortcut + quiet 12px category label (when on "全部")
+        int rightEdge = static_cast<int>(rowRect.right()) - 12;
+        const QString shortcut = index.data(kRoleShortcut).toString();
+        if (!shortcut.isEmpty()) {
+            QFont kf = tm.monoFont(11.0, false);
+            kf.setWeight(QFont::Medium);
+            const QFontMetrics kfm(kf);
+            const int kw = std::max(26, kfm.horizontalAdvance(shortcut) + 12);
+            const QRectF kRect(rightEdge - kw, rowRect.center().y() - 10.0, kw, 20.0);
+            painter->setPen(QPen(p.border_hairline, 1.0));
+            painter->setBrush(p.bg_recessed);
+            painter->drawRoundedRect(kRect, 4.0, 4.0);
+            painter->setFont(kf);
+            painter->setPen(selected ? p.text_secondary : p.text_muted);
+            painter->drawText(kRect, Qt::AlignCenter, shortcut);
+            rightEdge = static_cast<int>(kRect.left()) - 10;
+        }
+
+        const bool showCat = index.data(kRoleShowCategory).toBool();
+        const QString category = index.data(kRoleCategory).toString();
+        if (showCat && !category.isEmpty()) {
+            const QFont cf = tm.captionFont(12);
+            const QFontMetrics cfm(cf);
+            const int cw = cfm.horizontalAdvance(category);
+            if (rightEdge - cw > static_cast<int>(rowRect.left()) + 220) {
+                painter->setFont(cf);
+                painter->setPen(p.text_muted);
+                painter->drawText(
+                    QRect(rightEdge - cw, static_cast<int>(rowRect.top()), cw + 2,
+                          static_cast<int>(rowRect.height())),
+                    Qt::AlignRight | Qt::AlignVCenter, category);
+                rightEdge -= (cw + 12);
+            }
+        }
+
+        // Center 2-Line Structured Typography: Line 1 13px Medium/DemiBold + Line 2 12px muted
+        const int textLeft = static_cast<int>(rowRect.left()) + 38;
+        const int availW = std::max(60, rightEdge - textLeft);
+
+        const QString title = index.data(kRoleTitle).toString();
+        const QString subtitle = index.data(kRoleSubtitle).toString();
+
+        const QFont tf = tm.uiFont(13, selected ? QFont::DemiBold : QFont::Medium);
+        const QFontMetrics tfm(tf);
+        painter->setFont(tf);
+        painter->setPen(p.text_primary);
+        painter->drawText(
+            QRect(textLeft, static_cast<int>(rowRect.top()) + 5, availW, 18),
+            Qt::AlignLeft | Qt::AlignVCenter,
+            tfm.elidedText(title, Qt::ElideRight, availW));
+
+        const QFont sf = tm.captionFont(12);
+        const QFontMetrics sfm(sf);
+        painter->setFont(sf);
+        painter->setPen(p.text_muted);
+        painter->drawText(
+            QRect(textLeft, static_cast<int>(rowRect.top()) + 23, availW, 16),
+            Qt::AlignLeft | Qt::AlignVCenter,
+            sfm.elidedText(subtitle, Qt::ElideRight, availW));
+
+        painter->restore();
+    }
+};
+
 } // namespace
 
-CommandPalette::CommandPalette(QWidget* parent) : QDialog(parent) {
+CommandPalette::CommandPalette(QWidget* parent)
+    : AurryDialogSheet(parent, /*dismissOnOutsideClick=*/true) {
     setWindowTitle(QStringLiteral("命令面板"));
-    setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
-    setAttribute(Qt::WA_TranslucentBackground, true);
+    setObjectName(QStringLiteral("aurryCommandPalette"));
     setModal(true);
-    setFixedWidth(680);
-    setMinimumHeight(440);
-    setMaximumHeight(540);
+    setTopOffsetRatio(0.14);
 
-    // 外边距为柔和弥散投影预留渲染空间
+    // 620px Heavy-Stock Floating Sheet + 14px shadow gutter on each side = 648px
+    // Exact height: 28 gutter + 50 search + 32 scope + 8 list padding + 7 * 46 rows + 30 footer = 470px (zero sliced bottom row!)
+    setFixedWidth(648);
+    setMinimumHeight(470);
+    setMaximumHeight(470);
+    resize(648, 470);
+
     auto* outer = new QVBoxLayout(this);
-    outer->setContentsMargins(18, 16, 18, 22);
+    outer->setContentsMargins(14, 14, 14, 14);
+    outer->setSpacing(0);
 
-    auto* frame = new QFrame(this);
-    frame->setObjectName(QStringLiteral("paletteFrame"));
-    auto* shadow = new QGraphicsDropShadowEffect(frame);
-    shadow->setBlurRadius(36);
-    shadow->setOffset(0, 12);
-    shadow->setColor(QColor(0, 0, 0, 72));
-    frame->setGraphicsEffect(shadow);
-
-    auto* lay = new QVBoxLayout(frame);
-    lay->setContentsMargins(0, 0, 0, 0);
-    lay->setSpacing(0);
-
-    // 48px 大搜索栏（左侧矢量放大镜 + 无框大字输入框 + Esc 键帽）
-    auto* searchBar = new QWidget(frame);
-    searchBar->setObjectName(QStringLiteral("paletteSearchBar"));
-    searchBar->setFixedHeight(50);
-    auto* topRow = new QHBoxLayout(searchBar);
-    topRow->setContentsMargins(16, 0, 14, 0);
+    // 50px Search Bar (16px monochrome Search + 15px crisp borderless input + 11px mono ESC)
+    searchBar_ = new QWidget(this);
+    searchBar_->setObjectName(QStringLiteral("paletteSearchBar"));
+    searchBar_->setFixedHeight(50);
+    auto* topRow = new QHBoxLayout(searchBar_);
+    topRow->setContentsMargins(18, 0, 14, 0);
     topRow->setSpacing(10);
 
-    searchIcon_ = new QLabel(searchBar);
-    searchIcon_->setFixedSize(18, 18);
+    searchIcon_ = new QLabel(searchBar_);
+    searchIcon_->setFixedSize(16, 16);
     searchIcon_->setAlignment(Qt::AlignCenter);
 
-    searchEdit_ = new QLineEdit(searchBar);
+    searchEdit_ = new QLineEdit(searchBar_);
     searchEdit_->setObjectName(QStringLiteral("paletteSearch"));
-    searchEdit_->setPlaceholderText(
-        QStringLiteral("搜索命令、数据表、分析工作表、步骤或视图模式…"));
+    searchEdit_->setFont(ThemeManager::instance().uiFont(15));
+    searchEdit_->setPlaceholderText(QStringLiteral("搜索命令、数据表、分析工作表或步骤…"));
     searchEdit_->setFrame(false);
     searchEdit_->installEventFilter(this);
 
-    auto* escKbd = new QLabel(QStringLiteral("ESC"), searchBar);
-    escKbd->setObjectName(QStringLiteral("paletteKbd"));
+    escKbd_ = new QLabel(QStringLiteral("ESC"), searchBar_);
+    escKbd_->setObjectName(QStringLiteral("paletteKbd"));
+    escKbd_->setFixedHeight(20);
+    escKbd_->setAlignment(Qt::AlignCenter);
+    escKbd_->setFont(ThemeManager::instance().monoFont(11.0, false));
 
     topRow->addWidget(searchIcon_);
     topRow->addWidget(searchEdit_, 1);
-    topRow->addWidget(escKbd);
-    lay->addWidget(searchBar);
+    topRow->addWidget(escKbd_, 0, Qt::AlignVCenter);
+    outer->addWidget(searchBar_);
 
-    listWidget_ = new QListWidget(frame);
+    // 32px Hairline-Underlined Scope Tabs (全部 | 操作 | 数据表 | 工作表 | 步骤)
+    scopeWrap_ = new QWidget(this);
+    scopeWrap_->setObjectName(QStringLiteral("paletteScopeWrap"));
+    scopeWrap_->setFixedHeight(32);
+    auto* scopeLay = new QHBoxLayout(scopeWrap_);
+    scopeLay->setContentsMargins(1, 0, 1, 0);
+    scopeLay->setSpacing(0);
+
+    scopeBar_ = new AurryTabBar(AurryTabBar::Variant::Underline, scopeWrap_);
+    scopeBar_->setFixedHeight(32);
+    {
+        std::vector<AurryTabBar::TabItem> tabs;
+        tabs.reserve(scopeTabLabels().size());
+        for (const QString& lbl : scopeTabLabels()) {
+            tabs.push_back({lbl, QString(), false});
+        }
+        scopeBar_->setTabs(tabs);
+    }
+    scopeLay->addWidget(scopeBar_, 1);
+    outer->addWidget(scopeWrap_);
+
+    listWidget_ = new QListWidget(this);
     listWidget_->setObjectName(QStringLiteral("paletteList"));
     listWidget_->setFrameShape(QFrame::NoFrame);
-    listWidget_->setUniformItemSizes(false);
+    listWidget_->setUniformItemSizes(true);
+    listWidget_->setMouseTracking(true);
     listWidget_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     listWidget_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    listWidget_->setItemDelegate(new PaletteItemDelegate(listWidget_));
     listWidget_->installEventFilter(this);
-    lay->addWidget(listWidget_, 1);
+    outer->addWidget(listWidget_, 1);
 
-    auto* footer = new QWidget(frame);
-    footer->setObjectName(QStringLiteral("paletteFooter"));
-    footer->setFixedHeight(32);
-    auto* fLay = new QHBoxLayout(footer);
-    fLay->setContentsMargins(16, 0, 16, 0);
-    hintLabel_ = new QLabel(QStringLiteral("↑/↓ 选择 · ⏎ 执行 · Esc 关闭"), footer);
+    // 30px Quiet Footer (12px text_muted: count left + plain typographic hints right)
+    footer_ = new QWidget(this);
+    footer_->setObjectName(QStringLiteral("paletteFooter"));
+    footer_->setFixedHeight(30);
+    auto* fLay = new QHBoxLayout(footer_);
+    fLay->setContentsMargins(18, 0, 18, 0);
+    fLay->setSpacing(12);
+
+    countLabel_ = new QLabel(QStringLiteral("共 0 项"), footer_);
+    countLabel_->setObjectName(QStringLiteral("paletteCount"));
+    countLabel_->setFont(ThemeManager::instance().captionFont(12));
+
+    hintLabel_ = new QLabel(
+        QStringLiteral("↑↓ 选择  ·  Tab 分类  ·  ⏎ 执行  ·  ESC 关闭"), footer_);
     hintLabel_->setObjectName(QStringLiteral("paletteHint"));
-    fLay->addWidget(hintLabel_);
+    hintLabel_->setFont(ThemeManager::instance().captionFont(12));
+
+    fLay->addWidget(countLabel_);
     fLay->addStretch(1);
-    auto* brandHint = new QLabel(QStringLiteral("Aurry 快速命令"), footer);
-    brandHint->setObjectName(QStringLiteral("paletteHint"));
-    fLay->addWidget(brandHint);
-    lay->addWidget(footer);
+    fLay->addWidget(hintLabel_);
+    outer->addWidget(footer_);
 
-    outer->addWidget(frame);
-
+    connect(scopeBar_, &AurryTabBar::currentChanged, this, [this](int idx) {
+        const auto& labels = scopeTabLabels();
+        if (idx >= 0 && idx < static_cast<int>(labels.size())) {
+            activeScope_ = (idx == 0) ? QString() : labels[static_cast<size_t>(idx)];
+            rebuildList(searchEdit_->text());
+        }
+    });
     connect(searchEdit_, &QLineEdit::textChanged, this, &CommandPalette::rebuildList);
     connect(listWidget_, &QListWidget::itemActivated, this, [this](QListWidgetItem* item) {
         if (!item) return;
-        triggerIndex(listWidget_->row(item));
+        triggerIndex(item->data(kRoleFilteredIdx).toInt());
     });
     connect(listWidget_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
         if (!item) return;
-        triggerIndex(listWidget_->row(item));
+        triggerIndex(item->data(kRoleFilteredIdx).toInt());
     });
     connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
             [this](ThemeMode) { applyTheme(); });
@@ -135,21 +421,63 @@ CommandPalette::CommandPalette(QWidget* parent) : QDialog(parent) {
     applyTheme();
 }
 
+CommandPalette::~CommandPalette() = default;
+
+void CommandPalette::paintEvent(QPaintEvent* event) {
+    AurryDialogSheet::paintEvent(event);
+
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    const QRectF cardRect = QRectF(rect()).adjusted(14.0, 14.0, -14.0, -14.0);
+
+    // Subtle bg_subtle rounded bottom strip for the 30px quiet footer inside cardRect
+    const auto& pal = ThemeManager::instance().palette();
+    const QRectF footRect(cardRect.left() + 1.0, cardRect.bottom() - 30.0,
+                          std::max(0.0, cardRect.width() - 2.0), 29.0);
+    if (footRect.width() > 4.0 && footRect.height() > 4.0) {
+        constexpr qreal kBr = 9.0;
+        QPainterPath fp;
+        fp.moveTo(footRect.left(), footRect.top());
+        fp.lineTo(footRect.right(), footRect.top());
+        fp.lineTo(footRect.right(), footRect.bottom() - kBr);
+        fp.quadTo(footRect.bottomRight(), QPointF(footRect.right() - kBr, footRect.bottom()));
+        fp.lineTo(footRect.left() + kBr, footRect.bottom());
+        fp.quadTo(footRect.bottomLeft(), QPointF(footRect.left(), footRect.bottom() - kBr));
+        fp.closeSubpath();
+
+        p.setPen(Qt::NoPen);
+        p.setBrush(pal.bg_subtle);
+        p.drawPath(fp);
+
+        p.setPen(QPen(pal.border_hairline, 1.0));
+        p.drawLine(QPointF(footRect.left(), footRect.top() + 0.5),
+                   QPointF(footRect.right(), footRect.top() + 0.5));
+    }
+}
+
 void CommandPalette::setCommands(std::vector<PaletteCommand> commands) {
     commands_ = std::move(commands);
     rebuildList(searchEdit_->text());
 }
 
-void CommandPalette::positionOverParent() {
-    if (parentWidget()) {
-        const QPoint topLeft = parentWidget()->mapToGlobal(QPoint(0, 0));
-        const int x = topLeft.x() + (parentWidget()->width() - width()) / 2;
-        const int y = topLeft.y() + std::max(58, parentWidget()->height() / 7);
-        move(x, y);
+void CommandPalette::setScopeFilter(const QString& scope) {
+    const QString norm = normalizeScopeKey(scope);
+    activeScope_ = norm;
+    const int idx = scopeIndexForKey(norm);
+    if (scopeBar_ && idx >= 0) {
+        QSignalBlocker block(scopeBar_);
+        scopeBar_->setCurrentIndex(idx, false);
     }
+    rebuildList(searchEdit_->text());
+}
+
+QString CommandPalette::activeScopeFilter() const {
+    return activeScope_;
 }
 
 void CommandPalette::openPalette() {
+    setScopeFilter({});
     searchEdit_->clear();
     rebuildList({});
     positionOverParent();
@@ -186,6 +514,25 @@ bool CommandPalette::triggerIndex(int row) {
     return true;
 }
 
+void CommandPalette::moveSelection(int delta) {
+    const int n = listWidget_->count();
+    if (n == 0) return;
+    int cur = listWidget_->currentRow();
+    if (cur < 0) {
+        listWidget_->setCurrentRow(delta > 0 ? 0 : n - 1);
+        return;
+    }
+    cur = std::clamp(cur + delta, 0, n - 1);
+    listWidget_->setCurrentRow(cur);
+}
+
+void CommandPalette::cycleScope(int delta) {
+    if (!scopeBar_ || scopeBar_->count() <= 0) return;
+    const int n = scopeBar_->count();
+    const int next = (scopeBar_->currentIndex() + delta + n) % n;
+    scopeBar_->setCurrentIndex(next, true);
+}
+
 bool CommandPalette::eventFilter(QObject* watched, QEvent* event) {
     if (event->type() == QEvent::KeyPress) {
         auto* ke = static_cast<QKeyEvent*>(event);
@@ -193,25 +540,35 @@ bool CommandPalette::eventFilter(QObject* watched, QEvent* event) {
             reject();
             return true;
         }
+        if (ke->key() == Qt::Key_Tab) {
+            cycleScope((ke->modifiers() & Qt::ShiftModifier) ? -1 : +1);
+            return true;
+        }
+        if (ke->key() == Qt::Key_Backtab) {
+            cycleScope(-1);
+            return true;
+        }
         if (watched == searchEdit_) {
             if (ke->key() == Qt::Key_Down) {
-                int next = std::min(listWidget_->count() - 1, listWidget_->currentRow() + 1);
-                if (next >= 0) listWidget_->setCurrentRow(next);
+                moveSelection(+1);
                 return true;
             }
             if (ke->key() == Qt::Key_Up) {
-                int prev = std::max(0, listWidget_->currentRow() - 1);
-                if (listWidget_->count() > 0) listWidget_->setCurrentRow(prev);
+                moveSelection(-1);
                 return true;
             }
             if (ke->key() == Qt::Key_Return || ke->key() == Qt::Key_Enter) {
-                int cur = listWidget_->currentRow();
-                if (cur < 0 && listWidget_->count() > 0) cur = 0;
-                return triggerIndex(cur);
+                if (auto* it = listWidget_->currentItem()) {
+                    return triggerIndex(it->data(kRoleFilteredIdx).toInt());
+                }
+                if (!filteredIndices_.empty()) {
+                    return triggerIndex(0);
+                }
+                return true;
             }
         }
     }
-    return QDialog::eventFilter(watched, event);
+    return AurryDialogSheet::eventFilter(watched, event);
 }
 
 void CommandPalette::rebuildList(const QString& query) {
@@ -222,10 +579,13 @@ void CommandPalette::rebuildList(const QString& query) {
     std::vector<Scored> scored;
     scored.reserve(commands_.size());
 
+    const bool hasQuery = !query.trimmed().isEmpty();
     for (size_t i = 0; i < commands_.size(); ++i) {
         const auto& c = commands_[i];
+        if (!commandMatchesScope(c, activeScope_)) continue;
+        const QString sub = inferCommandSubtitle(c);
         const QString hay =
-            c.title + QLatin1Char(' ') + c.category + QLatin1Char(' ') + c.subtitle +
+            c.title + QLatin1Char(' ') + c.category + QLatin1Char(' ') + sub +
             QLatin1Char(' ') + c.keywords;
         int s = studio::fuzzyScore(query, hay);
         if (s >= 0) {
@@ -234,117 +594,67 @@ void CommandPalette::rebuildList(const QString& query) {
             scored.push_back({i, s});
         }
     }
-    std::stable_sort(scored.begin(), scored.end(),
-                     [](const Scored& a, const Scored& b) { return a.score > b.score; });
+    if (hasQuery) {
+        std::stable_sort(scored.begin(), scored.end(),
+                         [](const Scored& a, const Scored& b) { return a.score > b.score; });
+    }
 
     listWidget_->clear();
     filteredIndices_.clear();
-    const auto& p = ThemeManager::instance().palette();
-    const bool dark = (ThemeManager::instance().mode() == ThemeMode::Dark);
-    const QString kbdBg = dark ? QStringLiteral("#222836") : QStringLiteral("#F3F4F7");
-    const QString kbdBorder = dark ? QStringLiteral("#323A4D") : QStringLiteral("#DDE0E8");
 
+    const bool showCategory = activeScope_.isEmpty();
     for (const auto& sc : scored) {
+        const int fIdx = static_cast<int>(filteredIndices_.size());
         filteredIndices_.push_back(sc.idx);
         const auto& c = commands_[sc.idx];
 
         auto* item = new QListWidgetItem(listWidget_);
-        item->setSizeHint(QSize(0, c.subtitle.isEmpty() ? 40 : 48));
-
-        auto* rowWidget = new QWidget(listWidget_);
-        rowWidget->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-        auto* rowLay = new QHBoxLayout(rowWidget);
-        rowLay->setContentsMargins(12, 4, 12, 4);
-        rowLay->setSpacing(10);
-
-        auto* iconLbl = new QLabel(rowWidget);
-        iconLbl->setFixedSize(26, 26);
-        iconLbl->setAlignment(Qt::AlignCenter);
-        iconLbl->setPixmap(renderIconPixmap(inferCommandIcon(c), p.text_secondary, 15, 1.55));
-        iconLbl->setStyleSheet(
-            QStringLiteral("background:%1; border-radius:6px;").arg(p.bg_subtle.name()));
-
-        auto* textCol = new QVBoxLayout();
-        textCol->setContentsMargins(0, 0, 0, 0);
-        textCol->setSpacing(1);
-        auto* titleLbl = new QLabel(c.title, rowWidget);
-        titleLbl->setStyleSheet(
-            QStringLiteral("color:%1; font-size:13px; font-weight:500; background:transparent;")
-                .arg(p.text_primary.name()));
-        textCol->addWidget(titleLbl);
-        if (!c.subtitle.isEmpty()) {
-            auto* subLbl = new QLabel(c.subtitle, rowWidget);
-            subLbl->setStyleSheet(
-                QStringLiteral("color:%1; font-size:11px; background:transparent;")
-                    .arg(p.text_muted.name()));
-            textCol->addWidget(subLbl);
-        }
-
-        auto* catLbl = new QLabel(c.category, rowWidget);
-        catLbl->setStyleSheet(
-            QStringLiteral("color:%1; font-size:11px; font-weight:500; background:transparent;")
-                .arg(p.text_muted.name()));
-
-        rowLay->addWidget(iconLbl);
-        rowLay->addLayout(textCol, 1);
-        rowLay->addWidget(catLbl);
-
-        if (!c.shortcutHint.isEmpty()) {
-            auto* kbd = new QLabel(c.shortcutHint, rowWidget);
-            kbd->setStyleSheet(
-                QStringLiteral("background:%1; color:%2; border:1px solid %3; border-radius:5px; "
-                               "padding:2px 7px; font-size:11px; font-weight:600;")
-                    .arg(kbdBg, p.text_secondary.name(), kbdBorder));
-            rowLay->addWidget(kbd);
-        }
-
+        item->setData(kRoleFilteredIdx, fIdx);
+        item->setData(kRoleTitle, c.title);
+        item->setData(kRoleSubtitle, inferCommandSubtitle(c));
+        item->setData(kRoleShortcut, c.shortcutHint);
+        item->setData(kRoleCategory, c.category);
+        item->setData(kRoleShowCategory, showCategory);
+        item->setData(kRoleIconId, static_cast<int>(inferCommandIcon(c)));
         listWidget_->addItem(item);
-        listWidget_->setItemWidget(item, rowWidget);
     }
 
     if (listWidget_->count() > 0) {
         listWidget_->setCurrentRow(0);
     }
-    hintLabel_->setText(
-        QStringLiteral("共 %1 项匹配 · ↑/↓ 选择 · ⏎ 执行 · Esc 关闭")
-            .arg(filteredIndices_.size()));
+
+    if (activeScope_.isEmpty()) {
+        countLabel_->setText(QStringLiteral("共 %1 项").arg(filteredIndices_.size()));
+    } else {
+        countLabel_->setText(
+            QStringLiteral("%1 · 共 %2 项").arg(activeScope_).arg(filteredIndices_.size()));
+    }
 }
 
 void CommandPalette::applyTheme() {
     const auto& p = ThemeManager::instance().palette();
-    const bool dark = (ThemeManager::instance().mode() == ThemeMode::Dark);
-    const QString kbdBg = dark ? QStringLiteral("#222836") : QStringLiteral("#F3F4F7");
-    const QString kbdBorder = dark ? QStringLiteral("#323A4D") : QStringLiteral("#DDE0E8");
 
     if (searchIcon_) {
-        searchIcon_->setPixmap(renderIconPixmap(IconId::Search, p.text_muted, 17, 1.65));
+        searchIcon_->setPixmap(renderIconPixmap(IconId::Search, p.text_muted, 16, 1.55));
     }
 
     QString qss = QStringLiteral(R"(
-QFrame#paletteFrame { background:%BG_SURFACE%; border:1px solid %BORDER_STRONG%; border-radius:12px; }
-QWidget#paletteSearchBar { background:transparent; border-bottom:1px solid %BORDER_HAIRLINE%; }
-QLineEdit#paletteSearch { background:transparent; color:%TEXT_PRIMARY%; border:none; padding:4px 2px; font-size:15px; font-weight:400; }
-QLabel#paletteKbd { background:%KBD_BG%; color:%TEXT_SECONDARY%; border:1px solid %KBD_BORDER%; border-radius:5px; padding:2px 6px; font-size:10px; font-weight:600; }
-QListWidget#paletteList { background:transparent; border:none; outline:none; padding:6px 8px; }
-QListWidget#paletteList::item { border-radius:7px; margin:1px 0px; }
-QListWidget#paletteList::item:selected { background:%ACCENT_SUBTLE%; }
-QListWidget#paletteList::item:hover { background:%BG_HOVER%; }
-QWidget#paletteFooter { background:%BG_CANVAS%; border-top:1px solid %BORDER_HAIRLINE%; border-bottom-left-radius:12px; border-bottom-right-radius:12px; }
-QLabel#paletteHint { color:%TEXT_MUTED%; font-size:11px; background:transparent; }
+QDialog#aurryCommandPalette { background: transparent; border: none; }
+QWidget#paletteSearchBar { background: transparent; border-bottom: 1px solid %BORDER_HAIRLINE%; }
+QWidget#paletteScopeWrap { background: transparent; }
+QLineEdit#paletteSearch { background: transparent; color: %TEXT_PRIMARY%; border: none; padding: 2px 0px; font-size: 15px; font-weight: 400; }
+QLabel#paletteKbd { background: %BG_RECESSED%; color: %TEXT_MUTED%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 4px; padding: 0px 6px; font-size: 11px; font-weight: 500; }
+QListWidget#paletteList { background: transparent; border: none; outline: none; padding: 4px 0px; }
+QWidget#paletteFooter { background: transparent; }
+QLabel#paletteCount, QLabel#paletteHint { color: %TEXT_MUTED%; font-size: 12px; background: transparent; }
 )");
-    qss.replace(QStringLiteral("%BG_SURFACE%"), p.bg_surface.name());
-    qss.replace(QStringLiteral("%BORDER_STRONG%"), p.border_strong.name());
     qss.replace(QStringLiteral("%BORDER_HAIRLINE%"), p.border_hairline.name());
     qss.replace(QStringLiteral("%TEXT_PRIMARY%"), p.text_primary.name());
-    qss.replace(QStringLiteral("%KBD_BG%"), kbdBg);
-    qss.replace(QStringLiteral("%TEXT_SECONDARY%"), p.text_secondary.name());
-    qss.replace(QStringLiteral("%KBD_BORDER%"), kbdBorder);
-    qss.replace(QStringLiteral("%ACCENT_SUBTLE%"), p.accent_subtle.name());
-    qss.replace(QStringLiteral("%BG_HOVER%"), p.bg_hover.name());
-    qss.replace(QStringLiteral("%BG_CANVAS%"), p.bg_canvas.name());
     qss.replace(QStringLiteral("%TEXT_MUTED%"), p.text_muted.name());
+    qss.replace(QStringLiteral("%BG_RECESSED%"), p.bg_recessed.name());
     setStyleSheet(qss);
-    rebuildList(searchEdit_->text());
+    update();
+    if (listWidget_) listWidget_->viewport()->update();
 }
 
 } // namespace aurry::ui

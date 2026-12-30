@@ -2,6 +2,8 @@
 #include "ingest/ingest_factory.hpp"
 #include "pipeline/pipeline_factory.hpp"
 #include "ui/studio/main_window.hpp"
+#include "ui/studio/studio_helpers.hpp"
+#include "ui/theme/embedded_resources.hpp"
 #include "ui/theme/theme_manager.hpp"
 
 #include <QApplication>
@@ -18,19 +20,25 @@ int main(int argc, char* argv[]) {
 
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("Aurry"));
-    app.setApplicationDisplayName(QStringLiteral("Aurry — 通用数据分析工作台"));
+    app.setApplicationDisplayName(QStringLiteral("Aurry — 本地关系数据工作室"));
     app.setOrganizationName(QStringLiteral("Aurry"));
 
-    QTranslator qtTranslator;
-    if (qtTranslator.load(QStringLiteral("qtbase_zh_CN"),
-                          QLibraryInfo::path(QLibraryInfo::TranslationsPath))) {
-        app.installTranslator(&qtTranslator);
+    // Register embedded Inter + IBM Plex Sans SC + JetBrains Mono and :/aurry/i18n/qtbase_zh_CN.qm
+    (void)aurry::ui::initializeEmbeddedResources();
+
+    QTranslator qtFallbackTranslator;
+    if (!aurry::ui::hasEmbeddedChineseTranslation()) {
+        if (qtFallbackTranslator.load(QStringLiteral("qtbase_zh_CN"),
+                                      QLibraryInfo::path(QLibraryInfo::TranslationsPath))) {
+            app.installTranslator(&qtFallbackTranslator);
+        }
     }
 
     auto& theme = aurry::ui::ThemeManager::instance();
     theme.setMode(aurry::ui::ThemeMode::Light);
-    app.setFont(theme.uiFont(13));
-    app.setStyleSheet(theme.buildStylesheet());
+    theme.applyToApplication(&app);
+    app.setStyleSheet(theme.buildStylesheet() + QLatin1Char('\n') +
+                      aurry::ui::studio::buildStudioChromeQss());
 
     auto engine = aurry::create_duckdb_engine();
     (void)engine->open_scratch();

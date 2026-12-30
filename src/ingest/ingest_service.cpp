@@ -506,6 +506,230 @@ Result<void> check_target_conflict(IQueryEngine* engine, std::string_view target
     return Result<void>::ok();
 }
 
+[[nodiscard]] bool has_utf8_bom_prefix(std::string_view text) noexcept {
+    return text.size() >= 3 &&
+           static_cast<uint8_t>(text[0]) == 0xEF &&
+           static_cast<uint8_t>(text[1]) == 0xBB &&
+           static_cast<uint8_t>(text[2]) == 0xBF;
+}
+
+[[nodiscard]] bool is_blank_utf8_text(std::string_view text) noexcept {
+    if (has_utf8_bom_prefix(text)) {
+        text.remove_prefix(3);
+    }
+    for (unsigned char c : text) {
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] Result<TempFileGuard> write_inline_text_to_temp_file(IQueryEngine* engine,
+                                                                   std::string_view text) {
+    auto tmp_dir = resolve_temp_dir(engine);
+    TempFileGuard guard(tmp_dir / (generate_id("aurry_clip") + ".csv"));
+    std::ofstream out(guard.path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return Error::make(ErrorCode::IoError, "无法创建剪贴板临时文件", guard.path.string());
+    }
+    if (!text.empty()) {
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    }
+    out.flush();
+    if (!out) {
+        return Error::make(ErrorCode::IoError, "写入剪贴板临时文件失败", guard.path.string());
+    }
+    return guard;
+}
+
+[[nodiscard]] Result<std::vector<std::string>> resolve_selected_names(
+    const std::vector<std::string>& available,
+    const std::vector<std::string>& requested,
+    std::string_view not_found_msg) {
+    if (requested.empty()) {
+        return available;
+    }
+    std::unordered_set<std::string> avail_set(available.begin(), available.end());
+    std::unordered_set<std::string> seen;
+    std::vector<std::string> selected;
+    selected.reserve(requested.size());
+    for (const auto& name : requested) {
+        if (!avail_set.contains(name)) {
+            return Error::make(ErrorCode::NotFound, std::string(not_found_msg), name);
+        }
+        if (seen.insert(name).second) {
+            selected.push_back(name);
+        }
+    }
+    return selected;
+}
+
+[[nodiscard]] Result<std::vector<std::string>> resolve_batch_target_names(
+    std::string_view prefix, const std::vector<std::string>& sub_names) {
+    if (!prefix.empty() && prefix.rfind("_aurry_", 0) == 0) {
+        return Error::make(ErrorCode::InvalidArgument, "目标名称不能使用内部保留前缀 _aurry_");
+    }
+    std::string clean_prefix(prefix);
+    while (clean_prefix.size() > 1 && clean_prefix.back() == '_') {
+        clean_prefix.pop_back();
+    }
+
+    std::vector<std::string> resolved;
+    resolved.reserve(sub_names.size());
+    std::unordered_set<std::string> used_lower;
+
+    for (const auto& sub : sub_names) {
+        std::string raw = clean_prefix.empty() ? sub : (clean_prefix + "_" + sub);
+        std::string base = sanitize_table_name(raw);
+        std::string candidate = base;
+        int suffix = 2;
+        while (!used_lower.insert(to_lower_ascii(candidate)).second) {
+            candidate = base + "_" + std::to_string(suffix++);
+        }
+        resolved.push_back(std::move(candidate));
+    }
+    return resolved;
+}
+
+void drop_tables_quietly(IQueryEngine* engine, const std::vector<std::string>& tables) {
+    if (engine == nullptr) return;
+    for (const auto& t : tables) {
+        (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(t));
+    }
+}
+
+struct SqliteStreamStats {
+    int64_t row_count = 0;
+    int32_t column_count = 0;
+    std::vector<std::string> protected_id_columns;
+};
+
+Result<SqliteStreamStats> stream_sqlite_table_to_duckdb(
+    IQueryEngine* engine,
+    sqlite3* db,
+    std::string_view src_table,
+    std::string_view dest_table,
+    bool replace_if_exists,
+    bool protect_long_ids,
+    ProgressCallback on_progress) {
+    AURRY_TRY(insp, inspect_sqlite_table(db, src_table, 200, protect_long_ids));
+    if (insp.columns.empty()) {
+        return Error::make(ErrorCode::FormatError, "SQLite 源表不包含任何列", std::string(src_table));
+    }
+
+    int64_t total_rows = -1;
+    {
+        std::string cnt_sql = "SELECT COUNT(*) FROM " + quote_ident(src_table);
+        SqliteStmtGuard csg;
+        if (sqlite3_prepare_v2(db, cnt_sql.c_str(), -1, &csg.stmt, nullptr) == SQLITE_OK &&
+            sqlite3_step(csg.stmt) == SQLITE_ROW) {
+            total_rows = sqlite3_column_int64(csg.stmt, 0);
+        }
+    }
+
+    AURRY_TRY(appender, engine->create_appender(dest_table, insp.columns, replace_if_exists));
+
+    std::string sel_sql = "SELECT * FROM " + quote_ident(src_table);
+    SqliteStmtGuard sg;
+    if (sqlite3_prepare_v2(db, sel_sql.c_str(), -1, &sg.stmt, nullptr) != SQLITE_OK) {
+        appender.reset();
+        (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
+        return Error::make(ErrorCode::SqlError, "准备 SQLite 流式读取语句失败",
+                           sqlite3_errmsg(db));
+    }
+
+    int64_t streamed = 0;
+    const int n_cols = static_cast<int>(insp.columns.size());
+    while (true) {
+        int rc = sqlite3_step(sg.stmt);
+        if (rc == SQLITE_DONE) break;
+        if (rc != SQLITE_ROW) {
+            appender.reset();
+            (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
+            return Error::make(ErrorCode::SqlError, "流式读取 SQLite 行数据失败",
+                               sqlite3_errmsg(db));
+        }
+
+        auto br = appender->begin_row();
+        if (!br) {
+            appender.reset();
+            (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
+            return br.error();
+        }
+
+        for (int c = 0; c < n_cols; ++c) {
+            const int stype = sqlite3_column_type(sg.stmt, c);
+            Result<void> ar = Result<void>::ok();
+            if (stype == SQLITE_NULL) {
+                ar = appender->append_null();
+            } else {
+                const auto cat = insp.columns[static_cast<size_t>(c)].category;
+                switch (cat) {
+                    case LogicalCategory::Integer:
+                        ar = appender->append_int64(sqlite3_column_int64(sg.stmt, c));
+                        break;
+                    case LogicalCategory::Float:
+                        ar = appender->append_double(sqlite3_column_double(sg.stmt, c));
+                        break;
+                    case LogicalCategory::Boolean:
+                        ar = appender->append_bool(sqlite3_column_int64(sg.stmt, c) != 0);
+                        break;
+                    default: {
+                        if (stype == SQLITE_BLOB) {
+                            int bytes = sqlite3_column_bytes(sg.stmt, c);
+                            ar = appender->append_varchar("<BLOB " + std::to_string(bytes) + "B>");
+                        } else {
+                            const unsigned char* txt = sqlite3_column_text(sg.stmt, c);
+                            int bytes = sqlite3_column_bytes(sg.stmt, c);
+                            std::string_view sv(
+                                txt ? reinterpret_cast<const char*>(txt) : "",
+                                bytes > 0 ? static_cast<size_t>(bytes) : 0);
+                            ar = appender->append_varchar(sv);
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!ar) {
+                appender.reset();
+                (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
+                return ar.error();
+            }
+        }
+
+        auto er = appender->end_row();
+        if (!er) {
+            appender.reset();
+            (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
+            return er.error();
+        }
+
+        ++streamed;
+        if (on_progress && (streamed % 2048 == 0)) {
+            double p = (total_rows > 0)
+                           ? std::min(0.99, static_cast<double>(streamed) /
+                                                static_cast<double>(total_rows))
+                           : -1.0;
+            if (!on_progress(p, "正在流式导入 SQLite 数据表...")) {
+                appender.reset();
+                (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
+                return Error::make(ErrorCode::Cancelled, "用户已取消 SQLite 导入");
+            }
+        }
+    }
+
+    auto fin = appender->finish();
+    appender.reset();
+    if (!fin) {
+        (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
+        return fin.error();
+    }
+
+    return SqliteStreamStats{*fin, static_cast<int32_t>(insp.columns.size()),
+                             std::move(insp.protected_id_columns)};
+}
+
 } // namespace
 
 IngestService::IngestService(IQueryEngine* engine)
@@ -708,11 +932,43 @@ Result<ImportPreview> IngestService::preview_file(
         case SourceFormat::FolderBatch:
             return Error::make(ErrorCode::InvalidArgument, "该路径为目录，请调用文件夹批量预览接口");
 
+        case SourceFormat::ClipboardText:
+            return Error::make(ErrorCode::InvalidArgument, "剪贴板文本请调用文本预览接口");
+
         case SourceFormat::Auto:
             break;
     }
 
     return Error::make(ErrorCode::FormatError, "无法识别该源数据文件格式", std::string(path));
+}
+
+Result<ImportPreview> IngestService::preview_text(
+    std::string_view text,
+    const CsvImportOptions& hint,
+    int32_t max_sample_rows) {
+    if (is_blank_utf8_text(text)) {
+        return Error::make(ErrorCode::InvalidArgument, "剪贴板文本为空，请先粘贴表格数据");
+    }
+
+    AURRY_TRY(tmp_file, write_inline_text_to_temp_file(engine_, text));
+
+    CsvImportOptions effective_hint = hint;
+    effective_hint.encoding =
+        has_utf8_bom_prefix(text) ? FileEncoding::Utf8Bom : FileEncoding::Utf8;
+
+    AURRY_TRY(sniff, CsvSniffer::sniff_file(tmp_file.path.string(), effective_hint,
+                                            max_sample_rows));
+
+    ImportPreview preview;
+    preview.detected_format = SourceFormat::ClipboardText;
+    preview.detected_encoding = sniff.detected_encoding;
+    preview.detected_delimiter = sniff.delimiter;
+    preview.suggested_skip_rows = sniff.skip_rows;
+    preview.protected_id_columns = std::move(sniff.protected_id_columns);
+    preview.columns = std::move(sniff.columns);
+    preview.sample_rows = std::move(sniff.sample_rows);
+    preview.supports_external_view = false;
+    return preview;
 }
 
 Result<FolderPreview> IngestService::preview_folder(std::string_view dir_path,
@@ -782,6 +1038,37 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
     if (engine_ == nullptr) {
         return Error::make(ErrorCode::InternalError, "查询引擎未初始化，无法导入数据");
     }
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    // 剪贴板内联文本模式：无需磁盘源路径，通过 RAII 临时文件直接复用 CSV 托管入库链路
+    const bool is_clipboard =
+        (req.format == SourceFormat::ClipboardText) ||
+        (req.format == SourceFormat::Auto && req.path.empty() && !req.inline_text.empty());
+    if (is_clipboard) {
+        if (req.mode == ImportMode::ExternalView) {
+            return Error::make(ErrorCode::InvalidArgument,
+                               "剪贴板粘贴数据不支持外部零拷贝视图，请使用托管入库模式");
+        }
+        if (is_blank_utf8_text(req.inline_text)) {
+            return Error::make(ErrorCode::InvalidArgument, "剪贴板文本为空，请先粘贴表格数据");
+        }
+        std::string target_name =
+            req.target_name.empty() ? std::string("clipboard_table") : req.target_name;
+        AURRY_TRY_VOID(check_target_conflict(engine_, target_name, req.replace_if_exists));
+
+        AURRY_TRY(tmp_clip, write_inline_text_to_temp_file(engine_, req.inline_text));
+
+        ImportRequest csv_req = req;
+        csv_req.path = tmp_clip.path.string();
+        csv_req.target_name = std::move(target_name);
+        csv_req.format = SourceFormat::Csv;
+        csv_req.mode = ImportMode::ManagedTable;
+        csv_req.csv.encoding =
+            has_utf8_bom_prefix(req.inline_text) ? FileEncoding::Utf8Bom : FileEncoding::Utf8;
+        return import_data(csv_req, std::move(on_progress));
+    }
+
     if (req.path.empty()) {
         return Error::make(ErrorCode::InvalidArgument, "导入源路径不能为空");
     }
@@ -792,17 +1079,23 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
         return Error::make(ErrorCode::NotFound, "导入源文件或目录不存在", req.path);
     }
 
-    const auto t0 = std::chrono::steady_clock::now();
-
-    std::string target_name = req.target_name;
-    if (target_name.empty()) {
-        target_name = sanitize_table_name(src_path.stem().string());
-    }
-    AURRY_TRY_VOID(check_target_conflict(engine_, target_name, req.replace_if_exists));
-
     const SourceFormat fmt =
         (req.format == SourceFormat::Auto) ? detect_format(req.path) : req.format;
     const std::string replace_kw = req.replace_if_exists ? "CREATE OR REPLACE " : "CREATE ";
+
+    const bool is_multi_table_batch =
+        (fmt == SourceFormat::Xlsx &&
+         req.xlsx.multi_sheet_mode == MultiSheetMode::SeparateTables) ||
+        ((fmt == SourceFormat::Sqlite || fmt == SourceFormat::DuckDb) &&
+         !req.batch_sub_tables.empty());
+
+    std::string target_name = req.target_name;
+    if (!is_multi_table_batch) {
+        if (target_name.empty()) {
+            target_name = sanitize_table_name(src_path.stem().string());
+        }
+        AURRY_TRY_VOID(check_target_conflict(engine_, target_name, req.replace_if_exists));
+    }
 
     if (on_progress && !on_progress(0.02, "正在校验数据源与模式...")) {
         return Error::make(ErrorCode::Cancelled, "用户已取消导入");
@@ -835,7 +1128,8 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                                     -1,
                                     static_cast<int32_t>(desc.size()),
                                     elapsed_ms,
-                                    std::move(sniff.protected_id_columns)};
+                                    std::move(sniff.protected_id_columns),
+                                    std::vector<std::string>{target_name}};
             }
 
             // ManagedTable 模式
@@ -880,7 +1174,8 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                                 row_cnt,
                                 static_cast<int32_t>(desc.size()),
                                 elapsed_ms,
-                                std::move(sniff.protected_id_columns)};
+                                std::move(sniff.protected_id_columns),
+                                std::vector<std::string>{target_name}};
         }
 
         case SourceFormat::Xlsx: {
@@ -889,6 +1184,237 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                                    "Excel (.xlsx) 文件暂不支持外部零拷贝视图，请使用托管入库模式");
             }
             AURRY_TRY(reader, XlsxReader::open(req.path));
+
+            std::vector<std::string> all_sheets;
+            all_sheets.reserve(reader.sheets().size());
+            for (const auto& s : reader.sheets()) {
+                all_sheets.push_back(s.name);
+            }
+
+            if (req.xlsx.multi_sheet_mode == MultiSheetMode::UnionAll) {
+                AURRY_TRY(target_sheets,
+                          resolve_selected_names(all_sheets, req.xlsx.selected_sheets,
+                                                 "Excel 工作簿中不存在指定工作表"));
+                if (target_sheets.empty()) {
+                    return Error::make(ErrorCode::NotFound, "Excel 工作簿中未找到任何可导入的工作表");
+                }
+
+                std::vector<TempTableGuard> temp_tables;
+                std::vector<std::string> select_parts;
+                std::vector<std::string> all_protected_ids;
+                std::unordered_set<std::string> seen_protected;
+
+                const size_t total_sheets = target_sheets.size();
+                for (size_t i = 0; i < total_sheets; ++i) {
+                    const std::string& sheet_name = target_sheets[i];
+                    const double base_p =
+                        0.05 + 0.75 * (static_cast<double>(i) /
+                                       static_cast<double>(std::max<size_t>(1, total_sheets)));
+                    const double next_p =
+                        0.05 + 0.75 * (static_cast<double>(i + 1) /
+                                       static_cast<double>(std::max<size_t>(1, total_sheets)));
+                    if (on_progress &&
+                        !on_progress(base_p, "正在流式读取 Excel 工作表: " + sheet_name)) {
+                        return Error::make(ErrorCode::Cancelled, "用户已取消 Excel 多表合并导入");
+                    }
+
+                    XlsxImportOptions sh_opts = req.xlsx;
+                    sh_opts.sheet_name = sheet_name;
+                    AURRY_TRY(schema_res, reader.infer_sheet_schema(sh_opts, 2000));
+                    if (schema_res.columns.empty()) {
+                        if (!req.xlsx.selected_sheets.empty()) {
+                            return Error::make(ErrorCode::FormatError,
+                                               "所选 Excel 工作表不包含任何有效列", sheet_name);
+                        }
+                        continue;
+                    }
+
+                    for (const auto& pid : schema_res.protected_id_columns) {
+                        if (seen_protected.insert(pid).second) {
+                            all_protected_ids.push_back(pid);
+                        }
+                    }
+
+                    std::string tmp_tbl = generate_id("_aurry_tmp_sh_" + std::to_string(i));
+                    AURRY_TRY(appender,
+                              engine_->create_appender(tmp_tbl, schema_res.columns, true));
+                    temp_tables.emplace_back(engine_, tmp_tbl);
+
+                    ProgressCallback sub_cb;
+                    if (on_progress) {
+                        sub_cb = [&](double p, std::string_view msg) -> bool {
+                            double scaled =
+                                (p < 0.0) ? -1.0
+                                          : (base_p + (next_p - base_p) * std::clamp(p, 0.0, 1.0));
+                            return on_progress(scaled, msg);
+                        };
+                    }
+
+                    auto stream_res = reader.stream_sheet_to_appender(sh_opts, schema_res.columns,
+                                                                      *appender, sub_cb);
+                    appender.reset();
+                    if (!stream_res) {
+                        return stream_res.error();
+                    }
+
+                    std::string sel = "SELECT *";
+                    if (req.xlsx.add_source_sheet_column) {
+                        bool has_src_col = std::any_of(
+                            schema_res.columns.begin(), schema_res.columns.end(),
+                            [](const ColumnSchema& c) { return c.name == "_source_sheet"; });
+                        if (has_src_col) {
+                            sel = "SELECT * EXCLUDE (\"_source_sheet\")";
+                        }
+                        sel += ", " + quote_literal(sheet_name) + " AS \"_source_sheet\"";
+                    }
+                    sel += " FROM " + quote_ident(tmp_tbl);
+                    select_parts.push_back(std::move(sel));
+                }
+
+                if (select_parts.empty()) {
+                    return Error::make(ErrorCode::FormatError, "所选 Excel 工作表不包含任何有效列");
+                }
+
+                if (on_progress &&
+                    !on_progress(0.85, "正在执行 UNION ALL BY NAME 合并多工作表...")) {
+                    return Error::make(ErrorCode::Cancelled, "用户已取消 Excel 多表合并导入");
+                }
+
+                std::string combined_sql;
+                for (size_t i = 0; i < select_parts.size(); ++i) {
+                    if (i > 0) combined_sql += "\nUNION ALL BY NAME\n";
+                    combined_sql += "(" + select_parts[i] + ")";
+                }
+
+                std::string ddl = replace_kw + "TABLE " + quote_ident(target_name) + " AS\n" +
+                                  combined_sql;
+                AURRY_TRY_VOID(engine_->execute_ddl(ddl));
+
+                AURRY_TRY(row_cnt, engine_->count_rows("SELECT * FROM " + quote_ident(target_name)));
+                AURRY_TRY(desc, engine_->describe_sql("SELECT * FROM " + quote_ident(target_name)));
+
+                const double elapsed_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                        .count();
+                if (on_progress) on_progress(1.0, "Excel 多工作表合并完成");
+                return ImportResult{target_name,
+                                    ImportMode::ManagedTable,
+                                    row_cnt,
+                                    static_cast<int32_t>(desc.size()),
+                                    elapsed_ms,
+                                    std::move(all_protected_ids),
+                                    std::vector<std::string>{target_name}};
+            }
+
+            if (req.xlsx.multi_sheet_mode == MultiSheetMode::SeparateTables) {
+                AURRY_TRY(target_sheets,
+                          resolve_selected_names(all_sheets, req.xlsx.selected_sheets,
+                                                 "Excel 工作簿中不存在指定工作表"));
+                if (target_sheets.empty()) {
+                    return Error::make(ErrorCode::NotFound, "Excel 工作簿中未找到任何可导入的工作表");
+                }
+
+                AURRY_TRY(dest_names, resolve_batch_target_names(req.target_name, target_sheets));
+                for (const auto& dest : dest_names) {
+                    AURRY_TRY_VOID(check_target_conflict(engine_, dest, req.replace_if_exists));
+                }
+
+                std::vector<std::string> created_relations;
+                std::vector<std::string> all_protected_ids;
+                std::unordered_set<std::string> seen_protected;
+                int64_t total_rows = 0;
+                int32_t first_col_count = 0;
+
+                const size_t total_sheets = target_sheets.size();
+                for (size_t i = 0; i < total_sheets; ++i) {
+                    const std::string& sheet_name = target_sheets[i];
+                    const std::string& dest_name = dest_names[i];
+                    const double base_p =
+                        0.05 + 0.90 * (static_cast<double>(i) /
+                                       static_cast<double>(std::max<size_t>(1, total_sheets)));
+                    const double next_p =
+                        0.05 + 0.90 * (static_cast<double>(i + 1) /
+                                       static_cast<double>(std::max<size_t>(1, total_sheets)));
+                    if (on_progress &&
+                        !on_progress(base_p, "正在导入工作表: " + sheet_name)) {
+                        drop_tables_quietly(engine_, created_relations);
+                        return Error::make(ErrorCode::Cancelled, "用户已取消 Excel 多表批量导入");
+                    }
+
+                    XlsxImportOptions sh_opts = req.xlsx;
+                    sh_opts.sheet_name = sheet_name;
+                    auto schema_res = reader.infer_sheet_schema(sh_opts, 2000);
+                    if (!schema_res) {
+                        drop_tables_quietly(engine_, created_relations);
+                        return schema_res.error();
+                    }
+                    if (schema_res->columns.empty()) {
+                        if (!req.xlsx.selected_sheets.empty()) {
+                            drop_tables_quietly(engine_, created_relations);
+                            return Error::make(ErrorCode::FormatError,
+                                               "所选 Excel 工作表不包含任何有效列", sheet_name);
+                        }
+                        continue;
+                    }
+
+                    auto appender_res = engine_->create_appender(dest_name, schema_res->columns,
+                                                                 req.replace_if_exists);
+                    if (!appender_res) {
+                        drop_tables_quietly(engine_, created_relations);
+                        return appender_res.error();
+                    }
+                    auto appender = std::move(*appender_res);
+
+                    ProgressCallback sub_cb;
+                    if (on_progress) {
+                        sub_cb = [&](double p, std::string_view msg) -> bool {
+                            double scaled =
+                                (p < 0.0) ? -1.0
+                                          : (base_p + (next_p - base_p) * std::clamp(p, 0.0, 1.0));
+                            return on_progress(scaled, msg);
+                        };
+                    }
+
+                    auto stream_res = reader.stream_sheet_to_appender(sh_opts, schema_res->columns,
+                                                                      *appender, sub_cb);
+                    appender.reset();
+                    if (!stream_res) {
+                        (void)engine_->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_name));
+                        drop_tables_quietly(engine_, created_relations);
+                        return stream_res.error();
+                    }
+
+                    if (created_relations.empty()) {
+                        first_col_count = static_cast<int32_t>(schema_res->columns.size());
+                    }
+                    total_rows += *stream_res;
+                    created_relations.push_back(dest_name);
+                    for (const auto& pid : schema_res->protected_id_columns) {
+                        if (seen_protected.insert(pid).second) {
+                            all_protected_ids.push_back(pid);
+                        }
+                    }
+                }
+
+                if (created_relations.empty()) {
+                    return Error::make(ErrorCode::FormatError, "所选 Excel 工作表不包含任何有效列");
+                }
+
+                const double elapsed_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                        .count();
+                if (on_progress) on_progress(1.0, "Excel 多工作表批量导入完成");
+                std::string primary_rel = created_relations.front();
+                return ImportResult{std::move(primary_rel),
+                                    ImportMode::ManagedTable,
+                                    total_rows,
+                                    first_col_count,
+                                    elapsed_ms,
+                                    std::move(all_protected_ids),
+                                    std::move(created_relations)};
+            }
+
+            // Single 模式（默认，完全向后兼容）
             AURRY_TRY(schema_res, reader.infer_sheet_schema(req.xlsx, 2000));
             if (schema_res.columns.empty()) {
                 return Error::make(ErrorCode::FormatError, "所选 Excel 工作表不包含任何有效列");
@@ -926,7 +1452,8 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                                 *stream_res,
                                 static_cast<int32_t>(schema_res.columns.size()),
                                 elapsed_ms,
-                                std::move(schema_res.protected_id_columns)};
+                                std::move(schema_res.protected_id_columns),
+                                std::vector<std::string>{target_name}};
         }
 
         case SourceFormat::Parquet: {
@@ -951,7 +1478,8 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                                 row_cnt,
                                 static_cast<int32_t>(desc.size()),
                                 elapsed_ms,
-                                {}};
+                                {},
+                                std::vector<std::string>{target_name}};
         }
 
         case SourceFormat::Json: {
@@ -977,7 +1505,8 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                                 row_cnt,
                                 static_cast<int32_t>(desc.size()),
                                 elapsed_ms,
-                                {}};
+                                {},
+                                std::vector<std::string>{target_name}};
         }
 
         case SourceFormat::Sqlite: {
@@ -997,137 +1526,103 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                 return Error::make(ErrorCode::NotFound, "SQLite 数据库中未找到任何可导入的数据表");
             }
 
+            if (!req.batch_sub_tables.empty()) {
+                AURRY_TRY(selected_tables,
+                          resolve_selected_names(tables, req.batch_sub_tables,
+                                                 "SQLite 数据库中不存在指定的数据表"));
+                AURRY_TRY(dest_names,
+                          resolve_batch_target_names(req.target_name, selected_tables));
+                for (const auto& dest : dest_names) {
+                    AURRY_TRY_VOID(check_target_conflict(engine_, dest, req.replace_if_exists));
+                }
+
+                std::vector<std::string> created_relations;
+                std::vector<std::string> all_protected_ids;
+                std::unordered_set<std::string> seen_protected;
+                int64_t total_rows = 0;
+                int32_t first_col_count = 0;
+
+                const size_t total_tables = selected_tables.size();
+                for (size_t i = 0; i < total_tables; ++i) {
+                    const std::string& src_tbl = selected_tables[i];
+                    const std::string& dest_tbl = dest_names[i];
+                    const double base_p =
+                        0.05 + 0.90 * (static_cast<double>(i) /
+                                       static_cast<double>(std::max<size_t>(1, total_tables)));
+                    const double next_p =
+                        0.05 + 0.90 * (static_cast<double>(i + 1) /
+                                       static_cast<double>(std::max<size_t>(1, total_tables)));
+                    if (on_progress &&
+                        !on_progress(base_p, "正在导入 SQLite 数据表: " + src_tbl)) {
+                        drop_tables_quietly(engine_, created_relations);
+                        return Error::make(ErrorCode::Cancelled, "用户已取消 SQLite 批量导入");
+                    }
+
+                    ProgressCallback sub_cb;
+                    if (on_progress) {
+                        sub_cb = [&](double p, std::string_view msg) -> bool {
+                            double scaled =
+                                (p < 0.0) ? -1.0
+                                          : (base_p + (next_p - base_p) * std::clamp(p, 0.0, 1.0));
+                            return on_progress(scaled, msg);
+                        };
+                    }
+
+                    auto st = stream_sqlite_table_to_duckdb(engine_, db_guard.db, src_tbl,
+                                                            dest_tbl, req.replace_if_exists,
+                                                            req.csv.protect_long_ids, sub_cb);
+                    if (!st) {
+                        drop_tables_quietly(engine_, created_relations);
+                        return st.error();
+                    }
+
+                    if (created_relations.empty()) {
+                        first_col_count = st->column_count;
+                    }
+                    total_rows += st->row_count;
+                    created_relations.push_back(dest_tbl);
+                    for (const auto& pid : st->protected_id_columns) {
+                        if (seen_protected.insert(pid).second) {
+                            all_protected_ids.push_back(pid);
+                        }
+                    }
+                }
+
+                const double elapsed_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                        .count();
+                if (on_progress) on_progress(1.0, "SQLite 多表批量导入完成");
+                std::string primary_rel = created_relations.front();
+                return ImportResult{std::move(primary_rel),
+                                    ImportMode::ManagedTable,
+                                    total_rows,
+                                    first_col_count,
+                                    elapsed_ms,
+                                    std::move(all_protected_ids),
+                                    std::move(created_relations)};
+            }
+
             std::string src_table = req.sub_table_name.empty() ? tables.front() : req.sub_table_name;
             if (std::find(tables.begin(), tables.end(), src_table) == tables.end()) {
                 return Error::make(ErrorCode::NotFound, "SQLite 数据库中不存在指定的数据表",
                                    src_table);
             }
 
-            AURRY_TRY(insp, inspect_sqlite_table(db_guard.db, src_table, 200,
-                                                 req.csv.protect_long_ids));
-            if (insp.columns.empty()) {
-                return Error::make(ErrorCode::FormatError, "SQLite 源表不包含任何列", src_table);
-            }
+            AURRY_TRY(st, stream_sqlite_table_to_duckdb(engine_, db_guard.db, src_table,
+                                                        target_name, req.replace_if_exists,
+                                                        req.csv.protect_long_ids, on_progress));
 
-            // 获取总行数用于进度显示
-            int64_t total_rows = -1;
-            {
-                std::string cnt_sql = "SELECT COUNT(*) FROM " + quote_ident(src_table);
-                SqliteStmtGuard csg;
-                if (sqlite3_prepare_v2(db_guard.db, cnt_sql.c_str(), -1, &csg.stmt, nullptr) ==
-                        SQLITE_OK &&
-                    sqlite3_step(csg.stmt) == SQLITE_ROW) {
-                    total_rows = sqlite3_column_int64(csg.stmt, 0);
-                }
-            }
-
-            AURRY_TRY(appender, engine_->create_appender(target_name, insp.columns,
-                                                         req.replace_if_exists));
-
-            std::string sel_sql = "SELECT * FROM " + quote_ident(src_table);
-            SqliteStmtGuard sg;
-            if (sqlite3_prepare_v2(db_guard.db, sel_sql.c_str(), -1, &sg.stmt, nullptr) !=
-                SQLITE_OK) {
-                appender.reset();
-                (void)engine_->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(target_name));
-                return Error::make(ErrorCode::SqlError, "准备 SQLite 流式读取语句失败",
-                                   sqlite3_errmsg(db_guard.db));
-            }
-
-            int64_t streamed = 0;
-            const int n_cols = static_cast<int>(insp.columns.size());
-            while (true) {
-                int rc = sqlite3_step(sg.stmt);
-                if (rc == SQLITE_DONE) break;
-                if (rc != SQLITE_ROW) {
-                    appender.reset();
-                    (void)engine_->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(target_name));
-                    return Error::make(ErrorCode::SqlError, "流式读取 SQLite 行数据失败",
-                                       sqlite3_errmsg(db_guard.db));
-                }
-
-                auto br = appender->begin_row();
-                if (!br) {
-                    appender.reset();
-                    (void)engine_->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(target_name));
-                    return br.error();
-                }
-
-                for (int c = 0; c < n_cols; ++c) {
-                    const int stype = sqlite3_column_type(sg.stmt, c);
-                    Result<void> ar = Result<void>::ok();
-                    if (stype == SQLITE_NULL) {
-                        ar = appender->append_null();
-                    } else {
-                        const auto cat = insp.columns[static_cast<size_t>(c)].category;
-                        switch (cat) {
-                            case LogicalCategory::Integer:
-                                ar = appender->append_int64(sqlite3_column_int64(sg.stmt, c));
-                                break;
-                            case LogicalCategory::Float:
-                                ar = appender->append_double(sqlite3_column_double(sg.stmt, c));
-                                break;
-                            case LogicalCategory::Boolean:
-                                ar = appender->append_bool(sqlite3_column_int64(sg.stmt, c) != 0);
-                                break;
-                            default: {
-                                if (stype == SQLITE_BLOB) {
-                                    int bytes = sqlite3_column_bytes(sg.stmt, c);
-                                    ar = appender->append_varchar("<BLOB " + std::to_string(bytes) +
-                                                                  "B>");
-                                } else {
-                                    const unsigned char* txt = sqlite3_column_text(sg.stmt, c);
-                                    int bytes = sqlite3_column_bytes(sg.stmt, c);
-                                    std::string_view sv(
-                                        txt ? reinterpret_cast<const char*>(txt) : "",
-                                        bytes > 0 ? static_cast<size_t>(bytes) : 0);
-                                    ar = appender->append_varchar(sv);
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    if (!ar) {
-                        appender.reset();
-                        (void)engine_->execute_ddl("DROP TABLE IF EXISTS " +
-                                                   quote_ident(target_name));
-                        return ar.error();
-                    }
-                }
-
-                auto er = appender->end_row();
-                if (!er) {
-                    appender.reset();
-                    (void)engine_->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(target_name));
-                    return er.error();
-                }
-
-                ++streamed;
-                if (on_progress && (streamed % 2048 == 0)) {
-                    double p = (total_rows > 0)
-                                   ? std::min(0.99, static_cast<double>(streamed) /
-                                                        static_cast<double>(total_rows))
-                                   : -1.0;
-                    if (!on_progress(p, "正在流式导入 SQLite 数据表...")) {
-                        appender.reset();
-                        (void)engine_->execute_ddl("DROP TABLE IF EXISTS " +
-                                                   quote_ident(target_name));
-                        return Error::make(ErrorCode::Cancelled, "用户已取消 SQLite 导入");
-                    }
-                }
-            }
-
-            AURRY_TRY(final_rows, appender->finish());
             const double elapsed_ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
                     .count();
             if (on_progress) on_progress(1.0, "SQLite 数据表导入完成");
             return ImportResult{target_name,
                                 ImportMode::ManagedTable,
-                                final_rows,
-                                static_cast<int32_t>(insp.columns.size()),
+                                st.row_count,
+                                st.column_count,
                                 elapsed_ms,
-                                std::move(insp.protected_id_columns)};
+                                std::move(st.protected_id_columns),
+                                std::vector<std::string>{target_name}};
         }
 
         case SourceFormat::DuckDb: {
@@ -1139,6 +1634,96 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
             AURRY_TRY_VOID(engine_->execute_ddl("ATTACH " + quote_literal(req.path) + " AS " +
                                                 quote_ident(alias) + " (READ_ONLY)"));
             DuckDbDetachGuard detach_guard{engine_, alias};
+
+            if (!req.batch_sub_tables.empty()) {
+                std::string cat_sql =
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_catalog = " +
+                    quote_literal(alias) +
+                    " AND table_schema = 'main' AND table_name NOT LIKE '_aurry_%' "
+                    "ORDER BY table_name";
+                AURRY_TRY(cat_res, engine_->execute_sync(cat_sql, 10000));
+
+                std::vector<std::string> avail_tables;
+                avail_tables.reserve(cat_res.rows.size());
+                for (const auto& r : cat_res.rows) {
+                    if (!r.empty() && !r[0].is_null && !r[0].text.empty()) {
+                        avail_tables.push_back(r[0].text);
+                    }
+                }
+                if (avail_tables.empty()) {
+                    return Error::make(ErrorCode::NotFound,
+                                       "外部 DuckDB 文件中未找到任何可导入的用户表");
+                }
+
+                AURRY_TRY(selected_tables,
+                          resolve_selected_names(avail_tables, req.batch_sub_tables,
+                                                 "外部 DuckDB 文件中不存在指定的数据表"));
+                AURRY_TRY(dest_names,
+                          resolve_batch_target_names(req.target_name, selected_tables));
+                for (const auto& dest : dest_names) {
+                    AURRY_TRY_VOID(check_target_conflict(engine_, dest, req.replace_if_exists));
+                }
+
+                std::vector<std::string> created_relations;
+                int64_t total_rows = 0;
+                int32_t first_col_count = 0;
+
+                const size_t total_tables = selected_tables.size();
+                for (size_t i = 0; i < total_tables; ++i) {
+                    const std::string& src_tbl = selected_tables[i];
+                    const std::string& dest_tbl = dest_names[i];
+                    const double base_p =
+                        0.05 + 0.90 * (static_cast<double>(i) /
+                                       static_cast<double>(std::max<size_t>(1, total_tables)));
+                    if (on_progress &&
+                        !on_progress(base_p, "正在导入外部 DuckDB 表: " + src_tbl)) {
+                        drop_tables_quietly(engine_, created_relations);
+                        return Error::make(ErrorCode::Cancelled, "用户已取消 DuckDB 批量导入");
+                    }
+
+                    std::string ddl = replace_kw + "TABLE " + quote_ident(dest_tbl) +
+                                      " AS SELECT * FROM " + quote_ident(alias) + ".\"main\"." +
+                                      quote_ident(src_tbl);
+                    auto ddl_res = engine_->execute_ddl(ddl);
+                    if (!ddl_res) {
+                        drop_tables_quietly(engine_, created_relations);
+                        return ddl_res.error();
+                    }
+
+                    auto rc = engine_->count_rows("SELECT * FROM " + quote_ident(dest_tbl));
+                    if (!rc) {
+                        (void)engine_->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_tbl));
+                        drop_tables_quietly(engine_, created_relations);
+                        return rc.error();
+                    }
+                    auto desc = engine_->describe_sql("SELECT * FROM " + quote_ident(dest_tbl));
+                    if (!desc) {
+                        (void)engine_->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_tbl));
+                        drop_tables_quietly(engine_, created_relations);
+                        return desc.error();
+                    }
+
+                    if (created_relations.empty()) {
+                        first_col_count = static_cast<int32_t>(desc->size());
+                    }
+                    total_rows += *rc;
+                    created_relations.push_back(dest_tbl);
+                }
+
+                const double elapsed_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                        .count();
+                if (on_progress) on_progress(1.0, "外部 DuckDB 多表批量导入完成");
+                std::string primary_rel = created_relations.front();
+                return ImportResult{std::move(primary_rel),
+                                    ImportMode::ManagedTable,
+                                    total_rows,
+                                    first_col_count,
+                                    elapsed_ms,
+                                    {},
+                                    std::move(created_relations)};
+            }
 
             std::string src_table = req.sub_table_name;
             if (src_table.empty()) {
@@ -1173,7 +1758,8 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                                 row_cnt,
                                 static_cast<int32_t>(desc.size()),
                                 elapsed_ms,
-                                {}};
+                                {},
+                                std::vector<std::string>{target_name}};
         }
 
         case SourceFormat::FolderBatch: {
@@ -1302,9 +1888,11 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                                 row_cnt,
                                 static_cast<int32_t>(desc.size()),
                                 elapsed_ms,
-                                std::move(all_protected_ids)};
+                                std::move(all_protected_ids),
+                                std::vector<std::string>{target_name}};
         }
 
+        case SourceFormat::ClipboardText:
         case SourceFormat::Auto:
             break;
     }

@@ -163,6 +163,15 @@ public:
                                                const XlsxImportOptions& xlsx_hint = {},
                                                int32_t max_sample_rows = 100) = 0;
 
+    virtual Result<ImportPreview> preview_text(std::string_view text,
+                                               const CsvImportOptions& hint = {},
+                                               int32_t max_sample_rows = 100) {
+        (void)text;
+        (void)hint;
+        (void)max_sample_rows;
+        return Error::make(ErrorCode::InvalidArgument, "未实现文本预览接口");
+    }
+
     virtual Result<FolderPreview> preview_folder(std::string_view dir_path,
                                                  const FolderImportOptions& opts = {}) = 0;
 

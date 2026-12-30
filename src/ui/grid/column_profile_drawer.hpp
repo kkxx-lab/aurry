@@ -9,6 +9,8 @@
 
 #include <vector>
 
+class QFrame;
+class QHBoxLayout;
 class QLabel;
 class QScrollArea;
 class QVBoxLayout;
@@ -27,6 +29,11 @@ public:
     void showLoading(const QString& columnName, const QString& typeLabel = {});
     void showError(const QString& columnName, const QString& errorMessage);
     void setProfile(const ColumnFullProfile& profile);
+
+    void setShowLeftBorder(bool show);
+    [[nodiscard]] bool showLeftBorder() const noexcept { return show_left_border_; }
+    void setHeaderFixedHeight(int heightPx);
+    [[nodiscard]] int headerFixedHeight() const noexcept { return header_fixed_height_; }
 
     [[nodiscard]] const QString& currentColumn() const noexcept { return current_column_; }
 
@@ -53,8 +60,12 @@ private:
     QString current_column_;
     QString current_type_;
     bool has_profile_ = false;
+    bool show_left_border_ = true;
+    int header_fixed_height_ = 0;
     ColumnFullProfile profile_;
 
+    QFrame* header_frame_ = nullptr;
+    QHBoxLayout* header_layout_ = nullptr;
     QLabel* title_label_ = nullptr;
     QLabel* type_badge_ = nullptr;
     QLabel* status_label_ = nullptr;

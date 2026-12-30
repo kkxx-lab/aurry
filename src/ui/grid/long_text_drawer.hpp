@@ -3,12 +3,16 @@
 #include <QString>
 #include <QWidget>
 
+#include <cstdint>
 #include <vector>
 
+class QFrame;
+class QHBoxLayout;
 class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
 class QPushButton;
+class QVBoxLayout;
 
 namespace aurry::ui {
 
@@ -19,8 +23,13 @@ class LongTextDrawer : public QWidget {
 public:
     explicit LongTextDrawer(QWidget* parent = nullptr);
 
-    void setCellContent(const QString& columnName, int rowIndex,
+    void setCellContent(const QString& columnName, int64_t rowIndex,
                         const QString& rawText, bool isNull = false);
+
+    void setShowLeftBorder(bool show);
+    [[nodiscard]] bool showLeftBorder() const noexcept { return show_left_border_; }
+    void setCompactHeaderHeight(int heightPx);
+    [[nodiscard]] int compactHeaderHeight() const noexcept { return compact_header_height_; }
 
     [[nodiscard]] bool isPrettyJsonActive() const noexcept { return pretty_json_active_; }
     [[nodiscard]] QString displayedText() const;
@@ -39,6 +48,15 @@ private:
     bool is_valid_json_ = false;
     bool pretty_json_active_ = false;
     bool is_null_ = false;
+    bool show_left_border_ = true;
+    int compact_header_height_ = 0;
+
+    QFrame* header_frame_ = nullptr;
+    QHBoxLayout* header_layout_ = nullptr;
+    QVBoxLayout* title_col_ = nullptr;
+    QWidget* sub_meta_bar_ = nullptr;
+    QHBoxLayout* sub_meta_layout_ = nullptr;
+    QPushButton* close_btn_ = nullptr;
 
     QLabel* title_label_ = nullptr;
     QLabel* meta_label_ = nullptr;

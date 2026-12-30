@@ -2,8 +2,8 @@
 
 #include "core/ingest_types.hpp"
 #include "core/interfaces.hpp"
+#include "ui/theme/aurry_controls.hpp"
 
-#include <QDialog>
 #include <QString>
 
 #include <atomic>
@@ -14,6 +14,7 @@ class QCheckBox;
 class QComboBox;
 class QLabel;
 class QLineEdit;
+class QPaintEvent;
 class QPlainTextEdit;
 class QProgressBar;
 class QPushButton;
@@ -21,20 +22,23 @@ class QWidget;
 
 namespace aurry::ui {
 
-// 统一数据与 SQL 导出对话框（支持 CSV UTF-8-BOM/UTF-8/GB18030, XLSX, Parquet, JSON, NDJSON, SQL）
-class ExportDialog : public QDialog {
+class AurrySheetFooter;
+class AurrySheetHeader;
+class DuckDbSqlHighlighter;
+
+// 统一数据与 SQL 导出对话框（Tier 5 Focused Modal Sheet · AurryDialogSheet + 7 种纯流式离线导出格式）
+class ExportDialog : public AurryDialogSheet {
     Q_OBJECT
 
 public:
     enum class FormatChoice : int {
         CsvUtf8Bom = 0,
-        CsvUtf8Plain = 1,
-        CsvGb18030 = 2,
-        Xlsx = 3,
-        Parquet = 4,
-        Json = 5,
-        Ndjson = 6,
-        SqlScript = 7,
+        CsvGb18030 = 1,
+        Xlsx = 2,
+        Parquet = 3,
+        Json = 4,
+        Ndjson = 5,
+        SqlScript = 6,
     };
 
     ExportDialog(IIngestService* ingest,
@@ -56,6 +60,9 @@ public:
 signals:
     void exportCompleted(const aurry::ExportResult& result);
 
+protected:
+    void keyPressEvent(QKeyEvent* event) override;
+
 private:
     void updateFormatDependentUi();
     void browseOutputPath();
@@ -65,6 +72,9 @@ private:
     IIngestService* ingest_ = nullptr;
     QString sql_;
     QString defaultName_;
+
+    AurrySheetHeader* sheetHeader_ = nullptr;
+    AurrySheetFooter* sheetFooter_ = nullptr;
 
     QComboBox* formatCombo_ = nullptr;
     QLineEdit* pathEdit_ = nullptr;
@@ -76,10 +86,8 @@ private:
     QWidget* csvRow_ = nullptr;
     QWidget* sqlRow_ = nullptr;
     QPlainTextEdit* sqlPreview_ = nullptr;
+    DuckDbSqlHighlighter* sqlHighlighter_ = nullptr;
     QProgressBar* progressBar_ = nullptr;
-    QLabel* statusLabel_ = nullptr;
-    QPushButton* exportBtn_ = nullptr;
-    QPushButton* cancelBtn_ = nullptr;
 
     std::atomic<bool> cancelRequested_{false};
     std::atomic<bool> running_{false};

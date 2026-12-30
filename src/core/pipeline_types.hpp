@@ -147,6 +147,8 @@ struct ColumnAction {
     bool regex_global = true;           // RegexReplace 'g' 标志
     std::string delimiter;              // Split
     std::vector<SplitPartSpec> parts;   // Split
+    bool clean_numeric = false;         // Cast: 数值转换前自动清理千分位逗号/货币符号/空白
+    std::string parse_format;           // Cast: 日期/时间解析格式（STRPTIME，为空则按默认转换）
 };
 
 struct ColumnOpsSpec {
@@ -189,6 +191,7 @@ enum class WindowFrameMode : uint8_t {
     Auto = 0,
     UnboundedPrecedingToCurrent,
     UnboundedPrecedingToUnboundedFollowing,
+    SlidingRows = 3,
 };
 
 struct CaseWhenBranch {
@@ -214,6 +217,8 @@ struct ComputeItem {
     int32_t offset = 1;
     std::string default_expr;
     WindowFrameMode frame = WindowFrameMode::Auto;
+    int32_t frame_preceding = 6; // SlidingRows: 前 N 行（-1 = UNBOUNDED PRECEDING, 0 = CURRENT ROW）
+    int32_t frame_following = 0; // SlidingRows: 后 M 行（-1 = UNBOUNDED FOLLOWING, 0 = CURRENT ROW）
 };
 
 struct ComputeWindowSpec {

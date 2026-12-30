@@ -13,25 +13,26 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
 class QCompleter;
-class QLabel;
-class QListWidget;
+class QMenu;
 class QPushButton;
+class QStackedWidget;
 class QStringListModel;
-class QTabWidget;
 class QTableWidget;
 class QTreeWidget;
-class QTreeWidgetItem;
 
 namespace aurry::ui {
 
+class AurryHairlineSplitter;
+class AurryTabBar;
 class DataGridView;
 
-// DuckDB SQL 语法高亮器（关键字、内置函数、字符串、双引号标识符、数值、注释、$变量）
+// DuckDB SQL 语法高亮器（编辑部级 Mineral Petrol / Slate Indigo / Sage / Terracotta 调色盘）
 class DuckDbSqlHighlighter : public QSyntaxHighlighter {
     Q_OBJECT
 
@@ -70,6 +71,7 @@ public:
 
 signals:
     void runShortcutTriggered();
+    void runAllShortcutTriggered();
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
@@ -93,7 +95,7 @@ private:
     std::unordered_map<std::string, std::vector<ColumnSchema>> tableCols_;
 };
 
-// 多标签 DuckDB SQL 工作台（运行全部/当前语句、真实中断、格式化、EXPLAIN 树、$变量、转零代码分析）
+// 多标签 DuckDB SQL 工作台（40px 三区精简工具栏 + AurryTabBar + 上下文停止按钮 + 清洁 EXPLAIN 树）
 class SqlWorkbench : public QWidget {
     Q_OBJECT
 
@@ -128,16 +130,28 @@ public:
     void showResultFindBar();
     void exportLastResult();
 
+    // v4 EXPLAIN ANALYZE 精简折叠模式（默认开启：递归折叠耗时 < 1.5% 的单子内部 PROJECTION）
+    void setExplainCompactMode(bool compact);
+    [[nodiscard]] bool isExplainCompactMode() const;
+
+    // v4 Harmony 跨区协同：外部托管全局底栏停止按钮 & SQL 模式目录双击插入表名
+    void setExternalCancelHost(bool external);
+    [[nodiscard]] bool isExternalCancelHost() const noexcept { return externalCancelHost_; }
+    void insertIdentifierAtCursor(const QString& quotedIdentifier);
+
 signals:
     void catalogChanged();
     void openInAnalysisRequested(const QString& title, const QString& sql);
     void selectionStatsChanged(const aurry::SelectionStats& stats);
     void queryStatusChanged(const QString& text, bool running);
+    void queryRunningChanged(bool running);
+    void cursorPositionChanged(int line, int column);
     void workspaceDirty();
 
 private:
     struct TabRecord {
         QString id;
+        QString title;
         SqlCodeEditor* editor = nullptr;
         std::vector<SqlParamDef> params;
     };
@@ -150,6 +164,12 @@ private:
     void executeSqlBatch(const std::vector<std::pair<QString, int>>& statements);
     void appendLogRow(bool ok, int stmtIdx, int startLine, double elapsedMs, const QString& msg);
     void populateExplainTree(const ExplainNode& root);
+    void rebuildExplainView();
+    void updateExplainCompactToggleUi();
+    void emitCurrentBottomTelemetry();
+    void emitCurrentCursorPosition();
+    void setRunningUi(bool running);
+    void setBottomTab(int index);
     void saveCurrentAsView();
     void sendCurrentToAnalysis();
     void renameTab(int index);
@@ -160,11 +180,15 @@ private:
     IPipelineCompiler* compiler_ = nullptr;
     IIngestService* ingest_ = nullptr;
 
-    QTabWidget* editorTabs_ = nullptr;
+    AurryHairlineSplitter* splitter_ = nullptr;
+    QWidget* editorTabStrip_ = nullptr;
+    AurryTabBar* editorTabBar_ = nullptr;
+    QStackedWidget* editorStack_ = nullptr;
     std::vector<TabRecord> tabRecords_;
 
-    QPushButton* runAllBtn_ = nullptr;
     QPushButton* runCurBtn_ = nullptr;
+    QPushButton* runDropBtn_ = nullptr;
+    QMenu* runMenu_ = nullptr;
     QPushButton* stopBtn_ = nullptr;
     QPushButton* formatBtn_ = nullptr;
     QPushButton* explainBtn_ = nullptr;
@@ -177,7 +201,14 @@ private:
     QTableWidget* paramsTable_ = nullptr;
     bool updatingParams_ = false;
 
-    QTabWidget* bottomTabs_ = nullptr;
+    QWidget* bottomTabStrip_ = nullptr;
+    AurryTabBar* bottomTabBar_ = nullptr;
+    QPushButton* explainCompactBtn_ = nullptr;
+    QPushButton* expandBottomBtn_ = nullptr;
+    bool bottomMaximized_ = false;
+    bool externalCancelHost_ = false;
+    QStackedWidget* bottomStack_ = nullptr;
+
     DataGridView* resultGrid_ = nullptr;
     QTreeWidget* explainTree_ = nullptr;
     QTableWidget* logTable_ = nullptr;
@@ -186,7 +217,14 @@ private:
     std::atomic<bool> queryRunning_{false};
     std::atomic<bool> batchCancel_{false};
     std::thread explainWorker_;
+    bool explainCompactMode_ = true;
+    int foldedExplainCount_ = 0;
+    std::optional<ExplainNode> lastExplainRoot_;
     QString lastExecutedSql_;
+    QString lastResultTelemetry_;
+    QString lastExplainTelemetry_;
+    QString lastLogTelemetry_;
+    double lastStatementElapsedMs_ = 0.0;
     std::vector<RelationInfo> cachedRelations_;
     std::unordered_map<std::string, std::vector<ColumnSchema>> cachedCols_;
 };

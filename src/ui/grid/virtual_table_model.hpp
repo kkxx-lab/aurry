@@ -7,6 +7,7 @@
 #include <QStyledItemDelegate>
 #include <QString>
 
+#include <array>
 #include <cstdint>
 #include <list>
 #include <string>
@@ -28,6 +29,14 @@ constexpr int DiffStatusRole = Qt::UserRole + 8;
 constexpr int IsChangedCellRole = Qt::UserRole + 9;
 constexpr int IsSearchMatchRole = Qt::UserRole + 10;
 constexpr int IsCurrentSearchMatchRole = Qt::UserRole + 11;
+// v3 additive roles
+constexpr int IsHoverHighlightedRole = Qt::UserRole + 12;
+constexpr int InlineBarRatioRole = Qt::UserRole + 13;
+constexpr int DiffNewTextRole = Qt::UserRole + 14;
+constexpr int DiffNewIsNullRole = Qt::UserRole + 15;
+constexpr int DiffDeltaTextRole = Qt::UserRole + 16;
+constexpr int DiffDeltaSignRole = Qt::UserRole + 17;
+constexpr int IsDiffMergedPairRole = Qt::UserRole + 18;
 } // namespace GridRoles
 
 // 高性能滑动窗口 LRU 虚拟分页数据模型（恒定内存支持 10M-100M+ 行）
@@ -51,6 +60,17 @@ public:
     void setDiffHighlightMode(bool enabled);
     [[nodiscard]] bool diffHighlightMode() const noexcept { return diff_highlight_mode_; }
 
+    void setDiffMergedMode(bool merged);
+    [[nodiscard]] bool diffMergedMode() const noexcept { return diff_merged_mode_; }
+
+    void setInlineDataBarsEnabled(bool enabled);
+    [[nodiscard]] bool inlineDataBarsEnabled() const noexcept { return inline_data_bars_; }
+    void setColumnDistinctCounts(const std::unordered_map<std::string, int64_t>& counts);
+
+    // 0ms client-side cross-brushing highlight
+    void setHoverHighlight(const QString& column, const QString& value, bool isNull = false);
+    void clearHoverHighlight();
+
     // 网格内查找高亮状态
     void setSearchState(const QString& query, bool caseSensitive, int currentRow, int currentCol);
     void clearSearchState();
@@ -67,6 +87,13 @@ public:
     [[nodiscard]] int64_t totalRowCount() const noexcept { return total_rows_; }
     [[nodiscard]] bool isStaticMode() const noexcept { return is_static_; }
     [[nodiscard]] const QString& currentSql() const noexcept { return current_sql_; }
+
+    // 表对比辅助列索引查询
+    [[nodiscard]] int diffStatusColumn() const noexcept { return diff_status_col_; }
+    [[nodiscard]] int changedColsColumn() const noexcept { return changed_cols_col_; }
+    [[nodiscard]] int pairedNewColumnFor(int oldCol) const;
+    [[nodiscard]] bool isOldDiffColumn(int col) const;
+    [[nodiscard]] bool isNewDiffColumn(int col) const;
 
     // 返回已缓存单元格指针（未加载或越界返回 nullptr）
     [[nodiscard]] const CellValue* cellAt(int row, int col) const;
@@ -94,6 +121,7 @@ private:
 
     void cancelActiveRequests();
     void detectSpecialColumns();
+    void updateNumericExtentsFromRows(const std::vector<std::vector<CellValue>>& rows);
     void touchPage(int64_t pageIndex) const;
     void insertPage(int64_t pageIndex, std::vector<std::vector<CellValue>> rows);
     void schedulePageFetch(int64_t pageIndex) const;
@@ -103,6 +131,9 @@ private:
     [[nodiscard]] QString diffStatusForRow(int row) const;
     [[nodiscard]] int rollupLevelForRow(int row) const;
     [[nodiscard]] bool matchesSearch(const CellValue& cell) const;
+    [[nodiscard]] bool matchesHoverHighlight(int row) const;
+    [[nodiscard]] QString formatDisplayValue(const CellValue& cell,
+                                             const ColumnSchema& schema) const;
 
     IQueryEngine* engine_ = nullptr;
     QString current_sql_;
@@ -124,11 +155,28 @@ private:
 
     bool thousand_sep_ = true;
     bool diff_highlight_mode_ = false;
+    bool diff_merged_mode_ = true;
+    bool inline_data_bars_ = true;
 
-    // 特殊辅助列下标（-1 表示不存在）
+    // 特殊辅助列下标与成对映射（-1 表示不存在）
     int rollup_level_col_ = -1;
     int diff_status_col_ = -1;
     int changed_cols_col_ = -1;
+    std::vector<int> old_to_new_col_;
+    std::vector<bool> is_old_diff_col_;
+    std::vector<bool> is_new_diff_col_;
+
+    // 行内数值比例条极值与唯一数门槛（distinct > 2）缓存
+    std::vector<double> col_max_abs_;
+    std::vector<std::array<double, 3>> col_sample_distinct_;
+    std::vector<uint8_t> col_sample_distinct_count_;
+    std::vector<int64_t> col_profile_distinct_;
+
+    // 0ms 跨视图悬停联动高亮状态
+    int hover_highlight_col_ = -1;
+    QString hover_highlight_col_name_;
+    QString hover_highlight_val_;
+    bool hover_highlight_is_null_ = false;
 
     // 查找高亮状态
     QString search_query_;
@@ -137,15 +185,23 @@ private:
     int search_current_col_ = -1;
 };
 
-// 高密度定制单元格绘制器（NULL 胶囊、加载骨架、ROLLUP 汇总行、表对比语义高亮）
+// Swiss 宣纸账簿单元格绘制器（32px 行高、无斑马纹、无纵线、轻墨数值比例条、编辑级表对比）
 class GridCellDelegate : public QStyledItemDelegate {
     Q_OBJECT
 
 public:
+    static constexpr int kRowHeight = 32;
+
     explicit GridCellDelegate(QObject* parent = nullptr);
 
     void setDiffHighlightMode(bool enabled) noexcept { diff_highlight_mode_ = enabled; }
     [[nodiscard]] bool diffHighlightMode() const noexcept { return diff_highlight_mode_; }
+
+    void setDiffMergedMode(bool merged) noexcept { diff_merged_mode_ = merged; }
+    [[nodiscard]] bool diffMergedMode() const noexcept { return diff_merged_mode_; }
+
+    void setHoveredRow(int row) noexcept { hovered_row_ = row; }
+    [[nodiscard]] int hoveredRow() const noexcept { return hovered_row_; }
 
     void paint(QPainter* painter, const QStyleOptionViewItem& option,
                const QModelIndex& index) const override;
@@ -154,6 +210,8 @@ public:
 
 private:
     bool diff_highlight_mode_ = false;
+    bool diff_merged_mode_ = true;
+    int hovered_row_ = -1;
 };
 
 } // namespace aurry::ui

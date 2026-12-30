@@ -1,0 +1,20 @@
+#include "duckdb_static_extension.h"
+
+extern "C" {
+@AURRY_DUCKDB_STATIC_EXT_DECLS@
+}
+
+namespace {
+
+// Registers DuckDB's statically compiled offline extensions into DuckDB 2.0+'s
+// LinkedExtensionRegistry before main() runs, mirroring libduckdb.dylib's
+// built-in autoregister translation unit while omitting network/HTTP loaders.
+struct AurryDuckDbStaticExtensionRegistrar {
+    AurryDuckDbStaticExtensionRegistrar() noexcept {
+@AURRY_DUCKDB_STATIC_EXT_REGISTRATIONS@
+    }
+};
+
+const AurryDuckDbStaticExtensionRegistrar kAurryDuckDbStaticExtensionRegistrar{};
+
+} // namespace
