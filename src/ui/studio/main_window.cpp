@@ -1,6 +1,7 @@
 #include "ui/studio/main_window.hpp"
 
 #include "core/sql_utils.hpp"
+#include "pipeline/sql_compiler.hpp"
 #include "ui/common/hidpi_paint.hpp"
 #include "ui/common/ui_channel_scope.hpp"
 #include "ui/charts/exploratory_chart_widget.hpp"
@@ -4351,7 +4352,7 @@ MainWindow::MainWindow(IQueryEngine* engine,
                 d_->openStepEditor(StepKind::ColumnOps, -1, &prefill);
             });
     connect(d_->dataGrid, &DataGridView::drillThroughRequested, this,
-            [this](int /*rowIndex*/, int /*colIndex*/,
+            [this](int /*rowIndex*/, int colIndex,
                    const std::vector<std::pair<std::string, CellValue>>& rowValues) {
                 auto* s = d_->activeSheet();
                 if (!s || !d_->compiler) return;
@@ -4369,21 +4370,67 @@ MainWindow::MainWindow(IQueryEngine* engine,
                 DrillThroughRequest req;
                 req.agg_step_index = aggIdx;
 
-                QStringList summaryParts;
-                for (const auto& [col, val] : rowValues) {
-                    if (col == "_rollup_level") {
-                        req.group_filters.emplace_back(col, val);
+                const std::vector<ColumnSchema> emptyCols;
+                const auto& gridCols =
+                    (d_->dataGrid && d_->dataGrid->tableModel())
+                        ? d_->dataGrid->tableModel()->columns()
+                        : emptyCols;
+                for (const auto& cs : gridCols) {
+                    if (!cs.name.empty()) {
+                        req.column_types[cs.name] = cs.category;
                     }
                 }
-                for (const auto& grpCol : aggSpec.group_by) {
+
+                QStringList summaryParts;
+                if (aggSpec.mode == AggregateMode::GroupBy) {
                     for (const auto& [col, val] : rowValues) {
-                        if (col == grpCol) {
+                        if (col == "_rollup_level") {
                             req.group_filters.emplace_back(col, val);
+                        }
+                    }
+                    const auto groupCols = pipeline::effective_grouping_columns(aggSpec);
+                    for (const auto& grpCol : groupCols) {
+                        for (const auto& [col, val] : rowValues) {
+                            if (col == grpCol) {
+                                req.group_filters.emplace_back(col, val);
+                                summaryParts << QStringLiteral("%1 = %2")
+                                                    .arg(studio::toQ(col),
+                                                         val.is_null ? QStringLiteral("NULL")
+                                                                     : studio::toQ(val.text));
+                                break;
+                            }
+                        }
+                    }
+                } else if (aggSpec.mode == AggregateMode::Pivot) {
+                    for (const auto& rk : aggSpec.pivot.row_keys) {
+                        for (const auto& [col, val] : rowValues) {
+                            if (col == rk) {
+                                req.group_filters.emplace_back(col, val);
+                                summaryParts << QStringLiteral("%1 = %2")
+                                                    .arg(studio::toQ(col),
+                                                         val.is_null ? QStringLiteral("NULL")
+                                                                     : studio::toQ(val.text));
+                                break;
+                            }
+                        }
+                    }
+                    if (colIndex >= 0 && !aggSpec.pivot.pivot_column.empty()) {
+                        std::string clickedCol;
+                        if (static_cast<size_t>(colIndex) < gridCols.size()) {
+                            clickedCol = gridCols[static_cast<size_t>(colIndex)].name;
+                        } else if (static_cast<size_t>(colIndex) < rowValues.size()) {
+                            clickedCol = rowValues[static_cast<size_t>(colIndex)].first;
+                        }
+                        const bool isRowKey =
+                            std::find(aggSpec.pivot.row_keys.begin(),
+                                      aggSpec.pivot.row_keys.end(),
+                                      clickedCol) != aggSpec.pivot.row_keys.end();
+                        if (!clickedCol.empty() && clickedCol != "_rollup_level" && !isRowKey) {
+                            req.pivot_filter =
+                                std::make_pair(aggSpec.pivot.pivot_column, clickedCol);
                             summaryParts << QStringLiteral("%1 = %2")
-                                                .arg(studio::toQ(col),
-                                                     val.is_null ? QStringLiteral("NULL")
-                                                                 : studio::toQ(val.text));
-                            break;
+                                                .arg(studio::toQ(aggSpec.pivot.pivot_column),
+                                                     studio::toQ(clickedCol));
                         }
                     }
                 }
@@ -4410,11 +4457,24 @@ MainWindow::MainWindow(IQueryEngine* engine,
                 const int curLvl = s->drill_state.current_level;
                 if (curLvl < 0 || static_cast<size_t>(curLvl) >= h->levels.size()) return;
 
+                const auto& curLevelSpec = h->levels[static_cast<size_t>(curLvl)];
                 DrillPathFilter pf;
                 pf.level_index = curLvl;
-                pf.label = h->levels[static_cast<size_t>(curLvl)].label;
+                pf.label = curLevelSpec.label;
                 pf.value = studio::toStd(value);
                 pf.is_null = isNull;
+
+                if (h->kind == HierarchyKind::ColumnPath &&
+                    d_->dataGrid && d_->dataGrid->tableModel()) {
+                    const std::string dimAlias =
+                        !curLevelSpec.label.empty() ? curLevelSpec.label : curLevelSpec.column;
+                    for (const auto& cs : d_->dataGrid->tableModel()->columns()) {
+                        if (cs.name == dimAlias || cs.name == curLevelSpec.column) {
+                            pf.column_category = cs.category;
+                            break;
+                        }
+                    }
+                }
 
                 if (static_cast<size_t>(curLvl + 1) < h->levels.size()) {
                     s->drill_state.path_filters.push_back(std::move(pf));
@@ -4423,8 +4483,13 @@ MainWindow::MainWindow(IQueryEngine* engine,
                     d_->executeActiveSheet();
                 } else {
                     if (!d_->compiler) return;
-                    const int aggIdx = d_->findLastEnabledAggregateStep(
-                        s->pipeline, static_cast<int>(s->pipeline.steps.size()) - 1);
+                    const int previewIdx =
+                        (s->view_state.active_preview_step < 0 ||
+                         s->view_state.active_preview_step >=
+                             static_cast<int>(s->pipeline.steps.size()))
+                            ? static_cast<int>(s->pipeline.steps.size()) - 1
+                            : s->view_state.active_preview_step;
+                    const int aggIdx = d_->findLastEnabledAggregateStep(s->pipeline, previewIdx);
                     if (aggIdx < 0) return;
                     DrillThroughRequest req;
                     req.agg_step_index = aggIdx;
@@ -4437,19 +4502,32 @@ MainWindow::MainWindow(IQueryEngine* engine,
                                 CellValue cv = f.is_null ? CellValue::null_val()
                                                          : CellValue::from_text(f.value);
                                 req.group_filters.emplace_back(col, std::move(cv));
+                                if (f.column_category.has_value()) {
+                                    req.column_types[col] = *f.column_category;
+                                }
                             }
                         }
-                        const auto& leafCol = h->levels[static_cast<size_t>(curLvl)].column;
+                        const auto& leafCol = curLevelSpec.column;
                         req.group_filters.emplace_back(
                             leafCol, isNull ? CellValue::null_val()
                                             : CellValue::from_text(studio::toStd(value)));
+                        if (pf.column_category.has_value()) {
+                            req.column_types[leafCol] = *pf.column_category;
+                        }
+                    } else {
+                        // HierarchyKind::DatePart: 透传全部祖先路径与当前叶节点给 DrillCompiler::hierarchy_level_expr
+                        req.hierarchy = *h;
+                        req.hierarchy_filters = s->drill_state.path_filters;
+                        req.hierarchy_filters.push_back(pf);
                     }
                     if (auto dtSql = d_->compiler->compile_drill_through(s->pipeline, req);
                         dtSql.has_value()) {
                         d_->inDrillThrough = true;
                         d_->activeDrillThroughSql = studio::toQ(dtSql.value());
                         d_->drillBar->setDrillThroughBanner(
-                            true, QStringLiteral("%1 = %2").arg(studio::toQ(pf.label), value));
+                            true, QStringLiteral("%1 = %2")
+                                      .arg(studio::toQ(pf.label),
+                                           isNull ? QStringLiteral("NULL") : value));
                         d_->executeActiveSheet();
                     }
                 }

@@ -893,24 +893,18 @@ Result<CompiledStepBlocks> compile_aggregate_pivot(const AggregatePivotSpec& spe
             eff_mode = GroupingMode::Rollup;
         }
 
-        // GROUPING SETS 模式允许通过 grouping_sets 指定分组维度；自动收集去重维度顺序供 SELECT 与 GROUPING_ID 使用
-        std::vector<std::string> effective_group_cols = spec.group_by;
+        // GROUPING SETS 模式校验非空分组集合与列名合法性
         if (eff_mode == GroupingMode::GroupingSets) {
             if (spec.grouping_sets.empty()) {
                 return Error::make(ErrorCode::InvalidArgument,
                                    "GROUPING SETS 模式至少需要定义一个分组集合");
             }
-            std::unordered_set<std::string> seen_cols(effective_group_cols.begin(),
-                                                      effective_group_cols.end());
             for (const auto& gs : spec.grouping_sets) {
                 AURRY_TRY_VOID(validate_non_empty_columns(gs, "分组集合列"));
-                for (const auto& c : gs) {
-                    if (seen_cols.insert(c).second) {
-                        effective_group_cols.push_back(c);
-                    }
-                }
             }
         }
+
+        std::vector<std::string> effective_group_cols = pipeline::effective_grouping_columns(spec);
 
         if (effective_group_cols.empty() && spec.aggregations.empty()) {
             return Error::make(ErrorCode::InvalidArgument,
@@ -1604,6 +1598,26 @@ std::string default_agg_alias(const AggSpec& agg) {
         case AggFunc::StringAgg: return agg.column + "_拼接";
     }
     return "聚合值";
+}
+
+std::vector<std::string> effective_grouping_columns(const AggregatePivotSpec& spec) {
+    std::vector<std::string> effective_group_cols = spec.group_by;
+    GroupingMode eff_mode = spec.grouping_mode;
+    if (eff_mode == GroupingMode::Standard && spec.rollup) {
+        eff_mode = GroupingMode::Rollup;
+    }
+    if (eff_mode == GroupingMode::GroupingSets) {
+        std::unordered_set<std::string> seen_cols(effective_group_cols.begin(),
+                                                  effective_group_cols.end());
+        for (const auto& gs : spec.grouping_sets) {
+            for (const auto& c : gs) {
+                if (!c.empty() && seen_cols.insert(c).second) {
+                    effective_group_cols.push_back(c);
+                }
+            }
+        }
+    }
+    return effective_group_cols;
 }
 
 std::string format_double_clean(double v) {

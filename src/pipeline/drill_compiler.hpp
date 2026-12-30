@@ -11,7 +11,7 @@ namespace aurry {
 
 class DrillCompiler {
 public:
-    // 聚合穿透明细（Drill-Through）：编译 agg_step_index 之前的前缀 CTE，并按点击行分组键值过滤 _pre_agg
+    // 聚合穿透明细（Drill-Through）：编译 agg_step_index 之前的前缀 CTE，并直接按点击行分组键值过滤前置 CTE
     [[nodiscard]] static Result<std::string> compile_drill_through(
         const PipelineDef& pipeline, const DrillThroughRequest& req);
 

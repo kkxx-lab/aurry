@@ -2031,6 +2031,251 @@ void testHarmonyInvariantsAndShowcase(IQueryEngine* engine,
     }
 }
 
+void testDrillThroughStudioWiring(IQueryEngine* engine,
+                                  IPipelineCompiler* compiler,
+                                  IIngestService* ingest) {
+    auto findAnalysisGrid = [](MainWindow& win) -> DataGridView* {
+        for (auto* g : win.findChildren<DataGridView*>()) {
+            bool inWbOrDiff = false;
+            for (QWidget* p = g->parentWidget(); p != nullptr; p = p->parentWidget()) {
+                if (qobject_cast<SqlWorkbench*>(p) || qobject_cast<TableDiffView*>(p)) {
+                    inWbOrDiff = true;
+                    break;
+                }
+            }
+            if (!inWbOrDiff) return g;
+        }
+        return nullptr;
+    };
+
+    // 1. GroupingSets（空 group_by）+ 类型化列提示（VirtualTableModel::columns()）
+    {
+        MainWindow win(engine, compiler, ingest);
+        win.resize(1280, 800);
+        win.show();
+        pumpEventsMs(150);
+
+        const QString sid = win.createSheetFromRelation(QStringLiteral("orders_2025"),
+                                                        QStringLiteral("GS穿透验证"));
+        AURRY_EXPECT_FALSE(sid.isEmpty());
+        pumpEventsMs(180);
+
+        AggregatePivotSpec gs;
+        gs.mode = AggregateMode::GroupBy;
+        gs.group_by = {};
+        gs.grouping_mode = GroupingMode::GroupingSets;
+        gs.grouping_sets = {{"region", "qty"}, {"region"}, {}};
+        gs.aggregations = {{AggFunc::Sum, "amount", "sum_amt"}};
+        win.appendStepToActiveSheet(
+            PipelineStep{"gs_ui", StepKind::AggregatePivot, "分组集汇总", true, gs});
+        pumpEventsMs(300);
+
+        auto* grid = findAnalysisGrid(win);
+        auto* drillBar = win.findChild<DrillBar*>();
+        AURRY_EXPECT_TRUE(grid != nullptr);
+        AURRY_EXPECT_TRUE(drillBar != nullptr);
+        if (grid && drillBar) {
+            // 小计行：_rollup_level = 1（qty 上卷，region 保留）且使用类型化字符串等值
+            std::vector<std::pair<std::string, CellValue>> subRow = {
+                {"region", CellValue::from_text("华东")},
+                {"qty", CellValue::null_val()},
+                {"_rollup_level", CellValue::from_text("1")},
+            };
+            emit grid->drillThroughRequested(0, 0, subRow);
+            pumpEventsMs(250);
+            AURRY_EXPECT_TRUE(drillBar->isDrillThroughActive());
+            const QString sqlSub = win.activeSheetSql();
+            AURRY_EXPECT_FALSE(sqlSub.contains(QStringLiteral("_pre_agg")));
+            AURRY_EXPECT_TRUE(sqlSub.contains(QStringLiteral("(\"region\" = '华东')")));
+            AURRY_EXPECT_FALSE(sqlSub.contains(QStringLiteral("CAST(\"region\" AS VARCHAR)")));
+            AURRY_EXPECT_FALSE(sqlSub.contains(QStringLiteral("\"qty\" IS NULL")));
+            auto execSub = engine->execute_sync(sqlSub.toStdString());
+            AURRY_EXPECT_TRUE(execSub.has_value());
+            AURRY_EXPECT_EQ(execSub->rows.size(), size_t{60}); // 240 rows / 4 regions
+
+            emit drillBar->exitDrillThroughRequested();
+            pumpEventsMs(200);
+            AURRY_EXPECT_FALSE(drillBar->isDrillThroughActive());
+
+            // 明细行：_rollup_level = 0（region + 整数 qty 均使用类型化过滤）
+            std::vector<std::pair<std::string, CellValue>> detRow = {
+                {"region", CellValue::from_text("华东")},
+                {"qty", CellValue::from_text("5")},
+                {"_rollup_level", CellValue::from_text("0")},
+            };
+            emit grid->drillThroughRequested(0, 0, detRow);
+            pumpEventsMs(250);
+            const QString sqlDet = win.activeSheetSql();
+            AURRY_EXPECT_TRUE(sqlDet.contains(QStringLiteral("(\"region\" = '华东')")));
+            AURRY_EXPECT_TRUE(sqlDet.contains(QStringLiteral("(\"qty\" = 5)")));
+            AURRY_EXPECT_FALSE(sqlDet.contains(QStringLiteral("CAST(\"qty\" AS VARCHAR)")));
+            auto execDet = engine->execute_sync(sqlDet.toStdString());
+            AURRY_EXPECT_TRUE(execDet.has_value());
+            AURRY_EXPECT_TRUE(!execDet->rows.empty());
+        }
+    }
+
+    // 2. Pivot 穿透：点击透视值列同时附加 row_keys + pivot_filter；点击 row_keys 列跳过 pivot_filter
+    {
+        MainWindow win(engine, compiler, ingest);
+        win.resize(1280, 800);
+        win.show();
+        pumpEventsMs(150);
+
+        const QString sid = win.createSheetFromRelation(QStringLiteral("orders_2025"),
+                                                        QStringLiteral("Pivot穿透验证"));
+        AURRY_EXPECT_FALSE(sid.isEmpty());
+        pumpEventsMs(180);
+
+        AggregatePivotSpec pv;
+        pv.mode = AggregateMode::Pivot;
+        pv.pivot.row_keys = {"region"};
+        pv.pivot.pivot_column = "category";
+        pv.pivot.value_column = "amount";
+        pv.pivot.agg_func = AggFunc::Sum;
+        win.appendStepToActiveSheet(
+            PipelineStep{"pv_ui", StepKind::AggregatePivot, "地区品类透视", true, pv});
+        pumpEventsMs(350);
+
+        auto* grid = findAnalysisGrid(win);
+        auto* drillBar = win.findChild<DrillBar*>();
+        AURRY_EXPECT_TRUE(grid != nullptr);
+        AURRY_EXPECT_TRUE(drillBar != nullptr);
+        if (grid && drillBar) {
+            const auto& cols = grid->columns();
+            int rowKeyColIdx = -1;
+            int pivotValColIdx = -1;
+            std::string pivotValName;
+            for (size_t i = 0; i < cols.size(); ++i) {
+                if (cols[i].name == "region") {
+                    rowKeyColIdx = static_cast<int>(i);
+                } else if (pivotValColIdx < 0) {
+                    pivotValColIdx = static_cast<int>(i);
+                    pivotValName = cols[i].name;
+                }
+            }
+            AURRY_EXPECT_TRUE(rowKeyColIdx >= 0);
+            AURRY_EXPECT_TRUE(pivotValColIdx >= 0);
+
+            std::vector<std::pair<std::string, CellValue>> pvRow = {
+                {"region", CellValue::from_text("华东")},
+                {pivotValName, CellValue::from_text("1000")},
+            };
+
+            // 点击透视值列 -> 同时过滤 region 与 category
+            emit grid->drillThroughRequested(0, pivotValColIdx, pvRow);
+            pumpEventsMs(250);
+            AURRY_EXPECT_TRUE(drillBar->isDrillThroughActive());
+            const QString sqlCell = win.activeSheetSql();
+            AURRY_EXPECT_TRUE(sqlCell.contains(QStringLiteral("(\"region\" = '华东')")));
+            AURRY_EXPECT_TRUE(sqlCell.contains(QStringLiteral("\"category\"")));
+            AURRY_EXPECT_TRUE(sqlCell.contains(QString::fromStdString(pivotValName)));
+            auto execCell = engine->execute_sync(sqlCell.toStdString());
+            AURRY_EXPECT_TRUE(execCell.has_value());
+
+            emit drillBar->exitDrillThroughRequested();
+            pumpEventsMs(200);
+
+            // 点击 row_keys 列 -> 跳过 pivot_filter，仅按 region 过滤
+            emit grid->drillThroughRequested(0, rowKeyColIdx, pvRow);
+            pumpEventsMs(250);
+            const QString sqlRowKey = win.activeSheetSql();
+            AURRY_EXPECT_TRUE(sqlRowKey.contains(QStringLiteral("(\"region\" = '华东')")));
+            AURRY_EXPECT_FALSE(sqlRowKey.contains(QStringLiteral("\"category\"")));
+            auto execRowKey = engine->execute_sync(sqlRowKey.toStdString());
+            AURRY_EXPECT_TRUE(execRowKey.has_value());
+            AURRY_EXPECT_EQ(execRowKey->rows.size(), size_t{60});
+        }
+    }
+
+    // 3. DatePart 叶节点穿透（含脏日期字符串）：完整祖先路径 + 叶节点，使用 TRY_CAST 安全过滤
+    {
+        QTemporaryDir wsTmp;
+        AURRY_EXPECT_TRUE(wsTmp.isValid());
+        const QString wsPath = wsTmp.filePath(QStringLiteral("datepart_leaf_test.aurrydb"));
+
+        auto wsEngine = create_duckdb_engine();
+        AURRY_EXPECT_TRUE(wsEngine->open_scratch().has_value());
+        AURRY_EXPECT_TRUE(wsEngine->execute_ddl(R"SQL(
+            CREATE OR REPLACE TABLE dirty_dates_ui AS
+            SELECT * FROM (VALUES
+                (1, '2025-02-14', 100),
+                (2, '2025-02-14', 250),
+                (3, '2025-02-20', 300),
+                (4, '2024-02-14', 400),
+                (5, 'bad-date',   500)
+            ) AS t(id, order_date, amount);
+        )SQL").has_value());
+
+        WorkspaceState ws;
+        DimensionHierarchy dh;
+        dh.id = "hd_ui_leaf";
+        dh.name = "订单日期层级";
+        dh.source_relation = "dirty_dates_ui";
+        dh.kind = HierarchyKind::DatePart;
+        dh.date_column = "order_date";
+        dh.levels = {
+            HierarchyLevel{"年", "", "year"},
+            HierarchyLevel{"月", "", "month"},
+            HierarchyLevel{"日", "", "day"},
+        };
+        ws.hierarchies.push_back(dh);
+
+        SheetDef sheet;
+        sheet.id = "sh_date";
+        sheet.name = "脏日期分析";
+        sheet.pipeline.source_relation = "dirty_dates_ui";
+        AggregatePivotSpec agg;
+        agg.mode = AggregateMode::GroupBy;
+        agg.group_by = {"order_date"};
+        agg.aggregations = {{AggFunc::Sum, "amount", "sum_amt"}};
+        sheet.pipeline.steps.push_back(
+            PipelineStep{"agg_d", StepKind::AggregatePivot, "日期汇总", true, agg});
+        ws.sheets.push_back(sheet);
+        ws.active_sheet_id = sheet.id;
+        AURRY_EXPECT_TRUE(wsEngine->save_workspace_state(ws).has_value());
+        AURRY_EXPECT_TRUE(wsEngine->save_as(wsPath.toStdString()).has_value());
+        wsEngine.reset();
+
+        auto uiEngine = create_duckdb_engine();
+        auto uiIngest = create_ingest_service(uiEngine.get());
+        MainWindow win(uiEngine.get(), compiler, uiIngest.get());
+        win.resize(1280, 800);
+        win.show();
+        AURRY_EXPECT_TRUE(win.openWorkspaceFile(wsPath));
+        pumpEventsMs(250);
+
+        auto* grid = findAnalysisGrid(win);
+        auto* drillBar = win.findChild<DrillBar*>();
+        AURRY_EXPECT_TRUE(grid != nullptr);
+        AURRY_EXPECT_TRUE(drillBar != nullptr);
+        if (grid && drillBar) {
+            emit drillBar->hierarchySelected(QStringLiteral("hd_ui_leaf"));
+            pumpEventsMs(200);
+            emit grid->hierarchyDrillDownRequested(QStringLiteral("2025"), false);
+            pumpEventsMs(200);
+            emit grid->hierarchyDrillDownRequested(QStringLiteral("2025-02"), false);
+            pumpEventsMs(200);
+            // 点击叶节点 2025-02-14 -> 触发 DatePart 叶节点穿透明细
+            emit grid->hierarchyDrillDownRequested(QStringLiteral("2025-02-14"), false);
+            pumpEventsMs(250);
+
+            AURRY_EXPECT_TRUE(drillBar->isDrillThroughActive());
+            const QString leafSql = win.activeSheetSql();
+            AURRY_EXPECT_TRUE(leafSql.contains(
+                QStringLiteral("STRFTIME(TRY_CAST(\"order_date\" AS TIMESTAMP), '%Y') = '2025'")));
+            AURRY_EXPECT_TRUE(leafSql.contains(
+                QStringLiteral("STRFTIME(TRY_CAST(\"order_date\" AS TIMESTAMP), '%Y-%m') = '2025-02'")));
+            AURRY_EXPECT_TRUE(leafSql.contains(
+                QStringLiteral("STRFTIME(TRY_CAST(\"order_date\" AS TIMESTAMP), '%Y-%m-%d') = '2025-02-14'")));
+
+            auto execLeaf = uiEngine->execute_sync(leafSql.toStdString());
+            AURRY_EXPECT_TRUE(execLeaf.has_value());
+            AURRY_EXPECT_EQ(execLeaf->rows.size(), size_t{2});
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -2052,6 +2297,7 @@ int main(int argc, char* argv[]) {
     testImportWizardAndExportDialog(ingest.get(), engine.get());
     testMainWindowFullIntegrationAndScreenshots(engine.get(), compiler.get(), ingest.get());
     testHarmonyInvariantsAndShowcase(engine.get(), compiler.get(), ingest.get());
+    testDrillThroughStudioWiring(engine.get(), compiler.get(), ingest.get());
 
     return aurry_test_summary("test_ui_studio");
 }
