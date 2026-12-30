@@ -123,14 +123,18 @@ void test_dirty_csv_encodings_and_precision(IQueryEngine* engine,
         AURRY_EXPECT_EQ(q->rows[1][2].text, std::string("000123"));
         AURRY_EXPECT_EQ(q->rows[1][3].text, std::string("华东研发中心"));
 
-        // 精确 DECIMAL(18,2) 求和，验证无 IEEE 754 浮点精度丢失
+        // 验证 DECIMAL(w,s) 原生保留：直接 SUM("金额") 无需手动 CAST 即精确无浮点漂移
+        auto gbk_desc = engine->describe_sql("SELECT \"金额\" FROM gbk_records");
+        AURRY_EXPECT_TRUE(gbk_desc.has_value());
+        AURRY_EXPECT_EQ(gbk_desc->size(), 1u);
+        AURRY_EXPECT_TRUE((*gbk_desc)[0].duckdb_type.rfind("DECIMAL(", 0) == 0);
         auto sum_q = engine->execute_sync(
-            "SELECT CAST(SUM(CAST(\"金额\" AS DECIMAL(18,2))) AS VARCHAR) AS total FROM gbk_records");
+            "SELECT CAST(SUM(\"金额\") AS VARCHAR) AS total FROM gbk_records");
         AURRY_EXPECT_TRUE(sum_q.has_value());
         AURRY_EXPECT_EQ(sum_q->rows[0][0].text, std::string("12345678901334.57"));
     }
 
-    // 1b. 大量 0.10 累加 DECIMAL(18,2) 精确验证（无 99.99999999999986 漂移）
+    // 1b. 大量 0.10 累加 DECIMAL(18,2) 精确验证（原生 DECIMAL 列直接 SUM 无 99.99999999999986 漂移）
     {
         const fs::path dec_csv = dir / "decimal_torture.csv";
         std::string body = "seq,amt\n";
@@ -149,8 +153,13 @@ void test_dirty_csv_encodings_and_precision(IQueryEngine* engine,
         AURRY_EXPECT_TRUE(imp.has_value());
         AURRY_EXPECT_EQ(imp->row_count, 1002);
 
+        auto dec_desc = engine->describe_sql("SELECT amt FROM decimal_torture");
+        AURRY_EXPECT_TRUE(dec_desc.has_value());
+        AURRY_EXPECT_EQ(dec_desc->size(), 1u);
+        AURRY_EXPECT_TRUE((*dec_desc)[0].duckdb_type.rfind("DECIMAL(", 0) == 0);
+
         auto sum_q = engine->execute_sync(
-            "SELECT CAST(SUM(CAST(amt AS DECIMAL(18,2))) AS VARCHAR) FROM decimal_torture");
+            "SELECT CAST(SUM(amt) AS VARCHAR) FROM decimal_torture");
         AURRY_EXPECT_TRUE(sum_q.has_value());
         AURRY_EXPECT_EQ(sum_q->rows[0][0].text, std::string("12345678901334.57"));
     }
@@ -800,6 +809,203 @@ void test_5m_scale_benchmark_and_offline_settings(IPipelineCompiler* compiler) {
               << "[5M Benchmark] 4-step CTE (Filter+Agg+Win+Sort): " << cte_ms << " ms\n";
 }
 
+// ----------------------------------------------------------------------------
+// 7. DuckDB sniff_csv 容错拒收表、20,480 行长编码扫描与复杂 CSV 方言端到端验证
+// ----------------------------------------------------------------------------
+void test_duckdb_sniff_csv_rejects_and_dialects(IQueryEngine* engine,
+                                                IIngestService* ingest,
+                                                const fs::path& dir) {
+    // 7a. 异常行容错入库（store_rejects = true + 默认拒收表 + 自定义拒收表 + rejects_limit + ExternalView 拒绝）
+    {
+        const fs::path bad_csv = dir / "malformed_orders.csv";
+        const std::string content =
+            "id,city,amt\n"
+            "1,北京,10.50\n"
+            "2,上海,20.25,EXTRA_A\n"
+            "3,深圳,30.00\n"
+            "4,广州,40.75,EXTRA_C\n"
+            "5,杭州,50.00\n";
+        write_bytes(bad_csv, content);
+
+        // ExternalView 禁止开启 store_rejects
+        ImportRequest bad_view_req;
+        bad_view_req.path = bad_csv.string();
+        bad_view_req.target_name = "bad_view_rejects";
+        bad_view_req.mode = ImportMode::ExternalView;
+        bad_view_req.csv.store_rejects = true;
+        auto bad_view_res = ingest->import_data(bad_view_req);
+        AURRY_EXPECT_FALSE(bad_view_res.has_value());
+        AURRY_EXPECT_EQ(static_cast<int>(bad_view_res.error().code),
+                        static_cast<int>(ErrorCode::InvalidArgument));
+
+        // ManagedTable 默认拒收表名 <target_name>_rejects
+        ImportRequest req;
+        req.path = bad_csv.string();
+        req.target_name = "malformed_orders";
+        req.mode = ImportMode::ManagedTable;
+        req.csv.store_rejects = true;
+        auto imp = ingest->import_data(req);
+        AURRY_EXPECT_TRUE(imp.has_value());
+        AURRY_EXPECT_EQ(imp->row_count, 3);
+        AURRY_EXPECT_EQ(imp->rejected_row_count, 2);
+        AURRY_EXPECT_EQ(imp->rejects_table_name, std::string("malformed_orders_rejects"));
+
+        auto sum_q = engine->execute_sync(
+            "SELECT CAST(SUM(amt) AS VARCHAR) FROM malformed_orders");
+        AURRY_EXPECT_TRUE(sum_q.has_value());
+        AURRY_EXPECT_EQ(sum_q->rows[0][0].text, std::string("90.50"));
+
+        auto rej_q = engine->execute_sync("SELECT COUNT(*) FROM malformed_orders_rejects");
+        AURRY_EXPECT_TRUE(rej_q.has_value());
+        AURRY_EXPECT_EQ(rej_q->rows[0][0].text, std::string("2"));
+
+        // 重复覆盖导入不应累加旧拒收行
+        auto imp_again = ingest->import_data(req);
+        AURRY_EXPECT_TRUE(imp_again.has_value());
+        AURRY_EXPECT_EQ(imp_again->rejected_row_count, 2);
+
+        // 自定义拒收表名 + rejects_limit = 1
+        ImportRequest lim_req;
+        lim_req.path = bad_csv.string();
+        lim_req.target_name = "malformed_orders_lim";
+        lim_req.mode = ImportMode::ManagedTable;
+        lim_req.csv.store_rejects = true;
+        lim_req.csv.rejects_table = "custom_order_rejects";
+        lim_req.csv.rejects_limit = 1;
+        auto lim_imp = ingest->import_data(lim_req);
+        AURRY_EXPECT_TRUE(lim_imp.has_value());
+        AURRY_EXPECT_EQ(lim_imp->row_count, 3);
+        AURRY_EXPECT_EQ(lim_imp->rejects_table_name, std::string("custom_order_rejects"));
+        AURRY_EXPECT_EQ(lim_imp->rejected_row_count, 1);
+    }
+
+    // 7b. 第 2,400 行（> 2,000 行且在 20,480 行采样窗内）才出现 18 位长编码与前导零编码，必须保持 VARCHAR
+    {
+        const fs::path late_id_csv = dir / "late_protected_ids.csv";
+        std::string body = "seq,account_no,dept_code,amt\n";
+        body.reserve(128 * 1024);
+        for (int i = 1; i <= 2500; ++i) {
+            if (i == 2400) {
+                body += std::to_string(i) + ",110101199001011234,000789,12.50\n";
+            } else {
+                body += std::to_string(i) + "," + std::to_string(1000 + i) + "," +
+                        std::to_string(10 + (i % 80)) + ",1.00\n";
+            }
+        }
+        write_bytes(late_id_csv, body);
+
+        auto prev = ingest->preview_file(late_id_csv.string());
+        AURRY_EXPECT_TRUE(prev.has_value());
+        AURRY_EXPECT_TRUE(contains_str(prev->protected_id_columns, "account_no"));
+        AURRY_EXPECT_TRUE(contains_str(prev->protected_id_columns, "dept_code"));
+
+        ImportRequest req;
+        req.path = late_id_csv.string();
+        req.target_name = "late_ids_tbl";
+        req.mode = ImportMode::ManagedTable;
+        auto imp = ingest->import_data(req);
+        AURRY_EXPECT_TRUE(imp.has_value());
+        AURRY_EXPECT_EQ(imp->row_count, 2500);
+
+        auto desc = engine->describe_sql("SELECT account_no, dept_code, amt FROM late_ids_tbl");
+        AURRY_EXPECT_TRUE(desc.has_value());
+        AURRY_EXPECT_EQ((*desc)[0].duckdb_type, std::string("VARCHAR"));
+        AURRY_EXPECT_EQ((*desc)[1].duckdb_type, std::string("VARCHAR"));
+        AURRY_EXPECT_TRUE((*desc)[2].duckdb_type.rfind("DECIMAL(", 0) == 0);
+
+        auto q = engine->execute_sync(
+            "SELECT account_no, dept_code FROM late_ids_tbl WHERE seq = 2400");
+        AURRY_EXPECT_TRUE(q.has_value());
+        AURRY_EXPECT_EQ(q->rows.size(), 1u);
+        AURRY_EXPECT_EQ(q->rows[0][0].text, std::string("110101199001011234"));
+        AURRY_EXPECT_EQ(q->rows[0][1].text, std::string("000789"));
+    }
+
+    // 7c. 反斜杠转义引号、跨越 512 KiB 边界的多行引号字段、注释行与非标准分隔符
+    {
+        // 反斜杠转义引号
+        const fs::path bs_csv = dir / "backslash_escape.csv";
+        write_bytes(bs_csv,
+                    "id,note,amt\n"
+                    "1,\"hello \\\"quoted\\\", world\",12.34\n"
+                    "2,\"plain text\",56.78\n");
+
+        auto bs_prev = ingest->preview_file(bs_csv.string());
+        AURRY_EXPECT_TRUE(bs_prev.has_value());
+        AURRY_EXPECT_EQ(bs_prev->columns.size(), 3u);
+        AURRY_EXPECT_EQ(bs_prev->sample_rows.size(), 2u);
+        AURRY_EXPECT_EQ(bs_prev->sample_rows[0][1].text, std::string("hello \"quoted\", world"));
+
+        ImportRequest bs_req;
+        bs_req.path = bs_csv.string();
+        bs_req.target_name = "bs_escape_tbl";
+        bs_req.mode = ImportMode::ManagedTable;
+        auto bs_imp = ingest->import_data(bs_req);
+        AURRY_EXPECT_TRUE(bs_imp.has_value());
+        AURRY_EXPECT_EQ(bs_imp->row_count, 2);
+        auto bs_q = engine->execute_sync("SELECT note, CAST(amt AS VARCHAR) FROM bs_escape_tbl ORDER BY id");
+        AURRY_EXPECT_TRUE(bs_q.has_value());
+        AURRY_EXPECT_EQ(bs_q->rows[0][0].text, std::string("hello \"quoted\", world"));
+        AURRY_EXPECT_EQ(bs_q->rows[0][1].text, std::string("12.34"));
+
+        // 跨越 512 KiB 边界的多行引号字段
+        const fs::path ml_csv = dir / "multiline_over_512k.csv";
+        std::string huge_note;
+        huge_note.reserve(600 * 1024);
+        for (int i = 0; i < 6000; ++i) {
+            huge_note += "multiline_chunk_" + std::to_string(i) + "_0123456789abcdef0123456789abcdef"
+                         "0123456789abcdef0123456789abcdef0123456789abcdef\n";
+        }
+        std::string ml_content = "id,note,amt\n1,\"" + huge_note + "\",100.50\n2,\"tail_row\",200.25\n";
+        AURRY_EXPECT_TRUE(ml_content.size() > 512 * 1024);
+        write_bytes(ml_csv, ml_content);
+
+        auto ml_prev = ingest->preview_file(ml_csv.string());
+        AURRY_EXPECT_TRUE(ml_prev.has_value());
+        AURRY_EXPECT_EQ(ml_prev->columns.size(), 3u);
+        AURRY_EXPECT_EQ(ml_prev->sample_rows.size(), 2u);
+        AURRY_EXPECT_EQ(ml_prev->sample_rows[1][1].text, std::string("tail_row"));
+
+        ImportRequest ml_req;
+        ml_req.path = ml_csv.string();
+        ml_req.target_name = "ml_512k_tbl";
+        ml_req.mode = ImportMode::ManagedTable;
+        auto ml_imp = ingest->import_data(ml_req);
+        AURRY_EXPECT_TRUE(ml_imp.has_value());
+        AURRY_EXPECT_EQ(ml_imp->row_count, 2);
+
+        // 非标准分隔符 '^' + 注释行 '#'
+        const fs::path caret_csv = dir / "caret_comment.csv";
+        write_bytes(caret_csv,
+                    "# generated header comment\n"
+                    "code^label^amt\n"
+                    "0001^alpha^10.25\n"
+                    "# mid-file comment\n"
+                    "0002^beta^20.75\n");
+
+        CsvImportOptions caret_opts;
+        caret_opts.comment_char = '#';
+        auto c_prev = ingest->preview_file(caret_csv.string(), caret_opts);
+        AURRY_EXPECT_TRUE(c_prev.has_value());
+        AURRY_EXPECT_EQ(c_prev->detected_delimiter, '^');
+        AURRY_EXPECT_EQ(c_prev->columns.size(), 3u);
+        AURRY_EXPECT_EQ(c_prev->sample_rows.size(), 2u);
+
+        ImportRequest c_req;
+        c_req.path = caret_csv.string();
+        c_req.target_name = "caret_comment_tbl";
+        c_req.mode = ImportMode::ManagedTable;
+        c_req.csv = caret_opts;
+        auto c_imp = ingest->import_data(c_req);
+        AURRY_EXPECT_TRUE(c_imp.has_value());
+        AURRY_EXPECT_EQ(c_imp->row_count, 2);
+        auto c_sum = engine->execute_sync(
+            "SELECT CAST(SUM(amt) AS VARCHAR) FROM caret_comment_tbl");
+        AURRY_EXPECT_TRUE(c_sum.has_value());
+        AURRY_EXPECT_EQ(c_sum->rows[0][0].text, std::string("31.00"));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -815,6 +1021,7 @@ int main() {
     test_folder_batch_and_external_link_immutability(engine.get(), ingest.get(), tmp.path);
     test_aurrydb_save_close_reopen_roundtrip(compiler.get(), tmp.path);
     test_5m_scale_benchmark_and_offline_settings(compiler.get());
+    test_duckdb_sniff_csv_rejects_and_dialects(engine.get(), ingest.get(), tmp.path);
 
     return aurry_test_summary("test_e2e_ingest_roundtrip");
 }

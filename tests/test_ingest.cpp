@@ -1375,6 +1375,105 @@ void test_full_ingest_and_export_with_real_engine(const fs::path& tmp) {
     AURRY_EXPECT_EQ(p_6k->sample_rows[9][1].text, std::string("000009"));
 }
 
+// ============================================================================
+// 6. DuckDB sniff_csv 方言嗅探、DECIMAL(w,s) 保留与 store_rejects 拒收表单元测试
+// ============================================================================
+void test_duckdb_sniff_csv_rejects_and_decimals(const fs::path& tmp) {
+    using namespace aurry;
+
+    // 6.1 默认字段向后兼容校验
+    {
+        CsvImportOptions default_opts;
+        AURRY_EXPECT_FALSE(default_opts.store_rejects);
+        AURRY_EXPECT_TRUE(default_opts.rejects_table.empty());
+        AURRY_EXPECT_EQ(default_opts.rejects_limit, static_cast<int64_t>(0));
+        AURRY_EXPECT_EQ(default_opts.escape_char, '\0');
+        AURRY_EXPECT_EQ(default_opts.comment_char, '\0');
+
+        ImportResult default_res;
+        AURRY_EXPECT_EQ(default_res.rejected_row_count, static_cast<int64_t>(0));
+        AURRY_EXPECT_TRUE(default_res.rejects_table_name.empty());
+    }
+
+    auto engine = create_duckdb_engine();
+    AURRY_EXPECT_TRUE(engine->open_scratch().has_value());
+    auto ingest = create_ingest_service(engine.get());
+
+    // 6.2 单文件 CSV 异常行拒收 + 原生 DECIMAL(18,2) 汇总
+    {
+        fs::path csv_path = tmp / "unit_rejects.csv";
+        write_bytes(csv_path,
+                    "id,code,amt\n"
+                    "1,000101,10.10\n"
+                    "2,000102,20.20,BROKEN_EXTRA\n"
+                    "3,000103,30.30\n");
+
+        ImportRequest req;
+        req.path = csv_path.string();
+        req.target_name = "u_rejects_tbl";
+        req.mode = ImportMode::ManagedTable;
+        req.csv.store_rejects = true;
+        auto imp = ingest->import_data(req);
+        AURRY_EXPECT_TRUE(imp.has_value());
+        AURRY_EXPECT_EQ(imp->row_count, static_cast<int64_t>(2));
+        AURRY_EXPECT_EQ(imp->rejected_row_count, static_cast<int64_t>(1));
+        AURRY_EXPECT_EQ(imp->rejects_table_name, std::string("u_rejects_tbl_rejects"));
+
+        auto desc = engine->describe_sql("SELECT code, amt FROM u_rejects_tbl");
+        AURRY_EXPECT_TRUE(desc.has_value());
+        AURRY_EXPECT_EQ((*desc)[0].duckdb_type, std::string("VARCHAR"));
+        AURRY_EXPECT_TRUE((*desc)[1].duckdb_type.rfind("DECIMAL(", 0) == 0);
+
+        auto sum_q = engine->execute_sync("SELECT CAST(SUM(amt) AS VARCHAR) FROM u_rejects_tbl");
+        AURRY_EXPECT_TRUE(sum_q.has_value());
+        AURRY_EXPECT_EQ(sum_q->rows[0][0].text, std::string("40.40"));
+    }
+
+    // 6.3 文件夹批量 CSV（原生多文件 fast path）store_rejects + DECIMAL(w,s) 保留
+    {
+        fs::path batch_dir = tmp / "unit_batch_rejects";
+        fs::create_directories(batch_dir);
+        write_bytes(batch_dir / "f1.csv",
+                    "id,amt\n1,10.10\n2,20.20,EXTRA_BAD\n3,30.30\n");
+        write_bytes(batch_dir / "f2.csv",
+                    "id,amt\n4,40.40\n5,50.50\n");
+
+        // ExternalView + store_rejects 必须返回 InvalidArgument
+        ImportRequest bad_folder_view;
+        bad_folder_view.path = batch_dir.string();
+        bad_folder_view.target_name = "u_batch_bad_view";
+        bad_folder_view.format = SourceFormat::FolderBatch;
+        bad_folder_view.mode = ImportMode::ExternalView;
+        bad_folder_view.folder.glob_pattern = "*.csv";
+        bad_folder_view.folder.csv_options.store_rejects = true;
+        auto bad_fv = ingest->import_data(bad_folder_view);
+        AURRY_EXPECT_FALSE(bad_fv.has_value());
+        AURRY_EXPECT_EQ(static_cast<int>(bad_fv.error().code),
+                        static_cast<int>(ErrorCode::InvalidArgument));
+
+        ImportRequest req;
+        req.path = batch_dir.string();
+        req.target_name = "u_batch_rej_tbl";
+        req.format = SourceFormat::FolderBatch;
+        req.mode = ImportMode::ManagedTable;
+        req.folder.glob_pattern = "*.csv";
+        req.folder.csv_options.store_rejects = true;
+        auto imp = ingest->import_data(req);
+        AURRY_EXPECT_TRUE(imp.has_value());
+        AURRY_EXPECT_EQ(imp->row_count, static_cast<int64_t>(4));
+        AURRY_EXPECT_EQ(imp->rejected_row_count, static_cast<int64_t>(1));
+        AURRY_EXPECT_EQ(imp->rejects_table_name, std::string("u_batch_rej_tbl_rejects"));
+
+        auto desc = engine->describe_sql("SELECT amt FROM u_batch_rej_tbl");
+        AURRY_EXPECT_TRUE(desc.has_value());
+        AURRY_EXPECT_TRUE((*desc)[0].duckdb_type.rfind("DECIMAL(", 0) == 0);
+
+        auto sum_q = engine->execute_sync("SELECT CAST(SUM(amt) AS VARCHAR) FROM u_batch_rej_tbl");
+        AURRY_EXPECT_TRUE(sum_q.has_value());
+        AURRY_EXPECT_EQ(sum_q->rows[0][0].text, std::string("131.30"));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1384,5 +1483,6 @@ int main() {
     test_xlsx_writer_reader_roundtrip(scope.dir);
     test_xlsx_shared_strings_and_1904_dates(scope.dir);
     test_full_ingest_and_export_with_real_engine(scope.dir);
+    test_duckdb_sniff_csv_rejects_and_decimals(scope.dir);
     return aurry_test_summary("test_ingest");
 }
