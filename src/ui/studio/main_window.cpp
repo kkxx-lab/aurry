@@ -5155,9 +5155,20 @@ void MainWindow::openImportWizard(const QString& initialPath) {
         if (!primaryRel.isEmpty()) {
             createSheetFromRelation(primaryRel);
         }
-        if (res.created_relations.size() > 1) {
+        if (res.created_relations.size() > 1 && res.rejected_row_count > 0) {
+            d_->showTransientStatus(
+                QStringLiteral("已批量导入 %1 张数据表，%2 行异常数据已写入拒收表 %3")
+                    .arg(res.created_relations.size())
+                    .arg(res.rejected_row_count)
+                    .arg(studio::toQ(res.rejects_table_name)));
+        } else if (res.created_relations.size() > 1) {
             d_->showTransientStatus(
                 QStringLiteral("已批量导入 %1 张数据表").arg(res.created_relations.size()));
+        } else if (res.rejected_row_count > 0) {
+            d_->showTransientStatus(
+                QStringLiteral("导入完成，已将 %1 行异常数据写入拒收表 %2")
+                    .arg(res.rejected_row_count)
+                    .arg(studio::toQ(res.rejects_table_name)));
         }
     });
     dlg.exec();
@@ -5177,6 +5188,12 @@ void MainWindow::openClipboardImportWizard(const QString& initialText) {
                                                   : QString());
         if (!primaryRel.isEmpty()) {
             createSheetFromRelation(primaryRel);
+        }
+        if (res.rejected_row_count > 0) {
+            d_->showTransientStatus(
+                QStringLiteral("导入完成，已将 %1 行异常数据写入拒收表 %2")
+                    .arg(res.rejected_row_count)
+                    .arg(studio::toQ(res.rejects_table_name)));
         }
     });
     dlg.exec();

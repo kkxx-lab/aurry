@@ -204,19 +204,459 @@ struct SqliteStmtGuard {
     }
 }
 
+constexpr int64_t kCsvSniffSampleSize = 20480;
+
+[[nodiscard]] LogicalCategory duckdb_type_to_category(std::string_view type_str) {
+    const std::string up = to_upper_ascii(type_str);
+    if (up.find("DECIMAL") != std::string::npos || up.find("NUMERIC") != std::string::npos) {
+        return LogicalCategory::Decimal;
+    }
+    if (up == "DOUBLE" || up == "FLOAT" || up == "REAL" || up == "FLOAT4" || up == "FLOAT8") {
+        return LogicalCategory::Float;
+    }
+    if (up.find("INT") != std::string::npos || up == "BIGINT" || up == "SMALLINT" ||
+        up == "TINYINT" || up == "HUGEINT" || up == "UBIGINT" || up == "UINTEGER" ||
+        up == "USMALLINT" || up == "UTINYINT" || up == "UHUGEINT") {
+        return LogicalCategory::Integer;
+    }
+    if (up == "BOOLEAN" || up == "BOOL") {
+        return LogicalCategory::Boolean;
+    }
+    if (up == "DATE") {
+        return LogicalCategory::Date;
+    }
+    if (up.find("TIMESTAMP") != std::string::npos || up.find("TIME") != std::string::npos) {
+        return LogicalCategory::Timestamp;
+    }
+    if (up == "BLOB" || up == "BYTEA") {
+        return LogicalCategory::Blob;
+    }
+    return LogicalCategory::Text;
+}
+
+[[nodiscard]] char parse_sniff_char(std::string_view raw) noexcept {
+    if (raw.empty() || raw == "(empty)") return '\0';
+    return raw.size() == 1 ? raw[0] : '\0';
+}
+
+[[nodiscard]] std::string_view trim_ascii_sv(std::string_view s) noexcept {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' ||
+                          s.front() == '\n')) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() &&
+           (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+// 检测纯十进制数字形态（不含科学计数法 e/E，用于将 DuckDB 推断的 DOUBLE 精确保留为 DECIMAL(w,s)）
+[[nodiscard]] bool parse_plain_decimal_shape(std::string_view raw,
+                                             size_t& int_digits,
+                                             size_t& frac_digits,
+                                             bool& has_dot) noexcept {
+    std::string_view s = trim_ascii_sv(raw);
+    if (s.empty()) return false;
+    if (s.front() == '+' || s.front() == '-') s.remove_prefix(1);
+    if (s.empty()) return false;
+    int_digits = 0;
+    frac_digits = 0;
+    has_dot = false;
+    for (char c : s) {
+        if (c == '.') {
+            if (has_dot) return false;
+            has_dot = true;
+        } else if (c >= '0' && c <= '9') {
+            if (has_dot) {
+                ++frac_digits;
+            } else {
+                ++int_digits;
+            }
+        } else {
+            return false;
+        }
+    }
+    return (int_digits + frac_digits) > 0;
+}
+
+[[nodiscard]] bool is_decimal_duckdb_type(std::string_view type_str) {
+    const std::string up = to_upper_ascii(type_str);
+    return up.rfind("DECIMAL(", 0) == 0;
+}
+
+[[nodiscard]] bool parse_decimal_dims(std::string_view type_str,
+                                      size_t& out_width,
+                                      size_t& out_scale) noexcept {
+    if (type_str.size() < 11) return false;
+    const size_t lp = type_str.find('(');
+    const size_t comma = type_str.find(',', lp == std::string_view::npos ? 0 : lp);
+    const size_t rp = type_str.find(')', comma == std::string_view::npos ? 0 : comma);
+    if (lp == std::string_view::npos || comma == std::string_view::npos ||
+        rp == std::string_view::npos || comma <= lp + 1 || rp <= comma + 1) {
+        return false;
+    }
+    auto w = parse_int64_ascii(trim_ascii_sv(type_str.substr(lp + 1, comma - lp - 1)));
+    auto s = parse_int64_ascii(trim_ascii_sv(type_str.substr(comma + 1, rp - comma - 1)));
+    if (!w.has_value() || !s.has_value() || *w <= 0 || *s < 0 || *s > *w) {
+        return false;
+    }
+    out_width = static_cast<size_t>(*w);
+    out_scale = static_cast<size_t>(*s);
+    return true;
+}
+
+[[nodiscard]] std::string resolve_rejects_table_name(std::string_view target_name,
+                                                     const CsvImportOptions& opts) {
+    if (!opts.rejects_table.empty()) {
+        return opts.rejects_table;
+    }
+    return std::string(target_name) + "_rejects";
+}
+
+[[nodiscard]] int64_t query_rejects_row_count(IQueryEngine* engine,
+                                              std::string_view rejects_table) {
+    if (engine == nullptr || rejects_table.empty()) return 0;
+    auto cnt = engine->count_rows("SELECT * FROM " + quote_ident(rejects_table));
+    return cnt.has_value() ? *cnt : 0;
+}
+
+// DuckDB read_csv(..., store_rejects = true) 默认在当前连接的 temp.main 中建拒收表；
+// 在同一 execute_ddl 脚本中将其物化为 main 持久表并清理临时表，确保跨泳道/工作台/存盘可查
+void append_promote_rejects_ddl(std::string& ddl,
+                                std::string_view tmp_rejects_table,
+                                std::string_view final_rejects_table,
+                                bool replace_if_exists) {
+    if (tmp_rejects_table.empty() || final_rejects_table.empty()) return;
+    const std::string rep = replace_if_exists ? "CREATE OR REPLACE TABLE " : "CREATE TABLE ";
+    ddl += ";\n" + rep + quote_ident(final_rejects_table) +
+           " AS SELECT * FROM temp.main." + quote_ident(tmp_rejects_table) +
+           ";\nDROP TABLE IF EXISTS temp.main." + quote_ident(tmp_rejects_table);
+}
+
+// 构造 sniff_csv(...) 表达式参数串
+[[nodiscard]] std::string build_sniff_csv_call(std::string_view utf8_path,
+                                               const CsvImportOptions& opts,
+                                               char override_delim,
+                                               bool force_ignore_errors) {
+    std::string call = "sniff_csv(" + quote_literal(utf8_path);
+    call += ", sample_size = " + std::to_string(kCsvSniffSampleSize);
+    const char effective_delim = (override_delim != '\0') ? override_delim : opts.delimiter;
+    if (effective_delim != '\0') {
+        call += ", delim = " + quote_literal(std::string(1, effective_delim));
+    }
+    // 仅当用户显式指定非默认引号字符时覆盖，保留默认 '"' 让 DuckDB 自动识别引号与反斜杠转义
+    if (opts.quote_char != '\0' && opts.quote_char != '"') {
+        call += ", quote = " + quote_literal(std::string(1, opts.quote_char));
+    }
+    if (opts.escape_char != '\0') {
+        call += ", escape = " + quote_literal(std::string(1, opts.escape_char));
+    }
+    if (opts.comment_char != '\0') {
+        call += ", comment = " + quote_literal(std::string(1, opts.comment_char));
+    }
+    if (opts.skip_rows >= 0) {
+        call += ", skip = " + std::to_string(opts.skip_rows);
+    }
+    if (!opts.has_header) {
+        call += ", header = false";
+    }
+    if (force_ignore_errors || opts.store_rejects) {
+        call += ", ignore_errors = true";
+    }
+    call += ")";
+    return call;
+}
+
+// 通过 DuckDB 2.0.1 sniff_csv 嗅探方言与列模式，并扫描最多 20,480 行样本完成长编码 VARCHAR 保护与 DECIMAL(w,s) 精度保留
+[[nodiscard]] Result<CsvSniffResult> sniff_csv_with_duckdb(
+    IQueryEngine* engine,
+    std::string_view path,
+    const CsvImportOptions& opts,
+    int32_t max_sample_rows,
+    bool already_utf8 = false,
+    FileEncoding known_encoding = FileEncoding::Auto) {
+    if (engine == nullptr) {
+        return CsvSniffer::sniff_file(path, opts, max_sample_rows);
+    }
+
+    std::error_code ec;
+    fs::path fpath(path);
+    if (!fs::exists(fpath, ec) || ec) {
+        return Error::make(ErrorCode::NotFound, "CSV 文件不存在", std::string(path));
+    }
+
+    // 1. 保持 EncodingDetector 前置：检测编码，非 UTF-8 文件转码为临时 UTF-8 文件再交由 DuckDB 读取
+    FileEncoding enc = (known_encoding != FileEncoding::Auto) ? known_encoding : opts.encoding;
+    if (enc == FileEncoding::Auto) {
+        if (already_utf8) {
+            enc = FileEncoding::Utf8;
+        } else {
+            AURRY_TRY(det, EncodingDetector::detect_from_file(path));
+            enc = det.encoding;
+        }
+    }
+
+    TempFileGuard tmp_utf8;
+    std::string utf8_path(path);
+    const bool is_utf8 = (enc == FileEncoding::Utf8 || enc == FileEncoding::Utf8Bom);
+    if (!already_utf8 && !is_utf8) {
+        auto tmp_dir = resolve_temp_dir(engine);
+        tmp_utf8 = TempFileGuard(tmp_dir / (generate_id("aurry_sniff_utf8") + ".csv"));
+        AURRY_TRY(written_bytes,
+                  EncodingDetector::transcode_file_to_utf8(path, tmp_utf8.path.string(), enc));
+        (void)written_bytes;
+        utf8_path = tmp_utf8.path.string();
+    }
+
+    auto run_sniff_query = [&](char override_delim,
+                               bool force_ignore_errors) -> Result<QueryResultTable> {
+        const std::string call = build_sniff_csv_call(utf8_path, opts, override_delim,
+                                                      force_ignore_errors);
+        const std::string sql =
+            "WITH s AS (SELECT * FROM " + call + ") "
+            "SELECT s.Delimiter, s.Quote, s.Escape, s.Comment, s.SkipRows, s.HasHeader, "
+            "       s.Columns[i].name AS col_name, s.Columns[i].type AS col_type "
+            "FROM s, range(1, len(s.Columns) + 1) AS r(i) "
+            "ORDER BY i";
+        return engine->execute_sync(sql, 4096);
+    };
+
+    auto sniff_tbl = run_sniff_query('\0', opts.store_rejects);
+    if (!sniff_tbl.has_value() && !opts.store_rejects) {
+        // 含异常行或特殊方言时允许 ignore_errors 重试嗅探
+        sniff_tbl = run_sniff_query('\0', true);
+    }
+    if (!sniff_tbl.has_value()) {
+        // 空文件或极端退化情形回退本地只读探测以保留优雅降级
+        auto fallback = CsvSniffer::sniff_file(utf8_path, opts, max_sample_rows);
+        if (fallback.has_value()) {
+            fallback->detected_encoding = enc;
+            return fallback;
+        }
+        return sniff_tbl.error();
+    }
+
+    // 若用户未指定分隔符且 DuckDB 仅嗅探出 1 列，探测常见非标准分隔符（^ / ~ / :）
+    if (opts.delimiter == '\0' && sniff_tbl->rows.size() == 1 &&
+        sniff_tbl->rows[0].size() >= 8 && !sniff_tbl->rows[0][6].is_null) {
+        const std::string& single_col_name = sniff_tbl->rows[0][6].text;
+        for (char cand : {'^', '~', ':'}) {
+            if (single_col_name.find(cand) != std::string::npos) {
+                auto retry = run_sniff_query(cand, opts.store_rejects);
+                if (retry.has_value() && retry->rows.size() > 1) {
+                    sniff_tbl = std::move(retry);
+                    break;
+                }
+            }
+        }
+    }
+
+    CsvSniffResult res;
+    res.detected_encoding = enc;
+    if (sniff_tbl->rows.empty() || sniff_tbl->rows[0].size() < 8) {
+        res.delimiter = (opts.delimiter != '\0') ? opts.delimiter : ',';
+        res.quote_char = opts.quote_char;
+        res.escape_char = opts.escape_char;
+        res.comment_char = opts.comment_char;
+        res.skip_rows = std::max<int32_t>(0, opts.skip_rows);
+        res.has_header = opts.has_header;
+        return res;
+    }
+
+    const auto& meta_row = sniff_tbl->rows[0];
+    const char sniffed_delim =
+        meta_row[0].is_null ? '\0' : parse_sniff_char(meta_row[0].text);
+    res.delimiter = (opts.delimiter != '\0')
+                        ? opts.delimiter
+                        : (sniffed_delim != '\0' ? sniffed_delim : ',');
+
+    const char sniffed_quote =
+        meta_row[1].is_null ? '\0' : parse_sniff_char(meta_row[1].text);
+    res.quote_char = (opts.quote_char != '\0' && opts.quote_char != '"')
+                         ? opts.quote_char
+                         : sniffed_quote;
+
+    const char sniffed_escape =
+        meta_row[2].is_null ? '\0' : parse_sniff_char(meta_row[2].text);
+    res.escape_char = (opts.escape_char != '\0') ? opts.escape_char : sniffed_escape;
+
+    const char sniffed_comment =
+        meta_row[3].is_null ? '\0' : parse_sniff_char(meta_row[3].text);
+    res.comment_char = (opts.comment_char != '\0') ? opts.comment_char : sniffed_comment;
+
+    if (opts.skip_rows >= 0) {
+        res.skip_rows = opts.skip_rows;
+    } else if (!meta_row[4].is_null) {
+        if (auto sk = parse_int64_ascii(meta_row[4].text)) {
+            res.skip_rows = static_cast<int32_t>(std::max<int64_t>(0, *sk));
+        }
+    }
+
+    if (!opts.has_header) {
+        res.has_header = false;
+    } else if (!meta_row[5].is_null) {
+        const std::string hh = to_lower_ascii(meta_row[5].text);
+        res.has_header = (hh == "true" || hh == "1" || hh == "t");
+    }
+
+    res.columns.reserve(sniff_tbl->rows.size());
+    for (const auto& r : sniff_tbl->rows) {
+        if (r.size() < 8) continue;
+        ColumnSchema col;
+        col.name = r[6].is_null ? ("column_" + std::to_string(res.columns.size() + 1)) : r[6].text;
+        col.duckdb_type = r[7].is_null ? "VARCHAR" : r[7].text;
+        col.category = duckdb_type_to_category(col.duckdb_type);
+        col.nullable = true;
+        col.is_code_like = false;
+        res.columns.push_back(std::move(col));
+    }
+
+    // 2. 使用 DuckDB 以 all_varchar = true 扫描最多 20,480 行样本：
+    //    - 识别 15+ 位长编码与前导零编码（覆盖为 VARCHAR）
+    //    - 对 DuckDB 推断为 DOUBLE/FLOAT 的精确小数列保留 DECIMAL(w,s)
+    //    - 同时提取前 max_sample_rows 行预览数据
+    std::string sample_expr = "read_csv(" + quote_literal(utf8_path);
+    sample_expr += ", delim = " + quote_literal(std::string(1, res.delimiter));
+    if (res.quote_char != '\0') {
+        sample_expr += ", quote = " + quote_literal(std::string(1, res.quote_char));
+    } else if (res.escape_char == '\0') {
+        sample_expr += ", quote = ''";
+    }
+    if (res.escape_char != '\0') {
+        sample_expr += ", escape = " + quote_literal(std::string(1, res.escape_char));
+    }
+    if (res.comment_char != '\0') {
+        sample_expr += ", comment = " + quote_literal(std::string(1, res.comment_char));
+    }
+    sample_expr += ", header = ";
+    sample_expr += (res.has_header ? "true" : "false");
+    if (res.skip_rows > 0) {
+        sample_expr += ", skip = " + std::to_string(res.skip_rows);
+    }
+    sample_expr += ", auto_detect = true, all_varchar = true, ignore_errors = true)";
+
+    const int64_t scan_limit = std::max<int64_t>(
+        kCsvSniffSampleSize, static_cast<int64_t>(std::max<int32_t>(0, max_sample_rows)));
+    const std::string sample_sql =
+        "SELECT * FROM " + sample_expr + " LIMIT " + std::to_string(scan_limit);
+
+    std::unordered_set<std::string> forced_set(opts.force_varchar_columns.begin(),
+                                               opts.force_varchar_columns.end());
+    auto sample_tbl = engine->execute_sync(sample_sql, scan_limit);
+
+    const size_t n_cols = res.columns.size();
+    std::vector<bool> col_code_like(n_cols, false);
+    std::vector<bool> col_all_decimal(n_cols, true);
+    std::vector<bool> col_has_frac(n_cols, false);
+    std::vector<size_t> col_non_empty(n_cols, 0);
+    std::vector<size_t> col_max_int(n_cols, 0);
+    std::vector<size_t> col_max_frac(n_cols, 0);
+
+    if (sample_tbl.has_value()) {
+        for (const auto& row : sample_tbl->rows) {
+            const size_t limit_c = std::min(n_cols, row.size());
+            for (size_t c = 0; c < limit_c; ++c) {
+                if (row[c].is_null) continue;
+                const std::string_view tv = trim_ascii_sv(row[c].text);
+                if (tv.empty()) continue;
+                ++col_non_empty[c];
+
+                if (opts.protect_long_ids && !col_code_like[c] &&
+                    CsvSniffer::is_protected_code_value(tv)) {
+                    col_code_like[c] = true;
+                }
+
+                if (col_all_decimal[c] &&
+                    (res.columns[c].category == LogicalCategory::Float ||
+                     res.columns[c].category == LogicalCategory::Decimal)) {
+                    size_t idig = 0, fdig = 0;
+                    bool hdot = false;
+                    if (parse_plain_decimal_shape(tv, idig, fdig, hdot)) {
+                        col_max_int[c] = std::max(col_max_int[c], idig);
+                        col_max_frac[c] = std::max(col_max_frac[c], fdig);
+                        if (hdot && fdig > 0) col_has_frac[c] = true;
+                    } else {
+                        col_all_decimal[c] = false;
+                    }
+                }
+            }
+        }
+    }
+
+    for (size_t c = 0; c < n_cols; ++c) {
+        auto& col = res.columns[c];
+        const bool forced = forced_set.contains(col.name);
+        if (forced || col_code_like[c]) {
+            col.duckdb_type = "VARCHAR";
+            col.category = LogicalCategory::Text;
+            col.is_code_like = true;
+            res.protected_id_columns.push_back(col.name);
+        } else if (col.category == LogicalCategory::Float &&
+                   col_non_empty[c] > 0 && col_all_decimal[c] &&
+                   col_has_frac[c] && col_max_frac[c] <= 10 &&
+                   (col_max_int[c] + col_max_frac[c]) <= 36) {
+            const size_t scale = col_max_frac[c];
+            const size_t width =
+                std::min<size_t>(38, std::max<size_t>(18, col_max_int[c] + scale + 2));
+            col.duckdb_type = "DECIMAL(" + std::to_string(width) + "," + std::to_string(scale) + ")";
+            col.category = LogicalCategory::Decimal;
+        }
+    }
+
+    if (sample_tbl.has_value() && max_sample_rows > 0) {
+        const size_t preview_count = std::min<size_t>(
+            sample_tbl->rows.size(), static_cast<size_t>(max_sample_rows));
+        res.sample_rows.reserve(preview_count);
+        for (size_t r = 0; r < preview_count; ++r) {
+            std::vector<CellValue> out_row;
+            out_row.reserve(n_cols);
+            for (size_t c = 0; c < n_cols; ++c) {
+                if (c >= sample_tbl->rows[r].size() || sample_tbl->rows[r][c].is_null) {
+                    out_row.push_back(CellValue::null_val());
+                } else {
+                    const std::string& val = sample_tbl->rows[r][c].text;
+                    std::optional<double> hint_num;
+                    if (is_numeric_category(res.columns[c].category)) {
+                        hint_num = parse_double_ascii(val);
+                    }
+                    out_row.push_back(CellValue::from_text(val, hint_num));
+                }
+            }
+            res.sample_rows.push_back(std::move(out_row));
+        }
+    }
+
+    return res;
+}
+
 // 为同质 UTF-8 CSV 文件列表构造 DuckDB 原生多文件 read_csv([...]) 表达式
-// （支持 union_by_name、自定义无冲突 filename 列名及跨文件并集 types={'col':'VARCHAR'} 长编码保护）
+// （支持 union_by_name、自定义无冲突 filename 列名、escape/comment、长编码 VARCHAR / DECIMAL(w,s) 与 store_rejects）
 [[nodiscard]] std::string build_duckdb_multi_csv_expr(
     const std::vector<std::string>& file_paths,
     const CsvSniffResult& base_sniff,
     const CsvImportOptions& opts,
     const std::vector<std::string>& protected_cols,
+    const std::unordered_map<std::string, std::string>& decimal_types,
     bool union_by_name,
-    bool include_filename_col) {
+    bool include_filename_col,
+    std::string_view rejects_table = {}) {
     std::string expr = "read_csv(" + build_duckdb_path_list_literal(file_paths);
     expr += ", delim = " + quote_literal(std::string(1, base_sniff.delimiter));
+    const char effective_escape =
+        (opts.escape_char != '\0') ? opts.escape_char : base_sniff.escape_char;
+    const char effective_comment =
+        (opts.comment_char != '\0') ? opts.comment_char : base_sniff.comment_char;
     if (base_sniff.quote_char != '\0') {
         expr += ", quote = " + quote_literal(std::string(1, base_sniff.quote_char));
+    } else if (effective_escape == '\0') {
+        expr += ", quote = ''";
+    }
+    if (effective_escape != '\0') {
+        expr += ", escape = " + quote_literal(std::string(1, effective_escape));
+    }
+    if (effective_comment != '\0') {
+        expr += ", comment = " + quote_literal(std::string(1, effective_comment));
     }
     expr += ", header = ";
     expr += (base_sniff.has_header ? "true" : "false");
@@ -231,25 +671,38 @@ struct SqliteStmtGuard {
         expr += ", filename = '__aurry_src_filename'";
     }
 
-    std::vector<std::string> varchar_cols;
+    std::vector<std::pair<std::string, std::string>> type_overrides;
     std::unordered_set<std::string> seen;
     for (const auto& col : protected_cols) {
         if (!col.empty() && seen.insert(col).second) {
-            varchar_cols.push_back(col);
+            type_overrides.emplace_back(col, "VARCHAR");
         }
     }
     for (const auto& forced : opts.force_varchar_columns) {
         if (!forced.empty() && seen.insert(forced).second) {
-            varchar_cols.push_back(forced);
+            type_overrides.emplace_back(forced, "VARCHAR");
         }
     }
-    if (!varchar_cols.empty()) {
+    for (const auto& [col_name, dec_type] : decimal_types) {
+        if (!col_name.empty() && is_decimal_duckdb_type(dec_type) && seen.insert(col_name).second) {
+            type_overrides.emplace_back(col_name, dec_type);
+        }
+    }
+    if (!type_overrides.empty()) {
         expr += ", types = {";
-        for (size_t i = 0; i < varchar_cols.size(); ++i) {
+        for (size_t i = 0; i < type_overrides.size(); ++i) {
             if (i > 0) expr += ", ";
-            expr += quote_literal(varchar_cols[i]) + ": 'VARCHAR'";
+            expr += quote_literal(type_overrides[i].first) + ": " +
+                    quote_literal(type_overrides[i].second);
         }
         expr += "}";
+    }
+
+    if (!rejects_table.empty()) {
+        expr += ", store_rejects = true, rejects_table = " + quote_literal(rejects_table);
+        if (opts.rejects_limit > 0) {
+            expr += ", rejects_limit = " + std::to_string(opts.rejects_limit);
+        }
     }
 
     expr += ")";
@@ -272,15 +725,28 @@ struct SqliteStmtGuard {
            "), parse_filename(\"__aurry_src_filename\") AS \"_source_file\" FROM " + reader_expr;
 }
 
-// 为 DuckDB read_csv(...) 构造精确安全表达式（显式注入 types={'col':'VARCHAR'} 长编码保护）
+// 为 DuckDB read_csv(...) 构造精确安全表达式（转发 escape/comment、VARCHAR 长编码保护、DECIMAL(w,s) 精度与 store_rejects）
 [[nodiscard]] std::string build_duckdb_read_csv_expr(
     std::string_view file_path,
     const CsvSniffResult& sniff,
-    const CsvImportOptions& opts) {
+    const CsvImportOptions& opts,
+    std::string_view rejects_table = {}) {
     std::string expr = "read_csv(" + quote_literal(file_path);
     expr += ", delim = " + quote_literal(std::string(1, sniff.delimiter));
+    const char effective_escape =
+        (opts.escape_char != '\0') ? opts.escape_char : sniff.escape_char;
+    const char effective_comment =
+        (opts.comment_char != '\0') ? opts.comment_char : sniff.comment_char;
     if (sniff.quote_char != '\0') {
         expr += ", quote = " + quote_literal(std::string(1, sniff.quote_char));
+    } else if (effective_escape == '\0') {
+        expr += ", quote = ''";
+    }
+    if (effective_escape != '\0') {
+        expr += ", escape = " + quote_literal(std::string(1, effective_escape));
+    }
+    if (effective_comment != '\0') {
+        expr += ", comment = " + quote_literal(std::string(1, effective_comment));
     }
     expr += ", header = ";
     expr += (sniff.has_header ? "true" : "false");
@@ -298,27 +764,42 @@ struct SqliteStmtGuard {
         expr += "]";
     }
 
-    // 收集需要强制 VARCHAR 保护的列名（15+位长编码、前导零编码、用户显式指定列）
-    std::vector<std::string> varchar_cols;
+    // 收集需要显式指定类型的列：长编码/前导零保护 VARCHAR 以及精确 DECIMAL(w,s)
+    std::vector<std::pair<std::string, std::string>> type_overrides;
     std::unordered_set<std::string> seen;
     for (const auto& col : sniff.columns) {
         if (col.is_code_like && seen.insert(col.name).second) {
-            varchar_cols.push_back(col.name);
+            type_overrides.emplace_back(col.name, "VARCHAR");
         }
     }
     for (const auto& forced : opts.force_varchar_columns) {
         if (!forced.empty() && seen.insert(forced).second) {
-            varchar_cols.push_back(forced);
+            type_overrides.emplace_back(forced, "VARCHAR");
+        }
+    }
+    for (const auto& col : sniff.columns) {
+        if (!col.is_code_like &&
+            (col.category == LogicalCategory::Decimal || is_decimal_duckdb_type(col.duckdb_type)) &&
+            is_decimal_duckdb_type(col.duckdb_type) && seen.insert(col.name).second) {
+            type_overrides.emplace_back(col.name, col.duckdb_type);
         }
     }
 
-    if (!varchar_cols.empty()) {
+    if (!type_overrides.empty()) {
         expr += ", types = {";
-        for (size_t i = 0; i < varchar_cols.size(); ++i) {
+        for (size_t i = 0; i < type_overrides.size(); ++i) {
             if (i > 0) expr += ", ";
-            expr += quote_literal(varchar_cols[i]) + ": 'VARCHAR'";
+            expr += quote_literal(type_overrides[i].first) + ": " +
+                    quote_literal(type_overrides[i].second);
         }
         expr += "}";
+    }
+
+    if (!rejects_table.empty()) {
+        expr += ", store_rejects = true, rejects_table = " + quote_literal(rejects_table);
+        if (opts.rejects_limit > 0) {
+            expr += ", rejects_limit = " + std::to_string(opts.rejects_limit);
+        }
     }
 
     expr += ")";
@@ -905,7 +1386,7 @@ Result<ImportPreview> IngestService::preview_file(
 
     switch (fmt) {
         case SourceFormat::Csv: {
-            AURRY_TRY(sniff, CsvSniffer::sniff_file(path, csv_hint, max_sample_rows));
+            AURRY_TRY(sniff, sniff_csv_with_duckdb(engine_, path, csv_hint, max_sample_rows));
             preview.detected_encoding = sniff.detected_encoding;
             preview.detected_delimiter = sniff.delimiter;
             preview.suggested_skip_rows = sniff.skip_rows;
@@ -1057,8 +1538,8 @@ Result<ImportPreview> IngestService::preview_text(
     effective_hint.encoding =
         has_utf8_bom_prefix(text) ? FileEncoding::Utf8Bom : FileEncoding::Utf8;
 
-    AURRY_TRY(sniff, CsvSniffer::sniff_file(tmp_file.path.string(), effective_hint,
-                                            max_sample_rows));
+    AURRY_TRY(sniff, sniff_csv_with_duckdb(engine_, tmp_file.path.string(), effective_hint,
+                                           max_sample_rows, true, effective_hint.encoding));
 
     ImportPreview preview;
     preview.detected_format = SourceFormat::ClipboardText;
@@ -1204,9 +1685,18 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
 
     switch (fmt) {
         case SourceFormat::Csv: {
-            AURRY_TRY(sniff, CsvSniffer::sniff_file(req.path, req.csv, 100));
-            const bool is_utf8 = (sniff.detected_encoding == FileEncoding::Utf8 ||
-                                  sniff.detected_encoding == FileEncoding::Utf8Bom);
+            if (req.mode == ImportMode::ExternalView && req.csv.store_rejects) {
+                return Error::make(
+                    ErrorCode::InvalidArgument,
+                    "外部零拷贝视图不支持异常行拒收表（store_rejects），请使用托管入库模式");
+            }
+
+            FileEncoding enc = req.csv.encoding;
+            if (enc == FileEncoding::Auto) {
+                AURRY_TRY(det, EncodingDetector::detect_from_file(req.path));
+                enc = det.encoding;
+            }
+            const bool is_utf8 = (enc == FileEncoding::Utf8 || enc == FileEncoding::Utf8Bom);
 
             if (req.mode == ImportMode::ExternalView) {
                 if (!is_utf8) {
@@ -1214,6 +1704,7 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                         ErrorCode::InvalidArgument,
                         "非 UTF-8 编码文件（GBK/GB18030/UTF-16）需经流式转码，请使用托管入库模式");
                 }
+                AURRY_TRY(sniff, sniff_csv_with_duckdb(engine_, req.path, req.csv, 0, true, enc));
                 std::string reader_sql = build_duckdb_read_csv_expr(req.path, sniff, req.csv);
                 std::string ddl = replace_kw + "VIEW " + quote_ident(target_name) +
                                   " AS SELECT * FROM " + reader_sql;
@@ -1249,19 +1740,37 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                 }
                 AURRY_TRY(written_bytes,
                           EncodingDetector::transcode_file_to_utf8(
-                              req.path, tmp_utf8.path.string(), sniff.detected_encoding, sub_cb));
+                              req.path, tmp_utf8.path.string(), enc, sub_cb));
                 (void)written_bytes;
                 actual_csv_path = tmp_utf8.path.string();
             }
+
+            AURRY_TRY(sniff,
+                      sniff_csv_with_duckdb(engine_, actual_csv_path, req.csv, 0, true, enc));
 
             if (on_progress && !on_progress(0.65, "正在将 CSV 流式写入托管数据表...")) {
                 return Error::make(ErrorCode::Cancelled, "用户已取消导入");
             }
 
-            std::string reader_sql = build_duckdb_read_csv_expr(actual_csv_path, sniff, req.csv);
+            std::string rejects_table;
+            std::string tmp_rejects_table;
+            if (req.csv.store_rejects) {
+                rejects_table = resolve_rejects_table_name(target_name, req.csv);
+                tmp_rejects_table = generate_id("_aurry_tmp_rej");
+            }
+
+            std::string reader_sql =
+                build_duckdb_read_csv_expr(actual_csv_path, sniff, req.csv, tmp_rejects_table);
             std::string ddl = replace_kw + "TABLE " + quote_ident(target_name) +
                               " AS SELECT * FROM " + reader_sql;
+            append_promote_rejects_ddl(ddl, tmp_rejects_table, rejects_table,
+                                       req.replace_if_exists);
             AURRY_TRY_VOID(engine_->execute_ddl(ddl));
+
+            int64_t rejected_cnt = 0;
+            if (!rejects_table.empty()) {
+                rejected_cnt = query_rejects_row_count(engine_, rejects_table);
+            }
 
             AURRY_TRY(row_cnt, engine_->count_rows("SELECT * FROM " + quote_ident(target_name)));
             AURRY_TRY(desc, engine_->describe_sql("SELECT * FROM " + quote_ident(target_name)));
@@ -1276,7 +1785,9 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                                 static_cast<int32_t>(desc.size()),
                                 elapsed_ms,
                                 std::move(sniff.protected_id_columns),
-                                std::vector<std::string>{target_name}};
+                                std::vector<std::string>{target_name},
+                                rejected_cnt,
+                                std::move(rejects_table)};
         }
 
         case SourceFormat::Xlsx: {
@@ -1996,18 +2507,28 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                                     std::vector<std::string>{target_name}};
             }
 
+            if (is_view && req.folder.csv_options.store_rejects) {
+                return Error::make(
+                    ErrorCode::InvalidArgument,
+                    "外部零拷贝视图不支持异常行拒收表（store_rejects），请使用托管入库模式");
+            }
+
             // ------------------------------------------------------------------
             // DuckDB 2.0.1 原生多文件并行快速路径 3：同质纯 UTF-8 CSV 文件夹
-            // （统一分隔符/引号/表头/跳过行且全员 UTF-8 时，合并全员长编码 VARCHAR 保护并集
+            // （统一分隔符/引号/转义/注释/表头/跳过行且全员 UTF-8 时，合并全员长编码 VARCHAR 与 DECIMAL(w,s)
             //   直接调用单条 read_csv([...], union_by_name, filename='__aurry_src_filename', types={...})；
-            //   一旦检测到 GBK/GB18030/UTF-16 或异构分隔符/skip_rows，自动无缝回退至逐文件转码 UNION ALL 路径！）
+            //   注意 DuckDB 2.0.1 不允许同时开启 union_by_name 与 rejects_table，此时自动回退至逐文件 UNION ALL BY NAME 路径）
             // ------------------------------------------------------------------
-            if (all_same_format && first_fmt == SourceFormat::Csv) {
+            const bool allow_native_multi_csv_rejects =
+                !(req.folder.csv_options.store_rejects && req.folder.union_by_name);
+            if (all_same_format && first_fmt == SourceFormat::Csv && allow_native_multi_csv_rejects) {
                 std::vector<CsvSniffResult> sniffs;
                 sniffs.reserve(total_files);
                 bool can_use_native_multi_csv = true;
                 std::vector<std::string> union_protected_ids;
                 std::unordered_set<std::string> seen_union_protected;
+                std::unordered_map<std::string, std::string> merged_decimal_types;
+                std::unordered_set<std::string> non_decimal_cols;
                 bool any_has_source_file_col = false;
 
                 for (size_t i = 0; i < total_files; ++i) {
@@ -2019,7 +2540,8 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                             return Error::make(ErrorCode::Cancelled, "用户已取消文件夹批量导入");
                         }
                     }
-                    AURRY_TRY(sniff, CsvSniffer::sniff_file(fpath, req.folder.csv_options, 100));
+                    AURRY_TRY(sniff,
+                              sniff_csv_with_duckdb(engine_, fpath, req.folder.csv_options, 0));
                     const bool is_utf8 = (sniff.detected_encoding == FileEncoding::Utf8 ||
                                           sniff.detected_encoding == FileEncoding::Utf8Bom);
                     for (const auto& col : sniff.columns) {
@@ -2028,6 +2550,27 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                         }
                         if (col.name == "_source_file") {
                             any_has_source_file_col = true;
+                        }
+                        if (!col.is_code_like && is_decimal_duckdb_type(col.duckdb_type)) {
+                            if (!non_decimal_cols.contains(col.name)) {
+                                auto it = merged_decimal_types.find(col.name);
+                                if (it == merged_decimal_types.end()) {
+                                    merged_decimal_types.emplace(col.name, col.duckdb_type);
+                                } else {
+                                    size_t w1 = 18, s1 = 2, w2 = 18, s2 = 2;
+                                    if (parse_decimal_dims(it->second, w1, s1) &&
+                                        parse_decimal_dims(col.duckdb_type, w2, s2)) {
+                                        const size_t ms = std::max(s1, s2);
+                                        const size_t mi = std::max(w1 - s1, w2 - s2);
+                                        const size_t mw = std::min<size_t>(38, std::max<size_t>(18, mi + ms));
+                                        it->second = "DECIMAL(" + std::to_string(mw) + "," +
+                                                     std::to_string(ms) + ")";
+                                    }
+                                }
+                            }
+                        } else if (col.category != LogicalCategory::Integer) {
+                            non_decimal_cols.insert(col.name);
+                            merged_decimal_types.erase(col.name);
                         }
                     }
                     for (const auto& pid : sniff.protected_id_columns) {
@@ -2041,6 +2584,8 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                         const auto& base = sniffs.front();
                         if (sniff.delimiter != base.delimiter ||
                             sniff.quote_char != base.quote_char ||
+                            sniff.escape_char != base.escape_char ||
+                            sniff.comment_char != base.comment_char ||
                             sniff.skip_rows != base.skip_rows) {
                             can_use_native_multi_csv = false;
                         }
@@ -2056,15 +2601,29 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                         !on_progress(0.55, "正在通过 DuckDB 原生多文件 CSV 读取器并行合并...")) {
                         return Error::make(ErrorCode::Cancelled, "用户已取消文件夹批量导入");
                     }
+                    std::string rejects_table;
+                    std::string tmp_rejects_table;
+                    if (!is_view && req.folder.csv_options.store_rejects) {
+                        rejects_table =
+                            resolve_rejects_table_name(target_name, req.folder.csv_options);
+                        tmp_rejects_table = generate_id("_aurry_tmp_rej");
+                    }
                     std::string reader = build_duckdb_multi_csv_expr(
                         fprev.matched_files, sniffs.front(), req.folder.csv_options,
-                        union_protected_ids, req.folder.union_by_name,
-                        req.folder.add_source_file_column);
+                        union_protected_ids, merged_decimal_types, req.folder.union_by_name,
+                        req.folder.add_source_file_column, tmp_rejects_table);
                     std::string select_sql = build_native_folder_select_sql(
                         reader, req.folder.add_source_file_column, any_has_source_file_col);
                     std::string ddl = replace_kw + (is_view ? "VIEW " : "TABLE ") +
                                       quote_ident(target_name) + " AS\n" + select_sql;
+                    append_promote_rejects_ddl(ddl, tmp_rejects_table, rejects_table,
+                                               req.replace_if_exists);
                     AURRY_TRY_VOID(engine_->execute_ddl(ddl));
+
+                    int64_t rejected_cnt = 0;
+                    if (!rejects_table.empty()) {
+                        rejected_cnt = query_rejects_row_count(engine_, rejects_table);
+                    }
 
                     AURRY_TRY(desc, engine_->describe_sql("SELECT * FROM " + quote_ident(target_name)));
                     int64_t row_cnt = -1;
@@ -2084,7 +2643,9 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                                         static_cast<int32_t>(desc.size()),
                                         elapsed_ms,
                                         std::move(union_protected_ids),
-                                        std::vector<std::string>{target_name}};
+                                        std::vector<std::string>{target_name},
+                                        rejected_cnt,
+                                        std::move(rejects_table)};
                 }
             }
 
@@ -2099,6 +2660,14 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
             std::vector<std::string> select_parts;
             std::vector<std::string> all_protected_ids;
             std::unordered_set<std::string> seen_protected;
+
+            std::string fallback_rejects_table;
+            std::string fallback_tmp_rejects_table;
+            if (!is_view && req.folder.csv_options.store_rejects) {
+                fallback_rejects_table =
+                    resolve_rejects_table_name(target_name, req.folder.csv_options);
+                fallback_tmp_rejects_table = generate_id("_aurry_tmp_rej");
+            }
 
             for (size_t i = 0; i < total_files; ++i) {
                 const std::string& fpath = fprev.matched_files[i];
@@ -2115,14 +2684,12 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
 
                 std::string source_expr;
                 if (item_fmt == SourceFormat::Csv) {
-                    AURRY_TRY(sniff, CsvSniffer::sniff_file(fpath, req.folder.csv_options, 100));
-                    for (const auto& pid : sniff.protected_id_columns) {
-                        if (seen_protected.insert(pid).second) {
-                            all_protected_ids.push_back(pid);
-                        }
+                    FileEncoding enc = req.folder.csv_options.encoding;
+                    if (enc == FileEncoding::Auto) {
+                        AURRY_TRY(det, EncodingDetector::detect_from_file(fpath));
+                        enc = det.encoding;
                     }
-                    const bool is_utf8 = (sniff.detected_encoding == FileEncoding::Utf8 ||
-                                          sniff.detected_encoding == FileEncoding::Utf8Bom);
+                    const bool is_utf8 = (enc == FileEncoding::Utf8 || enc == FileEncoding::Utf8Bom);
                     std::string read_path = fpath;
                     if (!is_utf8) {
                         if (is_view) {
@@ -2134,12 +2701,22 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                         auto tmp_dir = resolve_temp_dir(engine_);
                         TempFileGuard tg(tmp_dir / (generate_id("aurry_batch_utf8") + ".csv"));
                         AURRY_TRY(wb, EncodingDetector::transcode_file_to_utf8(
-                                          fpath, tg.path.string(), sniff.detected_encoding));
+                                          fpath, tg.path.string(), enc));
                         (void)wb;
                         read_path = tg.path.string();
                         temp_files.push_back(std::move(tg));
                     }
-                    source_expr = build_duckdb_read_csv_expr(read_path, sniff, req.folder.csv_options);
+                    AURRY_TRY(sniff,
+                              sniff_csv_with_duckdb(engine_, read_path, req.folder.csv_options, 0,
+                                                    true, enc));
+                    for (const auto& pid : sniff.protected_id_columns) {
+                        if (seen_protected.insert(pid).second) {
+                            all_protected_ids.push_back(pid);
+                        }
+                    }
+                    source_expr = build_duckdb_read_csv_expr(read_path, sniff,
+                                                             req.folder.csv_options,
+                                                             fallback_tmp_rejects_table);
                 } else if (item_fmt == SourceFormat::Parquet) {
                     source_expr = "read_parquet(" + quote_literal(fpath) + ")";
                 } else if (item_fmt == SourceFormat::Json) {
@@ -2189,7 +2766,14 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
 
             std::string ddl = replace_kw + (is_view ? "VIEW " : "TABLE ") +
                               quote_ident(target_name) + " AS\n" + combined_sql;
+            append_promote_rejects_ddl(ddl, fallback_tmp_rejects_table, fallback_rejects_table,
+                                       req.replace_if_exists);
             AURRY_TRY_VOID(engine_->execute_ddl(ddl));
+
+            int64_t fallback_rejected_cnt = 0;
+            if (!fallback_rejects_table.empty()) {
+                fallback_rejected_cnt = query_rejects_row_count(engine_, fallback_rejects_table);
+            }
 
             AURRY_TRY(desc, engine_->describe_sql("SELECT * FROM " + quote_ident(target_name)));
             int64_t row_cnt = -1;
@@ -2209,7 +2793,9 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                                 static_cast<int32_t>(desc.size()),
                                 elapsed_ms,
                                 std::move(all_protected_ids),
-                                std::vector<std::string>{target_name}};
+                                std::vector<std::string>{target_name},
+                                fallback_rejected_cnt,
+                                std::move(fallback_rejects_table)};
         }
 
         case SourceFormat::ClipboardText:
