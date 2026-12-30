@@ -14,7 +14,9 @@
 
 namespace aurry::ui {
 
-// 高密度虚拟分页数据网格（Swiss 宣纸账簿 + 冻结列 + 62px 石墨画像表头 + 比例铺满 + 浮动磨砂 HUD + 0ms 联动高亮）
+class VirtualTableModel;
+
+// 高密度虚拟分页数据网格（Aurry v5 34px 呼吸账簿 · 冻结列 · 64px 极简画像表头 · 比例铺满 · 浮动 HUD · 0ms 联动）
 class DataGridView : public QWidget {
     Q_OBJECT
 
@@ -35,10 +37,20 @@ public:
     void setDiffHighlightMode(bool enabled);
     void setDrillEnabled(bool enabled, bool isHierarchyMode = false);
 
+    // v5 TableDiff 34px compact header mode & Step Editor live preview hook
+    void setCompactHeaderMode(bool compact);
+    [[nodiscard]] bool isCompactHeaderMode() const;
+
+    void setLivePreviewMode(bool previewing);
+    [[nodiscard]] bool isLivePreviewMode() const;
+
+    [[nodiscard]] VirtualTableModel* tableModel() const noexcept;
+
     void showFindBar();
     void copySelectionToClipboard();
 
     void setColumnProfiles(const std::vector<ColumnBriefProfile>& profiles);
+    void mergeColumnProfiles(const std::vector<ColumnBriefProfile>& batch);
     [[nodiscard]] const std::vector<ColumnSchema>& columns() const;
     [[nodiscard]] int64_t totalRowCount() const;
 

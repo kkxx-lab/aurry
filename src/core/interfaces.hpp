@@ -75,20 +75,228 @@ public:
 
     virtual void cancel_group(std::string_view group_key) = 0;
 
+    // 按层级通道前缀取消全部排队与运行中任务（例如 "sheet_42:" 原子中断 :init/:p0/:p1/:profile 等）
+    virtual void cancel_prefix(std::string_view prefix) {
+        cancel_group(prefix);
+    }
+
+    // 工作区写变更世代号（每次 DDL / Appender / 打开工作区 / 非只读 SQL 后递增，供缓存 O(1) 失效）
+    [[nodiscard]] virtual uint64_t mutation_epoch() const noexcept {
+        return 0;
+    }
+
     // 元数据与模式内省
     virtual Result<std::vector<ColumnSchema>> describe_sql(std::string_view sql) = 0;
     virtual Result<std::vector<RelationInfo>> list_relations() = 0;
     virtual Result<int64_t> count_rows(std::string_view sql) = 0;
 
+    // 单查询全库目录与列结构快照（duckdb_columns() 一次返回，取代 N+1 describe_sql）
+    virtual Result<CatalogSnapshot> fetch_catalog_snapshot() {
+        CatalogSnapshot snap;
+        snap.mutation_epoch = mutation_epoch();
+        auto rels = list_relations();
+        if (!rels.has_value()) {
+            return rels.error();
+        }
+        snap.relations = std::move(rels.value());
+        return snap;
+    }
+
     // 列画像、关联预检与执行计划分析
     virtual Result<std::vector<ColumnBriefProfile>> profile_columns_brief(
         std::string_view sql, int32_t max_columns = 64) = 0;
+    virtual Result<std::vector<ColumnBriefProfile>> profile_columns_brief_subset(
+        std::string_view sql,
+        const std::vector<int32_t>& column_indices,
+        int32_t max_columns = 64) {
+        (void)column_indices;
+        return profile_columns_brief(sql, max_columns);
+    }
     virtual Result<ColumnFullProfile> profile_column_full(
         std::string_view sql, std::string_view column_name, int32_t top_n = 20) = 0;
     virtual Result<JoinPreflightReport> analyze_join(
         std::string_view left_sql, std::string_view right_relation,
         const std::vector<JoinKeyPair>& keys) = 0;
     virtual Result<ExplainNode> explain_analyze(std::string_view sql) = 0;
+
+    // v5 异步非阻塞反应式提交接口（全部走 4 泳道持久连接 + ConnectionCancelGuard，绝不阻塞 GUI 线程）
+    virtual QueryHandle submit_count_rows(
+        QueryLane lane,
+        std::string group_key,
+        std::string sql,
+        std::function<void(Result<int64_t>)> on_done) {
+        (void)lane;
+        (void)group_key;
+        auto res = count_rows(sql);
+        if (on_done) on_done(std::move(res));
+        return QueryHandle{};
+    }
+
+    virtual QueryHandle submit_describe_sql(
+        QueryLane lane,
+        std::string group_key,
+        std::string sql,
+        std::function<void(Result<std::vector<ColumnSchema>>)> on_done) {
+        (void)lane;
+        (void)group_key;
+        auto res = describe_sql(sql);
+        if (on_done) on_done(std::move(res));
+        return QueryHandle{};
+    }
+
+    virtual QueryHandle submit_catalog_snapshot(
+        std::string group_key,
+        std::function<void(Result<CatalogSnapshot>)> on_done) {
+        (void)group_key;
+        auto res = fetch_catalog_snapshot();
+        if (on_done) on_done(std::move(res));
+        return QueryHandle{};
+    }
+
+    // 2 阶段渐进式迷你列画像流：
+    //   Stage 1: 单次聚合扫描全列基础统计 + 全局 min_num/max_num（立即回调 on_batch）
+    //   Stage 2: 按 priority_columns 视口优先顺序分批（每批 8 列）流式回调直方图/Top-6
+    virtual QueryHandle submit_profile_columns_brief_stream(
+        std::string group_key,
+        std::string sql,
+        std::vector<int32_t> priority_columns,
+        int32_t max_columns,
+        std::function<void(std::vector<ColumnBriefProfile>, bool is_final)> on_batch,
+        std::function<void(Error)> on_error = nullptr) {
+        (void)group_key;
+        (void)priority_columns;
+        auto res = profile_columns_brief(sql, max_columns);
+        if (res.has_value()) {
+            if (on_batch) on_batch(std::move(res.value()), true);
+        } else if (on_error) {
+            on_error(res.error());
+        }
+        return QueryHandle{};
+    }
+
+    virtual QueryHandle submit_profile_column_full(
+        std::string group_key,
+        std::string sql,
+        std::string column_name,
+        int32_t top_n,
+        std::function<void(Result<ColumnFullProfile>)> on_done) {
+        (void)group_key;
+        auto res = profile_column_full(sql, column_name, top_n);
+        if (on_done) on_done(std::move(res));
+        return QueryHandle{};
+    }
+
+    virtual QueryHandle submit_analyze_join(
+        std::string group_key,
+        std::string left_sql,
+        std::string right_relation,
+        std::vector<JoinKeyPair> keys,
+        std::function<void(Result<JoinPreflightReport>)> on_done) {
+        (void)group_key;
+        auto res = analyze_join(left_sql, right_relation, keys);
+        if (on_done) on_done(std::move(res));
+        return QueryHandle{};
+    }
+
+    virtual QueryHandle submit_explain_analyze(
+        std::string group_key,
+        std::string sql,
+        std::function<void(Result<ExplainNode>)> on_done) {
+        (void)group_key;
+        auto res = explain_analyze(sql);
+        if (on_done) on_done(std::move(res));
+        return QueryHandle{};
+    }
+
+    virtual QueryHandle submit_ddl(
+        std::string group_key,
+        std::string sql,
+        std::function<void(Result<void>)> on_done) {
+        (void)group_key;
+        auto res = execute_ddl(sql);
+        if (on_done) on_done(std::move(res));
+        return QueryHandle{};
+    }
+
+    // DuckDB 实时内存与溢写遥测（duckdb_memory()）
+    virtual Result<EngineMemoryStats> engine_memory_stats() {
+        return EngineMemoryStats{};
+    }
+
+    // 共享内存目录 __aurry_memo 流水线前缀列式物化缓存（跨 6 持久连接可见，不落盘 .aurrydb）
+    [[nodiscard]] virtual std::optional<std::string> lookup_prefix_memo(
+        std::string_view prefix_sql) const {
+        (void)prefix_sql;
+        return std::nullopt;
+    }
+
+    virtual Result<std::string> ensure_prefix_memo_sync(std::string_view prefix_sql) {
+        (void)prefix_sql;
+        return Error::make(ErrorCode::InternalError, "当前引擎未启用前缀物化缓存");
+    }
+
+    virtual QueryHandle submit_ensure_prefix_memo(
+        std::string group_key,
+        std::string prefix_sql,
+        std::function<void(Result<std::string>)> on_done) {
+        (void)group_key;
+        auto res = ensure_prefix_memo_sync(prefix_sql);
+        if (on_done) on_done(std::move(res));
+        return QueryHandle{};
+    }
+
+    virtual void clear_prefix_memos() {}
+
+    // DuckDB 原生 autocomplete 扩展补全与完整词法表（duckdb_keywords() + duckdb_functions()）
+    virtual Result<std::vector<SqlCompletionItem>> sql_auto_complete(
+        std::string_view sql_prefix, int32_t limit = 40) {
+        (void)sql_prefix;
+        (void)limit;
+        return std::vector<SqlCompletionItem>{};
+    }
+
+    virtual QueryHandle submit_sql_autocomplete(
+        std::string group_key,
+        std::string sql_prefix,
+        std::function<void(Result<std::vector<SqlCompletionItem>>)> on_done,
+        int32_t limit = 40) {
+        (void)group_key;
+        auto res = sql_auto_complete(sql_prefix, limit);
+        if (on_done) on_done(std::move(res));
+        return QueryHandle{};
+    }
+
+    virtual Result<SqlVocabulary> fetch_sql_vocabulary() {
+        return SqlVocabulary{};
+    }
+
+    virtual QueryHandle submit_sql_vocabulary(
+        std::string group_key,
+        std::function<void(Result<SqlVocabulary>)> on_done) {
+        (void)group_key;
+        auto res = fetch_sql_vocabulary();
+        if (on_done) on_done(std::move(res));
+        return QueryHandle{};
+    }
+
+    // 单次流式游标扫描（O(N) 内存，供 XLSX 导出等大结果集逐块消费，消除 OFFSET O(N^2) 重扫）
+    // 返回总流式行数；on_schema/on_chunk 返回错误时立即中止扫描并透传该错误
+    virtual Result<int64_t> stream_query(
+        std::string_view sql,
+        const std::function<Result<void>(const std::vector<ColumnSchema>&)>& on_schema,
+        const std::function<Result<void>(const std::vector<std::vector<CellValue>>&)>& on_chunk) {
+        auto res = execute_sync(sql, 100000000);
+        if (!res.has_value()) {
+            return res.error();
+        }
+        if (on_schema) {
+            AURRY_TRY_VOID(on_schema(res->columns));
+        }
+        if (on_chunk && !res->rows.empty()) {
+            AURRY_TRY_VOID(on_chunk(res->rows));
+        }
+        return static_cast<int64_t>(res->rows.size());
+    }
 
     // 高速流式表写入（用于纯 C++26 XLSX 导入等）
     virtual Result<std::unique_ptr<IRowAppender>> create_appender(
@@ -116,9 +324,29 @@ public:
     virtual Result<CompiledPipeline> compile(const PipelineDef& pipeline,
                                              int32_t up_to_step = 0x7FFFFFFF) const = 0;
 
+    // 基于共享前置物化表（如 "__aurry_memo"."m_..."）增量编译后续步骤（memo_step_index + 1 .. up_to_step）
+    virtual Result<CompiledPipeline> compile_from_memo(
+        const PipelineDef& pipeline,
+        int32_t memo_step_index,
+        std::string_view memo_relation,
+        int32_t up_to_step = 0x7FFFFFFF) const {
+        (void)memo_step_index;
+        (void)memo_relation;
+        return compile(pipeline, up_to_step);
+    }
+
     // 聚合穿透明细 SQL 编译
     virtual Result<std::string> compile_drill_through(const PipelineDef& pipeline,
                                                       const DrillThroughRequest& req) const = 0;
+
+    // 直接基于聚合前置步骤物化表编译聚合穿透明细 SQL
+    virtual Result<std::string> compile_drill_through_from_memo(
+        const PipelineDef& pipeline,
+        const DrillThroughRequest& req,
+        std::string_view pre_agg_memo_relation) const {
+        (void)pre_agg_memo_relation;
+        return compile_drill_through(pipeline, req);
+    }
 
     // 维度层级下钻 / 上卷 SQL 编译
     virtual Result<std::string> compile_hierarchy_drill(const PipelineDef& pipeline,

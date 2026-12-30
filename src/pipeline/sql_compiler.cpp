@@ -886,17 +886,46 @@ Result<CompiledStepBlocks> compile_aggregate_pivot(const AggregatePivotSpec& spe
 
     if (spec.mode == AggregateMode::GroupBy) {
         AURRY_TRY_VOID(validate_non_empty_columns(spec.group_by, "分组列"));
-        if (spec.group_by.empty() && spec.aggregations.empty()) {
+
+        // 解析有效分组模式（向后兼容：grouping_mode == Standard 且 rollup == true 时等价于 Rollup）
+        GroupingMode eff_mode = spec.grouping_mode;
+        if (eff_mode == GroupingMode::Standard && spec.rollup) {
+            eff_mode = GroupingMode::Rollup;
+        }
+
+        // GROUPING SETS 模式允许通过 grouping_sets 指定分组维度；自动收集去重维度顺序供 SELECT 与 GROUPING_ID 使用
+        std::vector<std::string> effective_group_cols = spec.group_by;
+        if (eff_mode == GroupingMode::GroupingSets) {
+            if (spec.grouping_sets.empty()) {
+                return Error::make(ErrorCode::InvalidArgument,
+                                   "GROUPING SETS 模式至少需要定义一个分组集合");
+            }
+            std::unordered_set<std::string> seen_cols(effective_group_cols.begin(),
+                                                      effective_group_cols.end());
+            for (const auto& gs : spec.grouping_sets) {
+                AURRY_TRY_VOID(validate_non_empty_columns(gs, "分组集合列"));
+                for (const auto& c : gs) {
+                    if (seen_cols.insert(c).second) {
+                        effective_group_cols.push_back(c);
+                    }
+                }
+            }
+        }
+
+        if (effective_group_cols.empty() && spec.aggregations.empty()) {
             return Error::make(ErrorCode::InvalidArgument,
                                "分组汇总步骤至少需要一个分组列或聚合指标");
         }
 
+        const bool has_multi_level_grouping =
+            !effective_group_cols.empty() && (eff_mode != GroupingMode::Standard);
+
         std::vector<std::string> select_items;
-        for (const auto& g : spec.group_by) {
+        for (const auto& g : effective_group_cols) {
             select_items.push_back(quote_ident(g));
         }
-        if (spec.rollup && !spec.group_by.empty()) {
-            select_items.push_back("GROUPING_ID(" + join_quoted_idents(spec.group_by) +
+        if (has_multi_level_grouping) {
+            select_items.push_back("GROUPING_ID(" + join_quoted_idents(effective_group_cols) +
                                    ") AS \"_rollup_level\"");
         }
         for (const auto& agg : spec.aggregations) {
@@ -913,11 +942,20 @@ Result<CompiledStepBlocks> compile_aggregate_pivot(const AggregatePivotSpec& spe
         }
         body += "FROM " + std::string(prev_cte);
 
-        if (!spec.group_by.empty()) {
-            if (spec.rollup) {
-                body += "\nGROUP BY ROLLUP(" + join_quoted_idents(spec.group_by) + ")";
+        if (eff_mode == GroupingMode::GroupingSets) {
+            body += "\nGROUP BY GROUPING SETS (";
+            for (size_t i = 0; i < spec.grouping_sets.size(); ++i) {
+                if (i > 0) body += ", ";
+                body += "(" + join_quoted_idents(spec.grouping_sets[i]) + ")";
+            }
+            body += ")";
+        } else if (!effective_group_cols.empty()) {
+            if (eff_mode == GroupingMode::Rollup) {
+                body += "\nGROUP BY ROLLUP(" + join_quoted_idents(effective_group_cols) + ")";
+            } else if (eff_mode == GroupingMode::Cube) {
+                body += "\nGROUP BY CUBE(" + join_quoted_idents(effective_group_cols) + ")";
             } else {
-                body += "\nGROUP BY " + join_quoted_idents(spec.group_by);
+                body += "\nGROUP BY " + join_quoted_idents(effective_group_cols);
             }
         }
         if (spec.having.has_value()) {
@@ -1031,6 +1069,31 @@ Result<CompiledStepBlocks> compile_join_set_op(const JoinSetOpSpec& spec,
             case JoinType::Full: join_kw = "FULL OUTER JOIN"; break;
             case JoinType::Semi: join_kw = "SEMI JOIN"; break;
             case JoinType::Anti: join_kw = "ANTI JOIN"; break;
+            case JoinType::AsofLeft: join_kw = "ASOF LEFT JOIN"; break;
+            case JoinType::AsofInner: join_kw = "ASOF INNER JOIN"; break;
+        }
+
+        // DuckDB 原生 ASOF JOIN 严格校验：必须且仅能包含 1 个排序不等式键（>, >=, <, <=），其余为等值键（=）
+        const bool is_asof =
+            (spec.join_type == JoinType::AsofLeft || spec.join_type == JoinType::AsofInner);
+        if (is_asof) {
+            int ineq_count = 0;
+            for (const auto& k : spec.keys) {
+                if (k.op == JoinOp::Neq) {
+                    return Error::make(
+                        ErrorCode::InvalidArgument,
+                        "时序最近关联 (ASOF JOIN) 不支持不等于 (<>) 运算符，请使用排序不等式键（>=、<=、> 或 <）与等值键 (=)");
+                }
+                if (k.op == JoinOp::Gt || k.op == JoinOp::Gte ||
+                    k.op == JoinOp::Lt || k.op == JoinOp::Lte) {
+                    ++ineq_count;
+                }
+            }
+            if (ineq_count != 1) {
+                return Error::make(
+                    ErrorCode::InvalidArgument,
+                    "时序最近关联 (ASOF JOIN) 必须且仅能包含 1 个排序不等式键（>=、<=、> 或 <），其余键需为等值键 (=)");
+            }
         }
 
         bool left_only = (spec.join_type == JoinType::Semi || spec.join_type == JoinType::Anti);
@@ -1352,6 +1415,46 @@ Result<CompiledStepBlocks> compile_raw_sql(const RawSqlSpec& spec,
 
 std::string quote_relation(std::string_view rel) {
     auto trimmed = trim_sv(rel);
+
+    // 兼容已双引号转义的限定关系名（例如引擎 ensure_prefix_memo_sync 返回的 `"__aurry_memo"."m_xxx"`）：
+    // 若各点分段均已是合法双引号标识符（如 `"a"."b"` 或 `"a"."b"."c"`），直接原样返回，避免二次加引号！
+    auto is_valid_quoted_segment = [](std::string_view seg) -> bool {
+        if (seg.size() < 2 || seg.front() != '"' || seg.back() != '"') return false;
+        for (size_t i = 1; i + 1 < seg.size(); ++i) {
+            if (seg[i] == '"') {
+                if (i + 2 < seg.size() && seg[i + 1] == '"') {
+                    ++i; // 允许转义双引号 ""
+                } else {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    if (!trimmed.empty() && trimmed.front() == '"' && trimmed.back() == '"') {
+        std::vector<std::string_view> qsegs;
+        size_t pos = 0;
+        bool in_quote = false;
+        for (size_t i = 0; i < trimmed.size(); ++i) {
+            if (trimmed[i] == '"') {
+                if (in_quote && i + 1 < trimmed.size() && trimmed[i + 1] == '"') {
+                    ++i;
+                } else {
+                    in_quote = !in_quote;
+                }
+            } else if (trimmed[i] == '.' && !in_quote) {
+                qsegs.push_back(trimmed.substr(pos, i - pos));
+                pos = i + 1;
+            }
+        }
+        qsegs.push_back(trimmed.substr(pos));
+        if ((qsegs.size() == 2 || qsegs.size() == 3) &&
+            std::all_of(qsegs.begin(), qsegs.end(), is_valid_quoted_segment)) {
+            return std::string(trimmed);
+        }
+    }
+
     if (trimmed.find('.') == std::string_view::npos) {
         return quote_ident(trimmed);
     }
@@ -1531,24 +1634,23 @@ std::string indent_lines(std::string_view text, int spaces) {
     return out;
 }
 
-Result<PrefixCteResult> compile_prefix_ctes(const PipelineDef& pipeline, int32_t up_to_step) {
-    if (trim_sv(pipeline.source_relation).empty()) {
-        return Error::make(ErrorCode::InvalidArgument, "流水线缺少数据源表名");
+uint64_t compute_prefix_hash(std::string_view sql) noexcept {
+    // 64-bit FNV-1a 确定性哈希（零平台依赖，用于 __aurry_memo 缓存键）
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : sql) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
     }
+    return h;
+}
 
-    PrefixCteResult res;
-    std::string src_body = "SELECT *\nFROM " + quote_relation(pipeline.source_relation);
-    res.cte_blocks.push_back(make_cte_block("数据源", "_src", src_body));
-    res.last_cte = "_src";
+namespace {
 
-    if (up_to_step < 0 || pipeline.steps.empty()) {
-        return res;
-    }
-
-    const int32_t max_idx = std::min<int32_t>(
-        up_to_step, static_cast<int32_t>(pipeline.steps.size()) - 1);
-
-    for (int32_t i = 0; i <= max_idx; ++i) {
+Result<void> append_compiled_steps(const PipelineDef& pipeline,
+                                   int32_t start_idx,
+                                   int32_t max_idx,
+                                   PrefixCteResult& res) {
+    for (int32_t i = start_idx; i <= max_idx; ++i) {
         const auto& step = pipeline.steps[static_cast<size_t>(i)];
         if (!step.enabled) continue;
 
@@ -1625,7 +1727,67 @@ Result<PrefixCteResult> compile_prefix_ctes(const PipelineDef& pipeline, int32_t
         res.last_cte = compiled.final_cte;
         res.step_ctes.emplace_back(i, compiled.final_cte);
     }
+    return Result<void>::ok();
+}
 
+} // namespace
+
+Result<PrefixCteResult> compile_prefix_ctes(const PipelineDef& pipeline, int32_t up_to_step) {
+    if (trim_sv(pipeline.source_relation).empty()) {
+        return Error::make(ErrorCode::InvalidArgument, "流水线缺少数据源表名");
+    }
+
+    PrefixCteResult res;
+    std::string src_body = "SELECT *\nFROM " + quote_relation(pipeline.source_relation);
+    res.cte_blocks.push_back(make_cte_block("数据源", "_src", src_body));
+    res.last_cte = "_src";
+
+    if (up_to_step < 0 || pipeline.steps.empty()) {
+        return res;
+    }
+
+    const int32_t max_idx = std::min<int32_t>(
+        up_to_step, static_cast<int32_t>(pipeline.steps.size()) - 1);
+    AURRY_TRY_VOID(append_compiled_steps(pipeline, 0, max_idx, res));
+    return res;
+}
+
+Result<PrefixCteResult> compile_suffix_ctes_from_memo(
+    const PipelineDef& pipeline,
+    int32_t memo_step_index,
+    std::string_view memo_relation,
+    int32_t up_to_step) {
+    auto trimmed_memo = trim_sv(memo_relation);
+    if (trimmed_memo.empty()) {
+        return compile_prefix_ctes(pipeline, up_to_step);
+    }
+    if (memo_step_index > up_to_step) {
+        return compile_prefix_ctes(pipeline, up_to_step);
+    }
+
+    PrefixCteResult res;
+    std::string memo_cte = (memo_step_index >= 0)
+                               ? ("step_" + std::to_string(memo_step_index + 1))
+                               : std::string("_src");
+    std::string memo_comment = (memo_step_index >= 0)
+                                   ? ("记忆化前缀缓存（截止步骤 " + std::to_string(memo_step_index + 1) + "）")
+                                   : std::string("记忆化源表缓存");
+    std::string memo_body = "SELECT *\nFROM " + quote_relation(trimmed_memo);
+    res.cte_blocks.push_back(make_cte_block(memo_comment, memo_cte, memo_body));
+    res.last_cte = memo_cte;
+    if (memo_step_index >= 0) {
+        res.step_ctes.emplace_back(memo_step_index, memo_cte);
+    }
+
+    if (pipeline.steps.empty()) {
+        return res;
+    }
+    const int32_t start_idx = std::max<int32_t>(0, memo_step_index + 1);
+    const int32_t max_idx = std::min<int32_t>(
+        up_to_step, static_cast<int32_t>(pipeline.steps.size()) - 1);
+    if (start_idx <= max_idx) {
+        AURRY_TRY_VOID(append_compiled_steps(pipeline, start_idx, max_idx, res));
+    }
     return res;
 }
 
@@ -1652,6 +1814,31 @@ Result<CompiledPipeline> SqlCompiler::compile(const PipelineDef& pipeline, int32
     return out;
 }
 
+Result<CompiledPipeline> SqlCompiler::compile_from_memo(
+    const PipelineDef& pipeline,
+    int32_t memo_step_index,
+    std::string_view memo_relation,
+    int32_t up_to_step) {
+    if (memo_relation.empty() || memo_step_index > up_to_step) {
+        return compile(pipeline, up_to_step);
+    }
+    AURRY_TRY(suffix, pipeline::compile_suffix_ctes_from_memo(
+                          pipeline, memo_step_index, memo_relation, up_to_step));
+
+    std::string sql = "WITH\n";
+    for (size_t i = 0; i < suffix.cte_blocks.size(); ++i) {
+        if (i > 0) sql += ",\n";
+        sql += suffix.cte_blocks[i];
+    }
+    sql += "\nSELECT * FROM " + suffix.last_cte;
+
+    CompiledPipeline out;
+    out.sql = std::move(sql);
+    out.final_cte_name = std::move(suffix.last_cte);
+    out.step_ctes = std::move(suffix.step_ctes);
+    return out;
+}
+
 // ============================================================================
 // IPipelineCompiler 完整实现与工厂函数
 // ============================================================================
@@ -1665,9 +1852,24 @@ public:
         return SqlCompiler::compile(pipeline, up_to_step);
     }
 
+    Result<CompiledPipeline> compile_from_memo(
+        const PipelineDef& pipeline,
+        int32_t memo_step_index,
+        std::string_view memo_relation,
+        int32_t up_to_step) const override {
+        return SqlCompiler::compile_from_memo(pipeline, memo_step_index, memo_relation, up_to_step);
+    }
+
     Result<std::string> compile_drill_through(const PipelineDef& pipeline,
                                               const DrillThroughRequest& req) const override {
         return DrillCompiler::compile_drill_through(pipeline, req);
+    }
+
+    Result<std::string> compile_drill_through_from_memo(
+        const PipelineDef& pipeline,
+        const DrillThroughRequest& req,
+        std::string_view pre_agg_memo_relation) const override {
+        return DrillCompiler::compile_drill_through_from_memo(pipeline, req, pre_agg_memo_relation);
     }
 
     Result<std::string> compile_hierarchy_drill(const PipelineDef& pipeline,

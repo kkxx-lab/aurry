@@ -1469,6 +1469,246 @@ void test_v4_sliding_window_smart_cast_non_equi_and_roundtrip() {
     }
 }
 
+// ============================================================================
+// 14. v5 DuckDB 2.0.1 Superpowers — ASOF JOIN / CUBE / GROUPING SETS /
+//     __aurry_memo 增量编译与穿透 / 宽表 HASH 短路 DiffCompiler / 格式化器升级
+// ============================================================================
+void test_v5_duckdb_superpowers() {
+    auto compiler = create_pipeline_compiler();
+
+    // 14.1 ASOF LEFT JOIN & ASOF INNER JOIN（编译 + 严格 1-不等式键校验 + JSON 往返）
+    {
+        PipelineDef p;
+        p.source_relation = "trades";
+        JoinSetOpSpec js;
+        js.mode = JoinSetMode::Join;
+        js.right_source = "fx_rates";
+        js.join_type = JoinType::AsofLeft;
+        js.right_prefix = "fx_";
+        js.keys = {
+            JoinKeyPair{"currency", "currency", false, JoinOp::Eq},
+            JoinKeyPair{"trade_ts", "effective_ts", false, JoinOp::Gte},
+        };
+        p.steps.push_back(PipelineStep{"asof1", StepKind::JoinSetOp, "时序汇率匹配", true, js});
+
+        auto res = compiler->compile(p);
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_TRUE(contains(res->sql, "ASOF LEFT JOIN"));
+        AURRY_EXPECT_TRUE(contains(res->sql, "COLUMNS('(.*)') AS \"fx_\\1\""));
+        AURRY_EXPECT_TRUE(contains(res->sql, "_l.\"currency\" = _r.\"fx_currency\""));
+        AURRY_EXPECT_TRUE(contains(res->sql, "_l.\"trade_ts\" >= _r.\"fx_effective_ts\""));
+
+        // ASOF INNER JOIN + 显式挑选右表列
+        js.join_type = JoinType::AsofInner;
+        js.select_right_columns = {"rate"};
+        p.steps[0].spec = js;
+        auto res_in = compiler->compile(p);
+        AURRY_EXPECT_TRUE(res_in.has_value());
+        AURRY_EXPECT_TRUE(contains(res_in->sql, "ASOF INNER JOIN"));
+        AURRY_EXPECT_TRUE(contains(res_in->sql, "_r.\"rate\" AS \"fx_rate\""));
+
+        // JSON 往返校验
+        Json j1 = compiler->pipeline_to_json(p);
+        std::string dump1 = j1.dump(2);
+        auto parsed = Json::parse(dump1);
+        AURRY_EXPECT_TRUE(parsed.has_value());
+        auto dec = compiler->pipeline_from_json(*parsed);
+        AURRY_EXPECT_TRUE(dec.has_value());
+        AURRY_EXPECT_EQ(dump1, compiler->pipeline_to_json(*dec).dump(2));
+        const auto& dec_js = std::get<JoinSetOpSpec>(dec->steps[0].spec);
+        AURRY_EXPECT_TRUE(dec_js.join_type == JoinType::AsofInner);
+
+        // 严格校验拦截：0 个不等式键 -> 报错
+        JoinSetOpSpec bad_zero = js;
+        bad_zero.keys = {JoinKeyPair{"currency", "currency", false, JoinOp::Eq}};
+        p.steps[0].spec = bad_zero;
+        auto err0 = compiler->compile(p);
+        AURRY_EXPECT_FALSE(err0.has_value());
+        AURRY_EXPECT_TRUE(contains(err0.error().message, "ASOF JOIN"));
+
+        // 严格校验拦截：2 个不等式键 -> 报错
+        JoinSetOpSpec bad_two = js;
+        bad_two.keys = {
+            JoinKeyPair{"ts1", "ts1", false, JoinOp::Gte},
+            JoinKeyPair{"ts2", "ts2", false, JoinOp::Lte},
+        };
+        p.steps[0].spec = bad_two;
+        AURRY_EXPECT_FALSE(compiler->compile(p).has_value());
+
+        // 严格校验拦截：含 <> 运算符 -> 报错
+        JoinSetOpSpec bad_neq = js;
+        bad_neq.keys = {
+            JoinKeyPair{"currency", "currency", false, JoinOp::Neq},
+            JoinKeyPair{"trade_ts", "effective_ts", false, JoinOp::Gte},
+        };
+        p.steps[0].spec = bad_neq;
+        AURRY_EXPECT_FALSE(compiler->compile(p).has_value());
+    }
+
+    // 14.2 CUBE 与 GROUPING SETS（编译 + GROUPING_ID 穿透明细 + JSON 往返）
+    {
+        PipelineDef p;
+        p.source_relation = "sales";
+
+        AggregatePivotSpec cube_spec;
+        cube_spec.mode = AggregateMode::GroupBy;
+        cube_spec.group_by = {"region", "category"};
+        cube_spec.grouping_mode = GroupingMode::Cube;
+        cube_spec.aggregations = {{AggFunc::Sum, "amount", "total_amt"}};
+        p.steps.push_back(PipelineStep{"agg_c", StepKind::AggregatePivot, "全维小计", true, cube_spec});
+
+        auto r_cube = compiler->compile(p);
+        AURRY_EXPECT_TRUE(r_cube.has_value());
+        AURRY_EXPECT_TRUE(contains(r_cube->sql, "GROUPING_ID(\"region\", \"category\") AS \"_rollup_level\""));
+        AURRY_EXPECT_TRUE(contains(r_cube->sql, "GROUP BY CUBE(\"region\", \"category\")"));
+
+        // CUBE 穿透明细：_rollup_level = 2 (binary 10 -> region 上卷，category 保留)
+        DrillThroughRequest dreq;
+        dreq.agg_step_index = 0;
+        dreq.group_filters = {
+            {"region", CellValue::null_val()},
+            {"category", CellValue::from_text("数码")},
+            {"_rollup_level", CellValue::from_text("2")},
+        };
+        auto r_drill = compiler->compile_drill_through(p, dreq);
+        AURRY_EXPECT_TRUE(r_drill.has_value());
+        AURRY_EXPECT_FALSE(contains(*r_drill, "\"region\" IS NULL"));
+        AURRY_EXPECT_TRUE(contains(*r_drill, "CAST(\"category\" AS VARCHAR) = '数码'"));
+
+        // GROUPING SETS
+        AggregatePivotSpec gs_spec;
+        gs_spec.mode = AggregateMode::GroupBy;
+        gs_spec.group_by = {"region", "category"};
+        gs_spec.grouping_mode = GroupingMode::GroupingSets;
+        gs_spec.grouping_sets = {{"region", "category"}, {"region"}, {}};
+        gs_spec.aggregations = {{AggFunc::CountAll, "", "cnt"}};
+        p.steps[0].spec = gs_spec;
+
+        auto r_gs = compiler->compile(p);
+        AURRY_EXPECT_TRUE(r_gs.has_value());
+        AURRY_EXPECT_TRUE(contains(r_gs->sql, "GROUP BY GROUPING SETS ((\"region\", \"category\"), (\"region\"), ())"));
+        AURRY_EXPECT_TRUE(contains(r_gs->sql, "GROUPING_ID(\"region\", \"category\") AS \"_rollup_level\""));
+
+        // JSON 往返验证（保留 grouping_mode & grouping_sets）
+        Json j1 = compiler->pipeline_to_json(p);
+        std::string dump1 = j1.dump(2);
+        auto parsed = Json::parse(dump1);
+        AURRY_EXPECT_TRUE(parsed.has_value());
+        auto dec = compiler->pipeline_from_json(*parsed);
+        AURRY_EXPECT_TRUE(dec.has_value());
+        AURRY_EXPECT_EQ(dump1, compiler->pipeline_to_json(*dec).dump(2));
+        const auto& dec_ap = std::get<AggregatePivotSpec>(dec->steps[0].spec);
+        AURRY_EXPECT_TRUE(dec_ap.grouping_mode == GroupingMode::GroupingSets);
+        AURRY_EXPECT_EQ(dec_ap.grouping_sets.size(), size_t{3});
+
+        // 空 grouping_sets 应报错
+        gs_spec.grouping_sets.clear();
+        p.steps[0].spec = gs_spec;
+        AURRY_EXPECT_FALSE(compiler->compile(p).has_value());
+    }
+
+    // 14.3 __aurry_memo 增量前缀记忆化编译与穿透明细（compile_from_memo / compile_drill_through_from_memo）
+    {
+        PipelineDef p;
+        p.source_relation = "big_ledger";
+        p.steps.push_back(PipelineStep{
+            "s1", StepKind::Filter, "金额大于零", true,
+            FilterSpec{FilterNode::make_condition("amount", FilterOp::Gt, "0", "number")}});
+        {
+            ComputeWindowSpec cw;
+            ComputeItem ci;
+            ci.output_column = "run_sum";
+            ci.mode = ComputeMode::Window;
+            ci.window_func = WindowFunc::RunningSum;
+            ci.target_column = "amount";
+            ci.partition_by = {"region"};
+            ci.order_by = {SortSpec{"dt", true, false}};
+            cw.items.push_back(ci);
+            p.steps.push_back(PipelineStep{"s2", StepKind::ComputeWindow, "累计求和", true, cw});
+        }
+        p.steps.push_back(PipelineStep{
+            "s3", StepKind::Filter, "高额筛选", true,
+            FilterSpec{FilterNode::make_condition("run_sum", FilterOp::Gte, "5000", "number")}});
+
+        auto prefix_compiled = compiler->compile(p, 1);
+        AURRY_EXPECT_TRUE(prefix_compiled.has_value());
+        const uint64_t h1 = pipeline::compute_prefix_hash(prefix_compiled->sql);
+        const uint64_t h2 = pipeline::compute_prefix_hash(prefix_compiled->sql);
+        AURRY_EXPECT_EQ(h1, h2);
+        AURRY_EXPECT_TRUE(h1 != 0ULL);
+
+        auto memo_compiled = compiler->compile_from_memo(p, 1, "__aurry_memo.m_abc123", 2);
+        AURRY_EXPECT_TRUE(memo_compiled.has_value());
+        AURRY_EXPECT_EQ(memo_compiled->final_cte_name, std::string("step_3"));
+        AURRY_EXPECT_TRUE(contains(memo_compiled->sql, "\"__aurry_memo\".\"m_abc123\""));
+        AURRY_EXPECT_TRUE(contains(memo_compiled->sql, "step_2 AS ("));
+        AURRY_EXPECT_TRUE(contains(memo_compiled->sql, "step_3 AS ("));
+        AURRY_EXPECT_FALSE(contains(memo_compiled->sql, "big_ledger"));
+        AURRY_EXPECT_FALSE(contains(memo_compiled->sql, "RUNNING"));
+
+        // 引擎 ensure_prefix_memo_sync 返回已加双引号的 `"__aurry_memo"."m_abc123"` 也不能二次加引号
+        auto memo_quoted =
+            compiler->compile_from_memo(p, 1, "\"__aurry_memo\".\"m_abc123\"", 2);
+        AURRY_EXPECT_TRUE(memo_quoted.has_value());
+        AURRY_EXPECT_TRUE(contains(memo_quoted->sql, "FROM \"__aurry_memo\".\"m_abc123\""));
+        AURRY_EXPECT_FALSE(contains(memo_quoted->sql, "\"\"\"__aurry_memo"));
+
+        // Drill-through from memo
+        AggregatePivotSpec agg;
+        agg.mode = AggregateMode::GroupBy;
+        agg.group_by = {"region"};
+        agg.aggregations = {{AggFunc::Sum, "amount", "s"}};
+        p.steps.push_back(PipelineStep{"s4", StepKind::AggregatePivot, "汇总", true, agg});
+        DrillThroughRequest dreq;
+        dreq.agg_step_index = 3;
+        dreq.group_filters = {{"region", CellValue::from_text("华东")}};
+        auto memo_drill =
+            compiler->compile_drill_through_from_memo(p, dreq, "__aurry_memo.m_preagg");
+        AURRY_EXPECT_TRUE(memo_drill.has_value());
+        AURRY_EXPECT_TRUE(contains(*memo_drill, "\"__aurry_memo\".\"m_preagg\""));
+        AURRY_EXPECT_TRUE(contains(*memo_drill, "CAST(\"region\" AS VARCHAR) = '华东'"));
+        AURRY_EXPECT_FALSE(contains(*memo_drill, "big_ledger"));
+    }
+
+    // 14.4 宽表 DiffCompiler（64-bit HASH 短路 + 汇总零 CONCAT_WS + 单次列求值）
+    {
+        TableDiffSpec wide;
+        wide.left_relation = "snap_a";
+        wide.right_relation = "snap_b";
+        wide.key_columns = {"id"};
+        wide.compare_columns = {"c1", "c2", "c3", "c4", "c5", "c6"};
+        wide.numeric_tolerance = 0.0;
+
+        auto det_sql = compiler->compile_table_diff(wide);
+        AURRY_EXPECT_TRUE(det_sql.has_value());
+        AURRY_EXPECT_TRUE(contains(*det_sql, "HASH(\"c1\", \"c2\", \"c3\", \"c4\", \"c5\", \"c6\")"));
+        AURRY_EXPECT_TRUE(contains(*det_sql, "_l.\"__aurry_l_hash\" = _r.\"__aurry_r_hash\""));
+        AURRY_EXPECT_TRUE(contains(*det_sql, "_diff_raw AS ("));
+        AURRY_EXPECT_TRUE(contains(*det_sql, "WHEN \"_changed_cols\" <> '' THEN '变更'"));
+
+        auto sum_sql = compiler->compile_table_diff_summary(wide);
+        AURRY_EXPECT_TRUE(sum_sql.has_value());
+        AURRY_EXPECT_TRUE(contains(*sum_sql, "_l.\"__aurry_l_hash\" <> _r.\"__aurry_r_hash\" THEN '变更'"));
+        AURRY_EXPECT_FALSE(contains(*sum_sql, "CONCAT_WS"));
+        AURRY_EXPECT_FALSE(contains(*sum_sql, "旧__c1"));
+
+        // 有容差时禁用 HASH 短路（防止微小浮点差异误报）
+        wide.numeric_tolerance = 0.01;
+        auto tol_sum = compiler->compile_table_diff_summary(wide);
+        AURRY_EXPECT_TRUE(tol_sum.has_value());
+        AURRY_EXPECT_FALSE(contains(*tol_sum, "HASH("));
+        AURRY_EXPECT_FALSE(contains(*tol_sum, "CONCAT_WS"));
+    }
+
+    // 14.5 SqlFormatter 识别 ASOF LEFT JOIN 为独立连接子句
+    {
+        std::string fmt = compiler->format_sql(
+            "select l.id, r.rate from trades l asof left join fx_rates r on l.ccy = r.ccy and l.ts >= r.ts;");
+        AURRY_EXPECT_TRUE(contains(fmt, "\nASOF LEFT JOIN fx_rates"));
+        AURRY_EXPECT_EQ(fmt, compiler->format_sql(fmt));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1485,5 +1725,6 @@ int main() {
     test_pipeline_codec_roundtrip_and_validation();
     test_sql_formatter_and_lexer();
     test_v4_sliding_window_smart_cast_non_equi_and_roundtrip();
+    test_v5_duckdb_superpowers();
     return aurry_test_summary("test_pipeline");
 }

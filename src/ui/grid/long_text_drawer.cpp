@@ -246,7 +246,7 @@ void LongTextDrawer::applyThemeStyles() {
                       "LongTextDrawer { background-color: %1; %5 }"
                       "#longTextHeader { background-color: %1; border-bottom: 1px solid %2; }"
                       "#longTextSubMetaBar { background-color: %1; }"
-                      "#jsonValidBadge { background-color: %3; color: %4; border-radius: 4px; "
+                      "#jsonValidBadge { background-color: %3; color: %4; border-radius: 5px; "
                       "padding: 1px 6px; }")
                       .arg(p.bg_chrome.name(), p.border_hairline.name(),
                            p.semantic_added_bg.name(), p.semantic_added.name(), leftBorderRule));

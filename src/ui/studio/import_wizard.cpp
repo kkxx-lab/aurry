@@ -37,6 +37,7 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QTableWidget>
+#include <QThread>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWindow>
@@ -101,12 +102,12 @@ void stylePreviewTable(QTableWidget* table, const QString& objectName) {
     table->setShowGrid(false);
     table->setWordWrap(false);
     table->setTextElideMode(Qt::ElideRight);
-    table->verticalHeader()->setDefaultSectionSize(30);
-    table->verticalHeader()->setFixedWidth(36);
+    table->verticalHeader()->setDefaultSectionSize(28);
+    table->verticalHeader()->setFixedWidth(34);
     table->verticalHeader()->setDefaultAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    table->verticalHeader()->setFont(ThemeManager::instance().monoFont(12.0, false));
+    table->verticalHeader()->setFont(ThemeManager::instance().monoFont(11.5, false));
     table->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
-    table->horizontalHeader()->setFixedHeight(44);
+    table->horizontalHeader()->setFixedHeight(42);
     table->horizontalHeader()->setHighlightSections(false);
     table->verticalHeader()->setHighlightSections(false);
     table->setFont(ThemeManager::instance().monoFont(12.0, false));
@@ -120,9 +121,9 @@ ImportWizard::ImportWizard(IIngestService* ingest, IQueryEngine* engine, QWidget
     setObjectName(QStringLiteral("aurryImportWizard"));
     setModal(true);
 
-    // 自适应尺寸：minW = 760 (+28 shadow gutter = 788)，默认 min(968, availW - 32) x min(656, availH - 32)
+    // 自适应尺寸：minW = 760 (+28 shadow gutter = 788)，默认 min(996, availW - 32) x min(640, availH - 32)
     setMinimumWidth(788);
-    applyAdaptiveSheetSize(628);
+    applyAdaptiveSheetSize(604);
 
     auto* outerLay = new QVBoxLayout(this);
     outerLay->setContentsMargins(14, 14, 14, 14);
@@ -145,12 +146,12 @@ ImportWizard::ImportWizard(IIngestService* ingest, IQueryEngine* engine, QWidget
     sheetHeader_->setTrailingWidget(modeSeg_);
     outerLay->addWidget(sheetHeader_);
 
-    // 主体内容区
+    // 主体内容区（3 层清透结构：合并源信息条 → 宽幅预览网格 → 精简入库目标区）
     auto* body = new QWidget(this);
     body->setObjectName(QStringLiteral("importBody"));
     auto* bodyLay = new QVBoxLayout(body);
-    bodyLay->setContentsMargins(20, 14, 20, 12);
-    bodyLay->setSpacing(10);
+    bodyLay->setContentsMargins(18, 12, 18, 10);
+    bodyLay->setSpacing(8);
 
     modeStack_ = new QStackedWidget(body);
 
@@ -162,31 +163,31 @@ ImportWizard::ImportWizard(IIngestService* ingest, IQueryEngine* engine, QWidget
     };
 
     // =========================================================================
-    // Tab 0: 单文件导入
+    // Tab 0: 单文件导入（合并 44px 源信息+保护胶囊栏，释放 +92px 预览视野，零绿彩条！）
     // =========================================================================
     auto* singlePage = new QWidget(modeStack_);
     auto* sLay = new QVBoxLayout(singlePage);
     sLay->setContentsMargins(0, 0, 0, 0);
-    sLay->setSpacing(10);
+    sLay->setSpacing(8);
 
-    // 52px 净化文件身份栏（只展示 14px SemiBold 文件名 + 12px 元数据条，永不泄露临时路径！）
+    // 44px 净化合并文件身份栏（文件名 + 元数据 + 浮动 🛡 长编码保护胶囊 + 更换/刷新）
     fileIdentityBar_ = new QFrame(singlePage);
     fileIdentityBar_->setObjectName(QStringLiteral("importIdentityBar"));
-    fileIdentityBar_->setFixedHeight(52);
+    fileIdentityBar_->setFixedHeight(44);
     auto* fiLay = new QHBoxLayout(fileIdentityBar_);
-    fiLay->setContentsMargins(14, 0, 10, 0);
-    fiLay->setSpacing(10);
+    fiLay->setContentsMargins(12, 0, 8, 0);
+    fiLay->setSpacing(8);
 
     fileIdIcon_ = new QLabel(fileIdentityBar_);
-    fileIdIcon_->setFixedSize(18, 18);
+    fileIdIcon_->setFixedSize(16, 16);
     fileIdIcon_->setAlignment(Qt::AlignCenter);
 
     auto* nameCol = new QVBoxLayout();
     nameCol->setContentsMargins(0, 0, 0, 0);
-    nameCol->setSpacing(2);
+    nameCol->setSpacing(1);
 
     fileNameLabel_ = new QLabel(QStringLiteral("尚未选择数据文件"), fileIdentityBar_);
-    fileNameLabel_->setFont(ThemeManager::instance().uiFont(14, QFont::DemiBold));
+    fileNameLabel_->setFont(ThemeManager::instance().uiFont(13, QFont::DemiBold));
 
     fileMetaLabel_ = new QLabel(QStringLiteral("点击右侧按钮选择本地文件"), fileIdentityBar_);
     fileMetaLabel_->setFont(ThemeManager::instance().captionFont(12));
@@ -196,18 +197,27 @@ ImportWizard::ImportWizard(IIngestService* ingest, IQueryEngine* engine, QWidget
     nameCol->addWidget(fileMetaLabel_);
     nameCol->addStretch(1);
 
-    browseFileBtn_ = new QPushButton(QStringLiteral("更换文件…"), fileIdentityBar_);
-    studio::applyButtonVariant(browseFileBtn_, "outline");
-    browseFileBtn_->setFixedHeight(28);
+    schemaPillBtn_ = new QPushButton(QStringLiteral("列类型 ▾"), fileIdentityBar_);
+    schemaPillBtn_->setObjectName(QStringLiteral("importSchemaPillBtn"));
+    schemaPillBtn_->setFixedHeight(26);
+    schemaPillBtn_->setIconSize(QSize(13, 13));
+    schemaPillBtn_->setCursor(Qt::PointingHandCursor);
+    schemaPillBtn_->setToolTip(QStringLiteral("展开或收起列类型与长编码 VARCHAR 保护覆写表"));
+
+    browseFileBtn_ = new QPushButton(QStringLiteral("更换"), fileIdentityBar_);
+    studio::applyButtonVariant(browseFileBtn_, "ghost");
+    browseFileBtn_->setFixedHeight(26);
+    browseFileBtn_->setToolTip(QStringLiteral("更换要导入的本地文件"));
 
     refreshPreviewBtn_ = new QPushButton(fileIdentityBar_);
     refreshPreviewBtn_->setObjectName(QStringLiteral("iconOnlyBtn"));
-    refreshPreviewBtn_->setFixedSize(28, 28);
-    refreshPreviewBtn_->setIconSize(QSize(14, 14));
+    refreshPreviewBtn_->setFixedSize(26, 26);
+    refreshPreviewBtn_->setIconSize(QSize(13, 13));
     refreshPreviewBtn_->setToolTip(QStringLiteral("刷新数据预览"));
 
     fiLay->addWidget(fileIdIcon_);
     fiLay->addLayout(nameCol, 1);
+    fiLay->addWidget(schemaPillBtn_);
     fiLay->addWidget(browseFileBtn_);
     fiLay->addWidget(refreshPreviewBtn_);
     sLay->addWidget(fileIdentityBar_);
@@ -298,32 +308,10 @@ ImportWizard::ImportWizard(IIngestService* ingest, IQueryEngine* engine, QWidget
     subLay->addStretch(1);
     sLay->addWidget(subObjectRow_);
 
-    // 自适应实时数据预览网格
+    // 自适应实时数据预览网格（下方按需展开列类型覆写表，不再另占 36px 绿边手风琴条）
     previewTable_ = new QTableWidget(0, 0, singlePage);
     stylePreviewTable(previewTable_, QStringLiteral("importPreviewTable"));
     sLay->addWidget(previewTable_, 1);
-
-    // 可折叠 Patina 点缀列类型与长编码保护手风琴（默认收起，schemaTable_ 始终填充）
-    schemaAccordionBar_ = new QFrame(singlePage);
-    schemaAccordionBar_->setObjectName(QStringLiteral("importSchemaAccordion"));
-    schemaAccordionBar_->setFixedHeight(36);
-    auto* accLay = new QHBoxLayout(schemaAccordionBar_);
-    accLay->setContentsMargins(12, 0, 10, 0);
-    accLay->setSpacing(8);
-
-    schemaShieldIcon_ = new QLabel(schemaAccordionBar_);
-    schemaShieldIcon_->setFixedSize(15, 15);
-    schemaSummaryLabel_ = new QLabel(QStringLiteral("列类型与长编码保护 · 等待预览"), schemaAccordionBar_);
-    schemaSummaryLabel_->setFont(ThemeManager::instance().captionFont(12, true));
-    schemaToggleBtn_ = new QPushButton(QStringLiteral("展开覆写 ▾"), schemaAccordionBar_);
-    schemaToggleBtn_->setProperty("ribbonAction", true);
-    schemaToggleBtn_->setFixedHeight(24);
-    schemaToggleBtn_->setCursor(Qt::PointingHandCursor);
-
-    accLay->addWidget(schemaShieldIcon_);
-    accLay->addWidget(schemaSummaryLabel_, 1);
-    accLay->addWidget(schemaToggleBtn_);
-    sLay->addWidget(schemaAccordionBar_);
 
     schemaTable_ = new QTableWidget(0, 4, singlePage);
     schemaTable_->setHorizontalHeaderLabels(
@@ -337,7 +325,7 @@ ImportWizard::ImportWizard(IIngestService* ingest, IQueryEngine* engine, QWidget
     schemaTable_->verticalHeader()->setDefaultSectionSize(28);
     schemaTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     schemaTable_->setAlternatingRowColors(false);
-    schemaTable_->setFixedHeight(148);
+    schemaTable_->setFixedHeight(144);
     schemaTable_->setVisible(false);
     sLay->addWidget(schemaTable_);
 
@@ -353,7 +341,7 @@ ImportWizard::ImportWizard(IIngestService* ingest, IQueryEngine* engine, QWidget
 
     folderIdentityBar_ = new QFrame(folderPage);
     folderIdentityBar_->setObjectName(QStringLiteral("importFolderIdentityBar"));
-    folderIdentityBar_->setFixedHeight(52);
+    folderIdentityBar_->setFixedHeight(44);
     auto* fdLay = new QHBoxLayout(folderIdentityBar_);
     fdLay->setContentsMargins(14, 0, 10, 0);
     fdLay->setSpacing(10);
@@ -491,7 +479,7 @@ ImportWizard::ImportWizard(IIngestService* ingest, IQueryEngine* engine, QWidget
     bodyLay->addWidget(modeStack_, 1);
 
     // =========================================================================
-    // Zone 3: 入库方式（两张并排 74px AurryRadioCard）+ 目标名称
+    // Zone 3: 入库方式（两张并排 68px 单色微边 AurryRadioCard）+ 目标名称
     // =========================================================================
     auto* cardsRow = new QHBoxLayout();
     cardsRow->setSpacing(10);
@@ -499,13 +487,13 @@ ImportWizard::ImportWizard(IIngestService* ingest, IQueryEngine* engine, QWidget
         QStringLiteral("托管入库 (.aurrydb)"),
         QStringLiteral("写入单文件完全离线便携，原文件永不修改"),
         IconId::Database, body);
-    managedCard_->setFixedHeight(74);
+    managedCard_->setFixedHeight(68);
 
     externalCard_ = new AurryRadioCard(
         QStringLiteral("外部零拷贝视图"),
         QStringLiteral("秒开大文件，直接链接原路径不复制数据"),
         IconId::ExternalView, body);
-    externalCard_->setFixedHeight(74);
+    externalCard_->setFixedHeight(68);
 
     managedCard_->setChecked(true);
     cardsRow->addWidget(managedCard_, 1);
@@ -593,7 +581,7 @@ ImportWizard::ImportWizard(IIngestService* ingest, IQueryEngine* engine, QWidget
         updateSubObjectControls();
     });
 
-    connect(schemaToggleBtn_, &QPushButton::clicked, this, [this]() {
+    connect(schemaPillBtn_, &QPushButton::clicked, this, [this]() {
         setSchemaAccordionExpanded(!schemaExpanded_);
     });
     connect(managedCard_, &AurryRadioCard::clicked, this, [this]() {
@@ -692,8 +680,8 @@ void ImportWizard::applyAdaptiveSheetSize(int desiredCardHeight) {
             availH = std::max(availH, win->height());
         }
     }
-    const int totalW = std::max(788, std::min(968, availW - 32));
-    const int totalH = std::max(520, std::min(desiredCardHeight + 28, availH - 32));
+    const int totalW = std::max(788, std::min(1008, availW - 32));
+    const int totalH = std::max(496, std::min(desiredCardHeight + 28, availH - 32));
     resize(totalW, totalH);
 }
 
@@ -720,15 +708,28 @@ void ImportWizard::resizeEvent(QResizeEvent* event) {
 }
 
 void ImportWizard::finishWorker() {
-    if (worker_.joinable()) {
-        worker_.join();
+    if (worker_) {
+        if (worker_->isRunning()) {
+            worker_->wait();
+        }
+        delete worker_;
+        worker_.clear();
     }
 }
 
 void ImportWizard::setSchemaAccordionExpanded(bool expanded) {
     schemaExpanded_ = expanded;
     schemaTable_->setVisible(expanded);
-    schemaToggleBtn_->setText(expanded ? QStringLiteral("收起 ▴") : QStringLiteral("展开覆写 ▾"));
+    if (schemaPillBtn_) {
+        const QString chevron = expanded ? QStringLiteral("▴") : QStringLiteral("▾");
+        if (hasProtectedCols_) {
+            schemaPillBtn_->setText(
+                QStringLiteral("已保护 %1 列长编码 %2").arg(protectedColCount_).arg(chevron));
+        } else {
+            schemaPillBtn_->setText(
+                QStringLiteral("列类型 (%1) %2").arg(schemaTable_->rowCount()).arg(chevron));
+        }
+    }
     updateAdaptivePreviewHeight();
 }
 
@@ -978,31 +979,39 @@ void ImportWizard::fitPreviewColumns(QTableWidget* table) {
     std::vector<int> headerMin(static_cast<size_t>(cols), 72);
 
     for (int c = 0; c < cols; ++c) {
-        int hdrW = 68;
+        int hdrW = 64;
         if (auto* hi = table->horizontalHeaderItem(c)) {
             const QStringList lines = hi->text().split(QLatin1Char('\n'));
-            const int iconExtra = hi->icon().isNull() ? 0 : 22;
+            const int iconExtra = hi->icon().isNull() ? 0 : 20;
             if (!lines.isEmpty()) {
-                hdrW = std::max(hdrW, hdrFm.horizontalAdvance(lines[0]) + iconExtra + 22);
+                hdrW = std::max(hdrW, hdrFm.horizontalAdvance(lines[0]) + iconExtra + 18);
             }
             if (lines.size() > 1) {
-                hdrW = std::max(hdrW, hdrFm.horizontalAdvance(lines[1]) + iconExtra + 22);
+                hdrW = std::max(hdrW, hdrFm.horizontalAdvance(lines[1]) + iconExtra + 18);
             }
         }
         int cellW = hdrW;
+        int maxTextLen = 0;
         const int sampleLimit = std::min(rows, 24);
         for (int r = 0; r < sampleLimit; ++r) {
             if (auto* it = table->item(r, c)) {
-                cellW = std::max(cellW, cellFm.horizontalAdvance(it->text()) + 22);
+                const QString txt = it->text();
+                maxTextLen = std::max(maxTextLen, static_cast<int>(txt.size()));
+                cellW = std::max(cellW, cellFm.horizontalAdvance(txt) + 20);
             }
         }
-        headerMin[static_cast<size_t>(c)] = std::clamp(hdrW, 74, 142);
-        ideal[static_cast<size_t>(c)] = std::clamp(cellW, headerMin[static_cast<size_t>(c)], 166);
+        // Protect medium/short fixed-format columns (ISO dates `2025-03-01`, amounts `18500.50`,
+        // city/category labels) from ever being truncated by 18-digit code columns!
+        const bool isCompactExactCol = (maxTextLen > 0 && maxTextLen <= 12);
+        const int minW = isCompactExactCol ? std::clamp(std::max(hdrW, cellW), 72, 128)
+                                           : std::clamp(hdrW, 74, 136);
+        headerMin[static_cast<size_t>(c)] = minW;
+        ideal[static_cast<size_t>(c)] = std::clamp(cellW, minW, isCompactExactCol ? 132 : 168);
     }
 
     int availW = table->viewport()->width();
     if (availW < 400) {
-        availW = std::max(400, width() - 28 - 40 - 36 - 4);
+        availW = std::max(400, width() - 28 - 36 - 34 - 4);
     }
 
     const int sumIdeal = std::accumulate(ideal.begin(), ideal.end(), 0);
@@ -1054,29 +1063,29 @@ void ImportWizard::fitPreviewColumns(QTableWidget* table) {
 void ImportWizard::updateAdaptivePreviewHeight() {
     if (!previewTable_) return;
     const int rows = previewTable_->rowCount();
-    constexpr int kHeaderH = 44;
-    constexpr int kRowH = 30;
+    constexpr int kHeaderH = 42;
+    constexpr int kRowH = 28;
 
     if (rows > 0 && rows <= 8) {
-        const int exactH = std::min(240, kHeaderH + rows * kRowH + 4);
+        const int exactH = std::min(268, kHeaderH + rows * kRowH + 4);
         previewTable_->setMinimumHeight(exactH);
         previewTable_->setMaximumHeight(exactH);
         previewTable_->setVerticalScrollBarPolicy(
-            (kHeaderH + rows * kRowH + 4 <= 240) ? Qt::ScrollBarAlwaysOff
+            (kHeaderH + rows * kRowH + 4 <= 268) ? Qt::ScrollBarAlwaysOff
                                                  : Qt::ScrollBarAsNeeded);
 
-        const int formatH = !formatStrip_->isHidden() ? 40 : 0;
-        const int subH = !subObjectRow_->isHidden() ? 38 : 0;
-        const int schemaH = schemaExpanded_ ? 158 : 0;
+        const int formatH = !formatStrip_->isHidden() ? 36 : 0;
+        const int subH = !subObjectRow_->isHidden() ? 36 : 0;
+        const int schemaH = schemaExpanded_ ? 152 : 0;
         const int targetCardH =
-            std::clamp(384 + formatH + subH + exactH + schemaH, 492, 740);
+            std::clamp(324 + formatH + subH + exactH + schemaH, 456, 720);
         applyAdaptiveSheetSize(targetCardH);
     } else {
-        previewTable_->setMinimumHeight(180);
-        previewTable_->setMaximumHeight(320);
+        previewTable_->setMinimumHeight(200);
+        previewTable_->setMaximumHeight(350);
         previewTable_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-        if (height() < 640) {
-            applyAdaptiveSheetSize(640);
+        if (height() < 620) {
+            applyAdaptiveSheetSize(604);
         }
     }
 }
@@ -1309,19 +1318,21 @@ void ImportWizard::populateSinglePreview(const ImportPreview& preview) {
         schemaTable_->setCellWidget(r, 3, chk);
     }
 
+    protectedColCount_ = static_cast<int>(protectedNames.size());
     hasProtectedCols_ = !protectedNames.isEmpty();
-    if (hasProtectedCols_) {
-        QStringList shown = protectedNames.mid(0, 3);
-        QString extra = (protectedNames.size() > 3)
-                            ? QStringLiteral(" 等 %1 列").arg(protectedNames.size())
-                            : QString();
-        schemaSummaryLabel_->setText(
-            QStringLiteral("列类型与长编码保护 · 已自动保护 %1 列（%2%3）")
-                .arg(protectedNames.size())
-                .arg(shown.join(QStringLiteral("、")), extra));
-    } else {
-        schemaSummaryLabel_->setText(
-            QStringLiteral("列类型与长编码保护 · 共 %1 列（可展开手动锁定文本列）").arg(cols));
+    if (schemaPillBtn_) {
+        const QString chevron = schemaExpanded_ ? QStringLiteral("▴") : QStringLiteral("▾");
+        if (hasProtectedCols_) {
+            schemaPillBtn_->setText(
+                QStringLiteral("已保护 %1 列长编码 %2").arg(protectedColCount_).arg(chevron));
+            schemaPillBtn_->setToolTip(
+                QStringLiteral("已自动锁定为文本 VARCHAR：%1（点击展开或收起覆写表）")
+                    .arg(protectedNames.join(QStringLiteral("、"))));
+        } else {
+            schemaPillBtn_->setText(QStringLiteral("列类型 (%1) %2").arg(cols).arg(chevron));
+            schemaPillBtn_->setToolTip(
+                QStringLiteral("共 %1 列，点击展开手动锁定文本列").arg(cols));
+        }
     }
 
     const bool multiActive = availableSubObjects_.size() > 1 && multiSheetSeg_->currentIndex() > 0;
@@ -1590,7 +1601,7 @@ void ImportWizard::startImport() {
     progressBar_->setRange(0, 0);
     sheetFooter_->setStatusText(QStringLiteral("正在导入数据…"));
 
-    worker_ = std::thread([this, req = std::move(req)]() {
+    worker_ = QThread::create([this, req = std::move(req)]() {
         auto res = ingest_->import_data(req, [this](double prog, std::string_view msg) -> bool {
             QString qMsg = studio::toQ(msg);
             QMetaObject::invokeMethod(
@@ -1641,42 +1652,50 @@ void ImportWizard::startImport() {
             },
             Qt::QueuedConnection);
     });
+    worker_->start();
 }
 
 void ImportWizard::applyTheme() {
     const auto& p = ThemeManager::instance().palette();
 
-    fileIdIcon_->setPixmap(renderIconPixmap(IconId::Table, p.text_secondary, 16, 1.55));
-    folderIdIcon_->setPixmap(renderIconPixmap(IconId::FolderOpen, p.text_secondary, 16, 1.55));
-    refreshPreviewBtn_->setIcon(renderIcon(IconId::Refresh, p.text_secondary, 14, 1.55));
-    schemaShieldIcon_->setPixmap(
-        renderIconPixmap(IconId::ShieldCheck, hasProtectedCols_ ? p.semantic_added : p.text_muted,
-                         15, 1.65));
+    fileIdIcon_->setPixmap(renderIconPixmap(IconId::Table, p.text_secondary, 15, 1.55));
+    folderIdIcon_->setPixmap(renderIconPixmap(IconId::FolderOpen, p.text_secondary, 15, 1.55));
+    refreshPreviewBtn_->setIcon(renderIcon(IconId::Refresh, p.text_secondary, 13, 1.55));
+    if (schemaPillBtn_) {
+        schemaPillBtn_->setIcon(
+            renderIcon(IconId::ShieldCheck,
+                       hasProtectedCols_ ? p.semantic_added : p.text_muted, 13, 1.65));
+    }
     if (clipShieldIcon_) {
         clipShieldIcon_->setPixmap(
             renderIconPixmap(IconId::ShieldCheck,
                              clipHasProtectedCols_ ? p.semantic_added : p.text_muted, 15, 1.65));
     }
 
-    const QColor accBg = hasProtectedCols_ ? p.semantic_added_bg : p.bg_subtle;
-    const QColor accLeftBorder = hasProtectedCols_ ? p.semantic_added : p.border_hairline;
+    const QColor pillBg = hasProtectedCols_ ? p.semantic_added_bg : p.bg_elevated;
+    const QColor pillFg = hasProtectedCols_ ? p.semantic_added : p.text_secondary;
+    const QColor pillHover = hasProtectedCols_ ? p.semantic_added_bg : p.bg_hover;
 
     QString qss = QStringLiteral(R"(
 QDialog#aurryImportWizard { background: transparent; border: none; }
 QWidget#importBody { background: transparent; }
 QFrame#importIdentityBar, QFrame#importFolderIdentityBar {
-    background: %BG_SUBTLE%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 6px;
+    background: %BG_SUBTLE%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 8px;
 }
-QFrame#importSchemaAccordion {
-    background: %ACC_BG%; border: 1px solid %BORDER_HAIRLINE%;
-    border-left: 2px solid %ACC_LEFT%; border-radius: 6px;
+QPushButton#importSchemaPillBtn {
+    background: %PILL_BG%; color: %PILL_FG%;
+    border: 1px solid %BORDER_HAIRLINE%; border-radius: 6px;
+    padding: 0px 9px; font-size: 12px; font-weight: 500; min-height: 0px;
+}
+QPushButton#importSchemaPillBtn:hover {
+    background: %PILL_HOVER%; border-color: %BORDER_CONTROL%;
 }
 QPlainTextEdit#importClipTextEdit {
     background: %BG_SURFACE%; color: %TEXT_PRIMARY%;
-    border: 1px solid %BORDER_CONTROL%; border-radius: 6px; padding: 6px 8px;
+    border: 1px solid %BORDER_CONTROL%; border-radius: 8px; padding: 6px 8px;
 }
 QTableWidget#importPreviewTable, QTableWidget#importClipPreviewTable {
-    background: %BG_SURFACE%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 6px;
+    background: %BG_SURFACE%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 8px;
 }
 QTableWidget#importPreviewTable::item, QTableWidget#importClipPreviewTable::item {
     border-bottom: 1px solid %GRID_LINE%; padding: 0px 8px;
@@ -1685,7 +1704,7 @@ QTableWidget#importPreviewTable QHeaderView::section:horizontal,
 QTableWidget#importClipPreviewTable QHeaderView::section:horizontal {
     background: %BG_SUBTLE%; color: %TEXT_PRIMARY%;
     border: none; border-bottom: 1px solid %BORDER_HAIRLINE%; border-right: 1px solid %GRID_LINE%;
-    padding: 5px 8px; font-size: 12px; font-weight: 600;
+    padding: 4px 8px; font-size: 12px; font-weight: 600;
 }
 QTableWidget#importPreviewTable QHeaderView::section:vertical,
 QTableWidget#importClipPreviewTable QHeaderView::section:vertical {
@@ -1693,7 +1712,7 @@ QTableWidget#importClipPreviewTable QHeaderView::section:vertical {
     border: none; border-right: 1px solid %BORDER_HAIRLINE%; border-bottom: 1px solid %GRID_LINE%;
     padding: 0px 8px 0px 4px;
     font-family: "JetBrains Mono", "IBM Plex Sans SC", "Inter";
-    font-size: 12px; font-weight: 400;
+    font-size: 11px; font-weight: 400;
 }
 )");
     qss.replace(QStringLiteral("%BG_SUBTLE%"), p.bg_subtle.name());
@@ -1703,25 +1722,23 @@ QTableWidget#importClipPreviewTable QHeaderView::section:vertical {
     qss.replace(QStringLiteral("%GRID_LINE%"), p.grid_line.name());
     qss.replace(QStringLiteral("%TEXT_PRIMARY%"), p.text_primary.name());
     qss.replace(QStringLiteral("%TEXT_MUTED%"), p.text_muted.name());
-    qss.replace(QStringLiteral("%ACC_BG%"), accBg.name());
-    qss.replace(QStringLiteral("%ACC_LEFT%"), accLeftBorder.name());
+    qss.replace(QStringLiteral("%PILL_BG%"), pillBg.name());
+    qss.replace(QStringLiteral("%PILL_FG%"), pillFg.name());
+    qss.replace(QStringLiteral("%PILL_HOVER%"), pillHover.name());
     setStyleSheet(qss);
 
     fileNameLabel_->setStyleSheet(
-        QStringLiteral("color: %1; font-size: 14px; font-weight: 600; background: transparent;")
+        QStringLiteral("color: %1; font-size: 13px; font-weight: 600; background: transparent;")
             .arg(p.text_primary.name()));
     fileMetaLabel_->setStyleSheet(
         QStringLiteral("color: %1; font-size: 12px; background: transparent;")
-            .arg(p.text_secondary.name()));
+            .arg(p.text_muted.name()));
     folderNameLabel_->setStyleSheet(
-        QStringLiteral("color: %1; font-size: 14px; font-weight: 600; background: transparent;")
+        QStringLiteral("color: %1; font-size: 13px; font-weight: 600; background: transparent;")
             .arg(p.text_primary.name()));
     folderParentLabel_->setStyleSheet(
         QStringLiteral("color: %1; font-size: 12px; background: transparent;")
-            .arg(p.text_secondary.name()));
-    schemaSummaryLabel_->setStyleSheet(
-        QStringLiteral("color: %1; font-size: 12px; font-weight: 500; background: transparent;")
-            .arg(hasProtectedCols_ ? p.semantic_added.name() : p.text_primary.name()));
+            .arg(p.text_muted.name()));
     if (clipStatusLabel_) {
         clipStatusLabel_->setStyleSheet(
             QStringLiteral("color: %1; font-size: 12px; font-weight: 500; background: transparent;")

@@ -1,6 +1,8 @@
 #include "ui/studio/table_diff_view.hpp"
 
 #include "core/sql_utils.hpp"
+#include "ui/common/fast_format.hpp"
+#include "ui/common/hidpi_paint.hpp"
 #include "ui/grid/data_grid_view.hpp"
 #include "ui/studio/export_dialog.hpp"
 #include "ui/studio/studio_helpers.hpp"
@@ -33,7 +35,7 @@
 namespace aurry::ui {
 
 // ============================================================================
-// OptionsTriggerButton — [⚙ 选项] button with subtle Prussian active indicator dot
+// OptionsTriggerButton — [⚙ 选项] button with subtle Cobalt-Iris active indicator dot
 // ============================================================================
 
 class TableDiffView::OptionsTriggerButton final : public QPushButton {
@@ -58,7 +60,7 @@ protected:
         painter.setPen(Qt::NoPen);
         painter.setBrush(p.accent);
         const QPointF center(width() - 6.5, 6.5);
-        painter.drawEllipse(center, 2.75, 2.75);
+        painter.drawEllipse(center, 2.5, 2.5);
     }
 
 private:
@@ -66,13 +68,14 @@ private:
 };
 
 // ============================================================================
-// LedgerKpiStrip — Continuous 50px Hairline-Divided Swiss Financial Ledger KPI Strip
+// LedgerKpiStrip — D3 #12 & D7 48px bg_subtle Metric Filter Tray + Elevated Active Card
+// (ZERO 2.5px colored bottom bar! ZERO 4px full-width rainbow bar!)
 // ============================================================================
 
 class TableDiffView::LedgerKpiStrip final : public QWidget {
 public:
     explicit LedgerKpiStrip(QWidget* parent = nullptr) : QWidget(parent) {
-        setFixedHeight(50);
+        setFixedHeight(48);
         setMouseTracking(true);
         setCursor(Qt::PointingHandCursor);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
@@ -90,6 +93,7 @@ protected:
     void paintEvent(QPaintEvent* /*event*/) override {
         const auto& tm = ThemeManager::instance();
         const auto& p = tm.palette();
+        const bool isDark = (tm.mode() == ThemeMode::Dark);
         const int w = width();
         const int h = height();
         if (w <= 0 || h <= 0) return;
@@ -99,73 +103,96 @@ protected:
             QString statusKey;
             int64_t count;
             QColor dotColor;
-            QColor accentRuleColor;
             QColor countColor;
         };
 
         const int64_t total = summary_.total_rows;
         const std::array<SegmentSpec, 5> segs = {{
-            {QStringLiteral("总计行"), QString(), total, p.accent, p.accent, p.text_primary},
+            {QStringLiteral("总计行"), QString(), total, p.text_primary, p.text_primary},
             {QStringLiteral("新增"), QStringLiteral("新增"), summary_.added_rows,
-             p.semantic_added, p.semantic_added,
-             summary_.added_rows > 0 ? p.semantic_added : p.text_muted},
+             p.semantic_added, summary_.added_rows > 0 ? p.semantic_added : p.text_muted},
             {QStringLiteral("删除"), QStringLiteral("删除"), summary_.removed_rows,
-             p.semantic_removed, p.semantic_removed,
-             summary_.removed_rows > 0 ? p.semantic_removed : p.text_muted},
+             p.semantic_removed, summary_.removed_rows > 0 ? p.semantic_removed : p.text_muted},
             {QStringLiteral("变更"), QStringLiteral("变更"), summary_.changed_rows,
-             p.semantic_changed, p.semantic_changed,
-             summary_.changed_rows > 0 ? p.semantic_changed : p.text_muted},
+             p.semantic_changed, summary_.changed_rows > 0 ? p.semantic_changed : p.text_muted},
             {QStringLiteral("一致"), QStringLiteral("一致"), summary_.unchanged_rows,
-             p.text_muted, p.border_strong, p.text_secondary},
+             p.text_faint, p.text_secondary},
         }};
 
         QPainter painter(this);
-        painter.fillRect(rect(), p.bg_surface);
+        painter.fillRect(rect(), p.bg_subtle);
 
-        const qreal segW = static_cast<qreal>(w) / 5.0;
-        const QFont labelFontRegular = tm.captionFont(12, false);
-        const QFont labelFontActive = tm.captionFont(12, true);
-        const QFont shareFont = tm.monoFont(12.0, false);
-        const QFont countFont = tm.monoFont(22.0, true);
+        const qreal dpr = painterDpr(painter);
+        const QFont labelFontRegular = tm.captionFont(11, false);
+        const QFont labelFontActive = tm.captionFont(11, true);
+        const QFont shareFont = tm.monoFont(11.0, false);
+        const QFont countFont = tm.monoFont(17.0, true);
+
+        int activeIdx = -1;
+        for (int i = 0; i < 5; ++i) {
+            if (activeFilter_ == segs[static_cast<size_t>(i)].statusKey) {
+                activeIdx = i;
+                break;
+            }
+        }
 
         for (int i = 0; i < 5; ++i) {
             const auto& seg = segs[static_cast<size_t>(i)];
-            const int x0 = qRound(i * segW);
-            const int x1 = (i == 4) ? w : qRound((i + 1) * segW);
-            const QRect segRect(x0, 0, x1 - x0, h);
-            const bool isActive = (activeFilter_ == seg.statusKey);
+            const QRectF cardRect = segmentCardRect(i);
+            const bool isActive = (i == activeIdx);
             const bool isHover = (hoveredIndex_ == i && !isActive);
 
-            // Calm bg_subtle wash on active segment (NO floating card border!)
-            if (isActive) {
-                painter.fillRect(segRect, p.bg_subtle);
-            } else if (isHover) {
-                QColor hoverWash = p.bg_hover;
-                hoverWash.setAlpha(135);
-                painter.fillRect(segRect, hoverWash);
-            }
-
-            // 1px vertical Swiss ledger divider between adjacent segments
-            if (i > 0) {
+            // 相邻非激活卡片间绘制极轻垂直细分隔线（紧邻抬升激活卡时自动避让，零视觉碰撞）
+            if (i > 0 && !isActive && (i - 1) != activeIdx && hoveredIndex_ != i &&
+                hoveredIndex_ != (i - 1)) {
+                const QRectF prevRect = segmentCardRect(i - 1);
+                const qreal divX = (prevRect.right() + cardRect.left()) * 0.5;
                 painter.setRenderHint(QPainter::Antialiasing, false);
-                painter.setPen(QPen(p.border_hairline, 1.0));
-                painter.drawLine(x0, 0, x0, h - 1);
+                drawSnappedVerticalRule(painter, divX, 11.0, h - 12.0, p.border_hairline);
             }
 
-            const int padX = 16;
-            const int contentLeft = x0 + padX;
-            const int contentRight = x1 - padX;
-            const int contentW = std::max(0, contentRight - contentLeft);
-
-            // Line 1 (y: 5..21): quiet 5px semantic dot + 12px label + right-aligned 12px mono %
             painter.setRenderHint(QPainter::Antialiasing, true);
+            painter.setRenderHint(QPainter::TextAntialiasing, true);
+
+            if (isActive) {
+                // D3 #12 / D7: 抬升 bg_surface 胶囊卡片（1px border_control + 微弱物理落影，ZERO 底部彩条！）
+                QColor sh = p.shadow_color;
+                sh.setAlpha(isDark ? 42 : 12);
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(sh);
+                painter.drawRoundedRect(cardRect.translated(0.0, 1.0), 7.0, 7.0);
+
+                painter.setBrush(p.bg_surface);
+                painter.setPen(QPen(p.border_control, 1.0));
+                painter.drawRoundedRect(snapStrokeRect(cardRect, dpr, 1.0), 7.0, 7.0);
+
+                if (isDark && p.specular_top.alpha() > 0) {
+                    painter.setRenderHint(QPainter::Antialiasing, false);
+                    drawSnappedHorizontalRule(painter, cardRect.left() + 7.0,
+                                              cardRect.right() - 7.0, cardRect.top() + 1.0,
+                                              p.specular_top);
+                    painter.setRenderHint(QPainter::Antialiasing, true);
+                }
+            } else if (isHover) {
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(p.bg_hover);
+                painter.drawRoundedRect(cardRect, 7.0, 7.0);
+            }
+
+            const int padX = 12;
+            const int leftX = qRound(cardRect.left()) + padX;
+            const int rightX = qRound(cardRect.right()) - padX;
+            const int contentW = std::max(0, rightX - leftX);
+            const int topY = qRound(cardRect.top());
+
+            // Line 1: 静默 5px 语义圆点 + 11px 标签 + 右对齐百分比
             painter.setPen(Qt::NoPen);
             painter.setBrush(seg.dotColor);
-            painter.drawEllipse(QRectF(contentLeft, 10.5, 5.0, 5.0));
+            painter.drawEllipse(QRectF(leftX, topY + 7.5, 5.0, 5.0));
 
             painter.setFont(isActive ? labelFontActive : labelFontRegular);
             painter.setPen(isActive ? p.text_primary : p.text_secondary);
-            painter.drawText(QRect(contentLeft + 11, 5, std::max(0, contentW - 58), 16),
+            painter.drawText(QRect(leftX + 10, topY + 3, std::max(0, contentW - 50), 14),
                              Qt::AlignLeft | Qt::AlignVCenter, seg.label);
 
             QString shareText;
@@ -182,29 +209,20 @@ protected:
             }
             painter.setFont(shareFont);
             painter.setPen(p.text_muted);
-            painter.drawText(QRect(contentLeft, 5, contentW, 16),
+            painter.drawText(QRect(leftX, topY + 3, contentW, 14),
                              Qt::AlignRight | Qt::AlignVCenter, shareText);
 
-            // Line 2 (y: 20..46): 22px SemiBold tabular count
+            // Line 2: 17px DemiBold 等宽计数
             painter.setFont(countFont);
             painter.setPen(seg.countColor);
-            painter.drawText(QRect(contentLeft, 20, contentW, 25),
+            painter.drawText(QRect(leftX, topY + 17, contentW, 19),
                              Qt::AlignLeft | Qt::AlignVCenter,
-                             studio::formatGroupedInt(seg.count));
-
-            // Crisp 2.5px bottom Prussian/semantic accent rule on active filter segment
-            if (isActive) {
-                painter.setPen(Qt::NoPen);
-                painter.setBrush(seg.accentRuleColor);
-                painter.drawRect(QRectF(x0 + (i > 0 ? 1.0 : 0.0), h - 3.5,
-                                        std::max(0.0, (x1 - x0) - (i > 0 ? 1.0 : 0.0)), 2.5));
-            }
+                             formatIntGroupedQ(seg.count));
         }
 
-        // Bottom 1px hairline rule separating KPI strip from 4px composition bar
+        // 底边单像素设备像素对齐细线（直接衔接 34px 紧凑差异网格）
         painter.setRenderHint(QPainter::Antialiasing, false);
-        painter.setPen(QPen(p.border_hairline, 1.0));
-        painter.drawLine(0, h - 1, w - 1, h - 1);
+        drawSnappedHorizontalRule(painter, 0.0, w, h - 1.0, p.border_hairline);
     }
 
     void mouseMoveEvent(QMouseEvent* event) override {
@@ -239,8 +257,25 @@ protected:
     }
 
 private:
+    [[nodiscard]] QRectF segmentCardRect(int index) const {
+        constexpr qreal kPadX = 10.0;
+        constexpr qreal kPadTop = 5.0;
+        constexpr qreal kPadBot = 6.0;
+        constexpr qreal kGap = 6.0;
+        const qreal availW = std::max<qreal>(50.0, static_cast<qreal>(width()) - kPadX * 2.0 - kGap * 4.0);
+        const qreal cardW = availW / 5.0;
+        const qreal x = kPadX + index * (cardW + kGap);
+        return QRectF(x, kPadTop, cardW, std::max<qreal>(20.0, static_cast<qreal>(height()) - kPadTop - kPadBot));
+    }
+
     [[nodiscard]] int hitSegment(qreal x) const {
         if (width() <= 0 || x < 0.0 || x >= width()) return -1;
+        for (int i = 0; i < 5; ++i) {
+            const QRectF r = segmentCardRect(i);
+            if (x >= r.left() - 3.0 && x <= r.right() + 3.0) {
+                return i;
+            }
+        }
         return std::clamp(static_cast<int>(x * 5.0 / static_cast<qreal>(width())), 0, 4);
     }
 
@@ -250,104 +285,24 @@ private:
 };
 
 // ============================================================================
-// CompositionBar — Full-Width 4px Proportional Composition Bar (+ 1px hairline)
-// ============================================================================
-
-class TableDiffView::CompositionBar final : public QWidget {
-public:
-    explicit CompositionBar(QWidget* parent = nullptr) : QWidget(parent) {
-        setFixedHeight(5); // 4px bar + 1px bottom hairline
-        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    }
-
-    void setSummaryAndFilter(const TableDiffSummary& summary, const QString& activeFilter) {
-        summary_ = summary;
-        activeFilter_ = activeFilter;
-        update();
-    }
-
-protected:
-    void paintEvent(QPaintEvent* /*event*/) override {
-        const auto& p = ThemeManager::instance().palette();
-        const int w = width();
-        const int h = height();
-        if (w <= 0 || h <= 0) return;
-
-        QPainter painter(this);
-        painter.fillRect(QRect(0, 0, w, 4), p.bg_recessed);
-
-        const int64_t total = summary_.added_rows + summary_.removed_rows +
-                              summary_.changed_rows + summary_.unchanged_rows;
-        if (total > 0) {
-            struct Slice {
-                QString key;
-                int64_t count;
-                QColor color;
-            };
-            const std::array<Slice, 4> slices = {{
-                {QStringLiteral("新增"), summary_.added_rows, p.semantic_added},
-                {QStringLiteral("删除"), summary_.removed_rows, p.semantic_removed},
-                {QStringLiteral("变更"), summary_.changed_rows, p.semantic_changed},
-                {QStringLiteral("一致"), summary_.unchanged_rows, p.chart_ramp[3]},
-            }};
-
-            int nonZeroCount = 0;
-            for (const auto& sl : slices) {
-                if (sl.count > 0) ++nonZeroCount;
-            }
-            const int gapTotal = std::max(0, nonZeroCount - 1);
-            const int usableW = std::max(0, w - gapTotal);
-
-            int curX = 0;
-            int drawn = 0;
-            for (const auto& sl : slices) {
-                if (sl.count <= 0) continue;
-                ++drawn;
-                const int segW = (drawn == nonZeroCount)
-                                     ? std::max(0, w - curX)
-                                     : std::max(3, static_cast<int>(std::round(
-                                                       static_cast<double>(usableW) *
-                                                       static_cast<double>(sl.count) /
-                                                       static_cast<double>(total))));
-                QColor col = sl.color;
-                if (!activeFilter_.isEmpty() && activeFilter_ != sl.key) {
-                    col.setAlphaF(0.32);
-                }
-                painter.fillRect(QRect(curX, 0, std::min(segW, std::max(0, w - curX)), 4), col);
-                curX += segW;
-                if (drawn < nonZeroCount && curX < w) {
-                    painter.fillRect(QRect(curX, 0, 1, 4), p.bg_surface);
-                    ++curX;
-                }
-            }
-        }
-
-        painter.setPen(QPen(p.border_hairline, 1.0));
-        painter.drawLine(0, h - 1, w - 1, h - 1);
-    }
-
-private:
-    TableDiffSummary summary_;
-    QString activeFilter_;
-};
-
-// ============================================================================
-// TableDiffView — Unified 48px Command Strip + Swiss Financial Ledger + Full-Width Grid
+// TableDiffView — 40px Command Strip + 48px Elevated KPI Tray + 34px Compact Diff Grid
 // ============================================================================
 
 TableDiffView::TableDiffView(IQueryEngine* engine,
                              IPipelineCompiler* compiler,
                              IIngestService* ingest,
                              QWidget* parent)
-    : QWidget(parent), engine_(engine), compiler_(compiler), ingest_(ingest) {
+    : QWidget(parent),
+      engine_(engine),
+      compiler_(compiler),
+      ingest_(ingest),
+      scope_(this, engine, "table_diff") {
     auto* mainLay = new QVBoxLayout(this);
     mainLay->setContentsMargins(0, 0, 0, 0);
     mainLay->setSpacing(0);
 
     // =========================================================================
     // ONE Unified 40px Command Strip (locks Datum H1 = 91px across all modes)
-    // [基准表 Combo (minW 180)] [⇄] [对比表 Combo (minW 180)] | [主键] [对比列] [⚙ 选项]
-    // — stretch — [合并对照 | 并排双列] [仅看差异列] [导出] [开始对比]
     // =========================================================================
     commandBar_ = new QWidget(this);
     commandBar_->setObjectName(QStringLiteral("diffCommandBar"));
@@ -393,7 +348,6 @@ TableDiffView::TableDiffView(IQueryEngine* engine,
     compareColsBtn_->setCursor(Qt::PointingHandCursor);
     studio::applyButtonVariant(compareColsBtn_, "secondary");
 
-    // [⚙ 选项] Tier 2 Anchored AurryPopover (keeps toleranceSpin_, ignoreWsCheck_, ignoreCaseCheck_ 100% live)
     optionsBtn_ = new OptionsTriggerButton(QStringLiteral("选项"), commandBar_);
     optionsBtn_->setObjectName(QStringLiteral("diffOptionsBtn"));
     optionsBtn_->setFixedHeight(28);
@@ -470,7 +424,7 @@ TableDiffView::TableDiffView(IQueryEngine* engine,
 
     optionsPopover_->setContentWidget(optionsCard_);
 
-    // Right section: [合并对照 | 并排双列] + [仅看差异列] + [导出] + [开始对比]
+    // Right section: [合并对照 | 并排双列] + [仅看差异列] + [导出] + [开始对比 (Obsidian/Ceramic)]
     diffModeSeg_ = new AurrySegmentedControl(commandBar_);
     diffModeSeg_->setCompact(true);
     diffModeSeg_->setSegments({
@@ -513,19 +467,14 @@ TableDiffView::TableDiffView(IQueryEngine* engine,
     mainLay->addWidget(commandBar_);
 
     // =========================================================================
-    // ONE Continuous 50px Swiss Financial Ledger KPI Strip + 4px Composition Bar
-    // (KILLS the 5 floating white SaaS KPI cards!)
+    // D3 #12 & #13: 48px Elevated Metric Filter Tray (legacy 4px rainbow bar removed)
     // =========================================================================
     ledgerStrip_ = new LedgerKpiStrip(this);
     ledgerStrip_->setObjectName(QStringLiteral("diffLedgerKpiStrip"));
     ledgerStrip_->onFilterClicked = [this](const QString& status) { setStatusFilter(status); };
     mainLay->addWidget(ledgerStrip_);
 
-    compositionBar_ = new CompositionBar(this);
-    compositionBar_->setObjectName(QStringLiteral("diffCompositionBar"));
-    mainLay->addWidget(compositionBar_);
-
-    // Quiet inline banner — shown ONLY on unrun empty state or error; hidden once diff completes!
+    // Quiet inline banner — shown ONLY on unrun empty state or error; hidden once diff runs
     infoBanner_ = new QWidget(this);
     infoBanner_->setObjectName(QStringLiteral("diffInfoBanner"));
     auto* ibLay = new QHBoxLayout(infoBanner_);
@@ -538,11 +487,12 @@ TableDiffView::TableDiffView(IQueryEngine* engine,
     mainLay->addWidget(infoBanner_);
 
     // =========================================================================
-    // Full-Width Zero-Void Diff Grid (autoStretchColumns ON, merged mode default)
+    // D7: Full-Width Zero-Void Diff Grid with 34px Compact Header Mode
     // =========================================================================
     diffGrid_ = new DataGridView(engine_, this);
     diffGrid_->setAutoStretchColumns(true);
     diffGrid_->setInlineDataBarsEnabled(false);
+    diffGrid_->setCompactHeaderMode(true);
     diffGrid_->setDiffHighlightMode(true);
     diffGrid_->setDiffMergedMode(true);
     diffGrid_->setDiffOnlyChangedColumns(false);
@@ -556,8 +506,7 @@ TableDiffView::TableDiffView(IQueryEngine* engine,
         if (!reloadingCombos_) reloadCommonColumns();
     });
     connect(swapBtn_, &QPushButton::clicked, this, &TableDiffView::swapRelations);
-    connect(keyColsBtn_, &QPushButton::clicked, this,
-            [this]() { showColumnPickerPopover(true); });
+    connect(keyColsBtn_, &QPushButton::clicked, this, [this]() { showColumnPickerPopover(true); });
     connect(compareColsBtn_, &QPushButton::clicked, this,
             [this]() { showColumnPickerPopover(false); });
     connect(optionsBtn_, &QPushButton::clicked, this, [this]() {
@@ -580,27 +529,29 @@ TableDiffView::TableDiffView(IQueryEngine* engine,
     });
     connect(runBtn_, &QPushButton::clicked, this, &TableDiffView::runDiff);
     connect(exportBtn_, &QPushButton::clicked, this, &TableDiffView::exportDiffResult);
-    connect(diffModeSeg_, &AurrySegmentedControl::currentIndexChanged, this, [this](int idx) {
-        setMergedMode(idx == 0);
-    });
+    connect(diffModeSeg_, &AurrySegmentedControl::currentIndexChanged, this,
+            [this](int idx) { setMergedMode(idx == 0); });
     connect(onlyChangedSwitch_, &AurryToggleSwitch::toggled, this,
             &TableDiffView::setOnlyChangedColumns);
     connect(diffGrid_, &DataGridView::selectionStatsChanged, this,
             &TableDiffView::selectionStatsChanged);
     connect(diffGrid_, &DataGridView::queryStarted, this, [this]() {
+        gridRunning_ = true;
         emit queryRunningChanged(true, QStringLiteral("表对比查询执行中…"));
     });
     connect(diffGrid_, &DataGridView::queryFinished, this,
             [this](int64_t /*totalRows*/, int /*colCount*/, double /*elapsedMs*/) {
-                const QString summary = buildStatusSummaryText();
-                emit statusMessageChanged(summary);
-                emit queryRunningChanged(false, summary);
+                gridRunning_ = false;
+                emitIdleIfFinished();
             });
     connect(diffGrid_, &DataGridView::queryFailed, this, [this](const QString& errMsg) {
+        gridRunning_ = false;
         const QString detail = QStringLiteral("表对比查询失败: %1").arg(errMsg);
         showInlineBanner(detail, true);
         emit statusMessageChanged(detail);
-        emit queryRunningChanged(false, detail);
+        if (!summaryRunning_) {
+            emit queryRunningChanged(false, detail);
+        }
     });
     connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
             [this](ThemeMode) { applyTheme(); });
@@ -608,6 +559,17 @@ TableDiffView::TableDiffView(IQueryEngine* engine,
     updateOptionsIndicator();
     updateKpiCards();
     applyTheme();
+}
+
+TableDiffView::~TableDiffView() {
+    cancelDiff();
+}
+
+void TableDiffView::cancelDiff() {
+    pendingRunAfterCatalog_ = false;
+    summaryRunning_ = false;
+    gridRunning_ = false;
+    scope_.cancelAll();
 }
 
 void TableDiffView::setMergedMode(bool merged) {
@@ -637,8 +599,8 @@ void TableDiffView::swapRelations() {
     const QString r = rightCombo_->currentText();
     if (l == r) return;
     reloadingCombos_ = true;
-    int idxL = leftCombo_->findText(r);
-    int idxR = rightCombo_->findText(l);
+    const int idxL = leftCombo_->findText(r);
+    const int idxR = rightCombo_->findText(l);
     if (idxL >= 0) leftCombo_->setCurrentIndex(idxL);
     if (idxR >= 0) rightCombo_->setCurrentIndex(idxR);
     reloadingCombos_ = false;
@@ -647,30 +609,71 @@ void TableDiffView::swapRelations() {
 
 void TableDiffView::refreshRelations() {
     if (!engine_) return;
+    const uint64_t gen = scope_.nextGen("catalog");
+    engine_->submit_catalog_snapshot(
+        scope_.channel("catalog"),
+        scope_.bind<Result<CatalogSnapshot>>("catalog", gen, [this](Result<CatalogSnapshot> res) {
+            if (!res.has_value()) return;
+            applyCatalogSnapshot(std::move(res.value()), catalogExplicitSpecLocked_);
+        }));
+}
+
+void TableDiffView::applyCatalogSnapshot(CatalogSnapshot&& snap, bool preserveCurrentSpec) {
+    cachedCatalog_ = std::move(snap);
+    hasCatalogSnapshot_ = true;
+
     const QString prevL = leftCombo_->currentText();
     const QString prevR = rightCombo_->currentText();
 
     reloadingCombos_ = true;
     leftCombo_->clear();
     rightCombo_->clear();
-    auto res = engine_->list_relations();
-    if (res.has_value()) {
-        for (const auto& rel : res.value()) {
-            const QString name = studio::toQ(rel.name);
-            leftCombo_->addItem(name);
-            rightCombo_->addItem(name);
-        }
+    for (const auto& rel : cachedCatalog_.relations) {
+        const QString name = studio::toQ(rel.name);
+        leftCombo_->addItem(name);
+        rightCombo_->addItem(name);
     }
-    int idxL = leftCombo_->findText(prevL);
-    int idxR = rightCombo_->findText(prevR);
-    if (idxL >= 0) leftCombo_->setCurrentIndex(idxL);
-    if (idxR >= 0) {
-        rightCombo_->setCurrentIndex(idxR);
+
+    auto restoreOrAdd = [](QComboBox* combo, const QString& desired) {
+        if (desired.isEmpty()) return -1;
+        int idx = combo->findText(desired);
+        if (idx < 0) {
+            combo->addItem(desired);
+            idx = combo->count() - 1;
+        }
+        combo->setCurrentIndex(idx);
+        return idx;
+    };
+
+    if (!prevL.isEmpty()) {
+        restoreOrAdd(leftCombo_, prevL);
+    }
+    if (!prevR.isEmpty()) {
+        restoreOrAdd(rightCombo_, prevR);
     } else if (rightCombo_->count() > 1) {
         rightCombo_->setCurrentIndex(1);
     }
     reloadingCombos_ = false;
-    reloadCommonColumns();
+
+    const auto savedKeys = selectedKeys_;
+    const auto savedCompare = selectedCompareCols_;
+    reloadCommonColumnsFromCache();
+
+    if (preserveCurrentSpec) {
+        if (!savedKeys.empty()) {
+            selectedKeys_ = savedKeys;
+        }
+        if (!savedCompare.empty()) {
+            selectedCompareCols_ = savedCompare;
+        }
+        updatePickerButtonTexts();
+    }
+    catalogExplicitSpecLocked_ = false;
+
+    if (pendingRunAfterCatalog_) {
+        pendingRunAfterCatalog_ = false;
+        runDiff();
+    }
 }
 
 void TableDiffView::setThousandSeparatorEnabled(bool enabled) {
@@ -678,6 +681,7 @@ void TableDiffView::setThousandSeparatorEnabled(bool enabled) {
 }
 
 void TableDiffView::setSpec(const TableDiffSpec& spec) {
+    catalogExplicitSpecLocked_ = true;
     reloadingCombos_ = true;
     if (!spec.left_relation.empty()) {
         int i = leftCombo_->findText(studio::toQ(spec.left_relation));
@@ -696,7 +700,6 @@ void TableDiffView::setSpec(const TableDiffSpec& spec) {
         rightCombo_->setCurrentIndex(i);
     }
     reloadingCombos_ = false;
-    reloadCommonColumns();
 
     selectedKeys_ = spec.key_columns;
     selectedCompareCols_ = spec.compare_columns;
@@ -704,6 +707,23 @@ void TableDiffView::setSpec(const TableDiffSpec& spec) {
     ignoreWsCheck_->setChecked(spec.ignore_whitespace);
     ignoreCaseCheck_->setChecked(spec.ignore_case);
     activeStatusFilter_ = studio::toQ(spec.status_filter);
+
+    reloadCommonColumnsFromCache();
+    // 保留显式传入的 spec 选择（即使缓存快照尚未到达）
+    selectedKeys_ = spec.key_columns;
+    selectedCompareCols_ = spec.compare_columns;
+
+    const std::string lStd = studio::toStd(leftCombo_->currentText().trimmed());
+    const std::string rStd = studio::toStd(rightCombo_->currentText().trimmed());
+    const bool cacheMiss =
+        !hasCatalogSnapshot_ ||
+        !cachedCatalog_.schemas_by_relation.contains(lStd) ||
+        !cachedCatalog_.schemas_by_relation.contains(rStd) ||
+        (engine_ && cachedCatalog_.mutation_epoch != engine_->mutation_epoch());
+    if (cacheMiss && engine_) {
+        refreshRelations();
+    }
+
     updatePickerButtonTexts();
     updateOptionsIndicator();
     updateKpiCards();
@@ -729,23 +749,26 @@ TableDiffSpec TableDiffView::currentSpec() const {
     return spec;
 }
 
-void TableDiffView::reloadCommonColumns() {
-    if (columnPickerPopover_ && columnPickerPopover_->isVisible()) {
-        columnPickerPopover_->dismiss();
-    }
+void TableDiffView::reloadCommonColumnsFromCache() {
     commonColumns_.clear();
-    if (!engine_) return;
-    const QString l = leftCombo_->currentText().trimmed();
-    const QString r = rightCombo_->currentText().trimmed();
-    if (l.isEmpty() || r.isEmpty()) return;
+    const std::string l = studio::toStd(leftCombo_->currentText().trimmed());
+    const std::string r = studio::toStd(rightCombo_->currentText().trimmed());
+    if (l.empty() || r.empty()) {
+        updatePickerButtonTexts();
+        return;
+    }
 
-    auto lCols = engine_->describe_sql("SELECT * FROM " + quote_ident(studio::toStd(l)) + " LIMIT 0");
-    auto rCols = engine_->describe_sql("SELECT * FROM " + quote_ident(studio::toStd(r)) + " LIMIT 0");
-    if (!lCols.has_value() || !rCols.has_value()) return;
+    auto itL = cachedCatalog_.schemas_by_relation.find(l);
+    auto itR = cachedCatalog_.schemas_by_relation.find(r);
+    if (itL == cachedCatalog_.schemas_by_relation.end() ||
+        itR == cachedCatalog_.schemas_by_relation.end()) {
+        updatePickerButtonTexts();
+        return;
+    }
 
     std::set<std::string> rSet;
-    for (const auto& c : rCols.value()) rSet.insert(c.name);
-    for (const auto& c : lCols.value()) {
+    for (const auto& c : itR->second) rSet.insert(c.name);
+    for (const auto& c : itL->second) {
         if (rSet.contains(c.name)) {
             commonColumns_.push_back(c.name);
         }
@@ -759,6 +782,32 @@ void TableDiffView::reloadCommonColumns() {
         selectedKeys_.push_back(commonColumns_.front());
     }
     updatePickerButtonTexts();
+}
+
+void TableDiffView::reloadCommonColumns() {
+    if (columnPickerPopover_ && columnPickerPopover_->isVisible()) {
+        columnPickerPopover_->dismiss();
+    }
+    const std::string l = studio::toStd(leftCombo_->currentText().trimmed());
+    const std::string r = studio::toStd(rightCombo_->currentText().trimmed());
+    if (l.empty() || r.empty()) {
+        commonColumns_.clear();
+        updatePickerButtonTexts();
+        return;
+    }
+
+    const bool cacheFresh = hasCatalogSnapshot_ &&
+                            (!engine_ || cachedCatalog_.mutation_epoch == engine_->mutation_epoch()) &&
+                            cachedCatalog_.schemas_by_relation.contains(l) &&
+                            cachedCatalog_.schemas_by_relation.contains(r);
+    if (cacheFresh) {
+        reloadCommonColumnsFromCache();
+        return;
+    }
+
+    if (engine_) {
+        refreshRelations();
+    }
 }
 
 void TableDiffView::showColumnPickerPopover(bool isKeyPicker) {
@@ -788,7 +837,6 @@ void TableDiffView::showColumnPickerPopover(bool isKeyPicker) {
     lay->setContentsMargins(14, 12, 14, 12);
     lay->setSpacing(6);
 
-    // Header row: bare monochrome icon + title + quiet 全选 / 清空 links
     auto* hdrRow = new QHBoxLayout();
     hdrRow->setContentsMargins(0, 0, 0, 0);
     hdrRow->setSpacing(6);
@@ -849,7 +897,6 @@ void TableDiffView::showColumnPickerPopover(bool isKeyPicker) {
     scrollArea->setWidgetResizable(true);
     scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     scrollArea->viewport()->setAutoFillBackground(false);
-    // Keep total popover card height within <= 340px (300x340 max, snug when fewer columns)
     const int idealListH =
         std::clamp(static_cast<int>(commonColumns_.size()) * 28 + 8, 72, 192);
     scrollArea->setFixedHeight(idealListH);
@@ -1059,9 +1106,9 @@ void TableDiffView::updatePickerButtonTexts() {
     if (selectedCompareCols_.empty()) {
         const int nonKeyCount = std::max(
             0, static_cast<int>(commonColumns_.size()) - static_cast<int>(selectedKeys_.size()));
-        compareColsBtn_->setText(
-            nonKeyCount > 0 ? QStringLiteral("对比列: %1 列").arg(nonKeyCount)
-                            : QStringLiteral("对比列: 全部"));
+        compareColsBtn_->setText(nonKeyCount > 0
+                                     ? QStringLiteral("对比列: %1 列").arg(nonKeyCount)
+                                     : QStringLiteral("对比列: 全部"));
     } else {
         compareColsBtn_->setText(
             QStringLiteral("对比列: %1 列").arg(selectedCompareCols_.size()));
@@ -1081,7 +1128,8 @@ void TableDiffView::updateOptionsIndicator() {
             if (tol > 0.0) activeBits << QStringLiteral("容差 %1").arg(tol, 0, 'f', 4);
             if (ignWs) activeBits << QStringLiteral("忽略空白");
             if (ignCase) activeBits << QStringLiteral("忽略大小写");
-            optionsBtn_->setToolTip(QStringLiteral("已启用比对选项: %1").arg(activeBits.join(QStringLiteral(" · "))));
+            optionsBtn_->setToolTip(
+                QStringLiteral("已启用比对选项: %1").arg(activeBits.join(QStringLiteral(" · "))));
         } else {
             optionsBtn_->setToolTip(QStringLiteral("设置数值容差、空白与大小写比对选项"));
         }
@@ -1098,6 +1146,58 @@ void TableDiffView::showInlineBanner(const QString& text, bool isError) {
     applyTheme();
 }
 
+void TableDiffView::parseSummaryResult(const QueryResultTable& table) {
+    lastSummary_ = TableDiffSummary{};
+    if (table.rows.empty()) return;
+
+    auto parseI64 = [](std::string_view s) -> int64_t {
+        return parse_int64_ascii(s).value_or(0);
+    };
+
+    if (table.columns.size() >= 4 && table.rows.size() == 1) {
+        for (size_t c = 0; c < table.columns.size() && c < table.rows[0].size(); ++c) {
+            const std::string& cn = table.columns[c].name;
+            const int64_t val = parseI64(table.rows[0][c].text);
+            if (cn.find("total") != std::string::npos || cn.find("总") != std::string::npos) {
+                lastSummary_.total_rows = val;
+            } else if (cn.find("add") != std::string::npos || cn.find("新增") != std::string::npos) {
+                lastSummary_.added_rows = val;
+            } else if (cn.find("remov") != std::string::npos || cn.find("del") != std::string::npos ||
+                       cn.find("删除") != std::string::npos) {
+                lastSummary_.removed_rows = val;
+            } else if (cn.find("unchang") != std::string::npos ||
+                       cn.find("一致") != std::string::npos) {
+                lastSummary_.unchanged_rows = val;
+            } else if (cn.find("chang") != std::string::npos || cn.find("变更") != std::string::npos) {
+                lastSummary_.changed_rows = val;
+            }
+        }
+        if (lastSummary_.total_rows == 0) {
+            lastSummary_.total_rows = lastSummary_.added_rows + lastSummary_.removed_rows +
+                                      lastSummary_.changed_rows + lastSummary_.unchanged_rows;
+        }
+    } else {
+        for (const auto& row : table.rows) {
+            if (row.size() < 2) continue;
+            const std::string& st = row[0].text;
+            const int64_t cnt = parseI64(row[1].text);
+            if (st == "新增") lastSummary_.added_rows = cnt;
+            else if (st == "删除") lastSummary_.removed_rows = cnt;
+            else if (st == "变更") lastSummary_.changed_rows = cnt;
+            else if (st == "一致") lastSummary_.unchanged_rows = cnt;
+        }
+        lastSummary_.total_rows = lastSummary_.added_rows + lastSummary_.removed_rows +
+                                  lastSummary_.changed_rows + lastSummary_.unchanged_rows;
+    }
+}
+
+void TableDiffView::emitIdleIfFinished() {
+    if (summaryRunning_ || gridRunning_) return;
+    const QString summary = buildStatusSummaryText();
+    emit statusMessageChanged(summary);
+    emit queryRunningChanged(false, summary);
+}
+
 void TableDiffView::runDiff() {
     if (!engine_ || !compiler_) return;
     TableDiffSpec spec = currentSpec();
@@ -1106,7 +1206,17 @@ void TableDiffView::runDiff() {
         return;
     }
     if (spec.key_columns.empty()) {
+        if (!hasCatalogSnapshot_) {
+            pendingRunAfterCatalog_ = true;
+            refreshRelations();
+            return;
+        }
         showInlineBanner(QStringLiteral("请至少选择一个共同列作为主键列。"), true);
+        return;
+    }
+    if (spec.compare_columns.empty() && commonColumns_.empty() && !hasCatalogSnapshot_) {
+        pendingRunAfterCatalog_ = true;
+        refreshRelations();
         return;
     }
 
@@ -1122,53 +1232,6 @@ void TableDiffView::runDiff() {
         return;
     }
 
-    auto sumExec = engine_->execute_sync(sumSqlRes.value(), 100);
-    lastSummary_ = TableDiffSummary{};
-    if (sumExec.has_value() && !sumExec->rows.empty()) {
-        auto parseI64 = [](const std::string& s) -> int64_t {
-            try {
-                return std::stoll(s);
-            } catch (...) {
-                return 0;
-            }
-        };
-        if (sumExec->columns.size() >= 4 && sumExec->rows.size() == 1) {
-            for (size_t c = 0; c < sumExec->columns.size() && c < sumExec->rows[0].size(); ++c) {
-                const std::string& cn = sumExec->columns[c].name;
-                int64_t val = parseI64(sumExec->rows[0][c].text);
-                if (cn.find("total") != std::string::npos || cn.find("总") != std::string::npos) {
-                    lastSummary_.total_rows = val;
-                } else if (cn.find("add") != std::string::npos || cn.find("新增") != std::string::npos) {
-                    lastSummary_.added_rows = val;
-                } else if (cn.find("remov") != std::string::npos || cn.find("del") != std::string::npos ||
-                           cn.find("删除") != std::string::npos) {
-                    lastSummary_.removed_rows = val;
-                } else if (cn.find("unchang") != std::string::npos || cn.find("一致") != std::string::npos) {
-                    lastSummary_.unchanged_rows = val;
-                } else if (cn.find("chang") != std::string::npos || cn.find("变更") != std::string::npos) {
-                    lastSummary_.changed_rows = val;
-                }
-            }
-            if (lastSummary_.total_rows == 0) {
-                lastSummary_.total_rows = lastSummary_.added_rows + lastSummary_.removed_rows +
-                                          lastSummary_.changed_rows + lastSummary_.unchanged_rows;
-            }
-        } else {
-            for (const auto& row : sumExec->rows) {
-                if (row.size() < 2) continue;
-                const std::string& st = row[0].text;
-                int64_t cnt = parseI64(row[1].text);
-                if (st == "新增") lastSummary_.added_rows = cnt;
-                else if (st == "删除") lastSummary_.removed_rows = cnt;
-                else if (st == "变更") lastSummary_.changed_rows = cnt;
-                else if (st == "一致") lastSummary_.unchanged_rows = cnt;
-            }
-            lastSummary_.total_rows = lastSummary_.added_rows + lastSummary_.removed_rows +
-                                      lastSummary_.changed_rows + lastSummary_.unchanged_rows;
-        }
-    }
-    updateKpiCards();
-
     auto diffSqlRes = compiler_->compile_table_diff(spec);
     if (!diffSqlRes.has_value()) {
         const QString err = QStringLiteral("表对比 SQL 生成失败: %1")
@@ -1178,19 +1241,40 @@ void TableDiffView::runDiff() {
         emit queryRunningChanged(false, err);
         return;
     }
+
+    // D9: 100% 全异步并行执行表对比汇总 + 明细网格（取消旧汇总，共享 "table_diff:" 通道前缀）
+    scope_.cancelSub("summary");
+    const uint64_t sumGen = scope_.nextGen("summary");
+    summaryRunning_ = true;
+    emit queryRunningChanged(true, QStringLiteral("表对比计算中…"));
+
+    engine_->submit_query(
+        QueryLane::Interactive, scope_.channel("summary"), sumSqlRes.value(), 100,
+        scope_.bind<Result<QueryResultTable>>(
+            "summary", sumGen, [this](Result<QueryResultTable> res) {
+                summaryRunning_ = false;
+                if (res.has_value()) {
+                    parseSummaryResult(res.value());
+                    updateKpiCards();
+                } else if (res.error().code != ErrorCode::Cancelled) {
+                    const QString detail = QStringLiteral("表对比汇总失败: %1")
+                                               .arg(studio::toQ(res.error().full_message()));
+                    showInlineBanner(detail, true);
+                }
+                emitIdleIfFinished();
+            }));
+
     lastDiffSql_ = studio::toQ(diffSqlRes.value());
     diffGrid_->setAutoStretchColumns(true);
     diffGrid_->setInlineDataBarsEnabled(false);
+    diffGrid_->setCompactHeaderMode(true);
     diffGrid_->setDiffHighlightMode(true);
     diffGrid_->setDiffMergedMode(mergedMode_);
     diffGrid_->setDiffOnlyChangedColumns(onlyChangedCols_);
     diffGrid_->setFrozenColumnCount(2 + static_cast<int>(spec.key_columns.size()));
-    diffGrid_->setQuery(lastDiffSql_, QStringLiteral("table_diff_grid"));
+    diffGrid_->setQuery(lastDiffSql_, QStringLiteral("table_diff:grid"));
 
-    // 对比成功后彻底隐藏冗余提示横幅，由连续金融账簿 KPI 条 + 4px 构成条直接承载统计信息
     infoBanner_->setVisible(false);
-
-    // 全局底栏仅呈现非重复语义摘要（严禁复读上方 50px 账簿 KPI 条的 4 项计数）
     emit statusMessageChanged(buildStatusSummaryText());
 }
 
@@ -1198,11 +1282,11 @@ void TableDiffView::setStatusFilter(const QString& status) {
     activeStatusFilter_ = status;
     updateKpiCards();
     if (!lastDiffSql_.isEmpty() && compiler_) {
-        auto spec = currentSpec();
+        const auto spec = currentSpec();
         auto sqlRes = compiler_->compile_table_diff(spec);
         if (sqlRes.has_value()) {
             lastDiffSql_ = studio::toQ(sqlRes.value());
-            diffGrid_->setQuery(lastDiffSql_, QStringLiteral("table_diff_grid"));
+            diffGrid_->setQuery(lastDiffSql_, QStringLiteral("table_diff:grid"));
         }
         emit statusMessageChanged(buildStatusSummaryText());
     }
@@ -1215,9 +1299,6 @@ void TableDiffView::showFindBar() {
 void TableDiffView::updateKpiCards() {
     if (ledgerStrip_) {
         ledgerStrip_->setSummaryAndFilter(lastSummary_, activeStatusFilter_);
-    }
-    if (compositionBar_) {
-        compositionBar_->setSummaryAndFilter(lastSummary_, activeStatusFilter_);
     }
 }
 
@@ -1321,7 +1402,6 @@ void TableDiffView::applyTheme() {
     runBtn_->setIcon(renderIcon(IconId::TableDiff, studio::primaryButtonFgColor(), 14, 1.65));
 
     if (ledgerStrip_) ledgerStrip_->update();
-    if (compositionBar_) compositionBar_->update();
     if (optionsBtn_) optionsBtn_->update();
 }
 

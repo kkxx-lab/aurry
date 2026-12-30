@@ -38,8 +38,14 @@ void append_chunk_rows(const duckdb::DataChunk& chunk,
 // 去除 SQL 首尾空白及末尾分号，便于安全包装为子查询
 [[nodiscard]] std::string strip_trailing_semicolons(std::string_view sql);
 
-// 将 DuckDB 原始英文报错转换为面向用户的简体中文 Error
+// 从 DuckDB 报错文本解析精确行号、列号、错词长度（LINE N: + ^^^）与候选绑定
+[[nodiscard]] std::optional<SqlErrorLocation> parse_sql_error_location(std::string_view raw_error);
+
+// 将 DuckDB 原始英文报错转换为面向用户的简体中文 Error（自动附带精准 SQL 行列定位）
 [[nodiscard]] Error translate_duckdb_error(std::string_view raw_error);
+
+// 将 DuckDB 2.0.1 结构化 ErrorData（含 ExtraInfo: error_subtype/name/candidates）转换为 Error
+[[nodiscard]] Error translate_duckdb_error(const duckdb::ErrorData& err);
 
 // 将 LogicalCategory 映射为默认 DuckDB 列类型（用于 IRowAppender 建表兜底）
 [[nodiscard]] std::string default_duckdb_type_for_category(LogicalCategory cat);

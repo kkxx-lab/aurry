@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ui/common/hidpi_paint.hpp"
+
 #include <QColor>
 #include <QIcon>
 #include <QLinearGradient>
@@ -7,12 +9,14 @@
 #include <QPainterPath>
 #include <QPen>
 #include <QPixmap>
+#include <QPixmapCache>
 #include <QPointF>
 #include <QRectF>
 
 #include <algorithm>
 #include <cmath>
-#include <unordered_map>
+#include <cstdint>
+#include <utility>
 
 namespace aurry::ui {
 
@@ -884,11 +888,22 @@ inline void drawVectorIcon24(QPainter& p, IconId id, const QColor& color, double
 } // namespace detail
 
 inline QPixmap renderIconPixmap(IconId id, const QColor& color, int logicalPx = 16,
-                                double strokeWidth = 1.55) {
+                                double strokeWidth = 1.55, qreal dprOverride = 0.0) {
     const int px = std::max(8, logicalPx);
-    constexpr int kDpr = 2;
-    QPixmap pix(px * kDpr, px * kDpr);
-    pix.setDevicePixelRatio(static_cast<qreal>(kDpr));
+    const qreal dpr = defaultIconRenderDpr(dprOverride);
+    const int dprX100 = static_cast<int>(std::lround(dpr * 100.0));
+    const int strokeX100 = static_cast<int>(std::lround(std::clamp(strokeWidth, 0.0, 10.0) * 100.0));
+    const QString key = buildIconCacheKey(static_cast<uint32_t>(std::to_underlying(id)),
+                                          color.rgba(), px, strokeX100, dprX100);
+
+    QPixmap pix;
+    if (QPixmapCache::find(key, &pix)) {
+        return pix;
+    }
+
+    const int physPx = std::max(1, static_cast<int>(std::lround(static_cast<qreal>(px) * dpr)));
+    pix = QPixmap(physPx, physPx);
+    pix.setDevicePixelRatio(dpr);
     pix.fill(Qt::transparent);
 
     QPainter painter(&pix);
@@ -901,27 +916,42 @@ inline QPixmap renderIconPixmap(IconId id, const QColor& color, int logicalPx = 
     const double ratio = (strokeWidth > 0.0) ? (strokeWidth / 1.55) : 1.0;
     detail::drawVectorIcon24(painter, id, color, std::clamp(opticalStroke * ratio, 1.25, 2.35));
     painter.end();
+
+    QPixmapCache::insert(key, pix);
     return pix;
 }
 
 inline QIcon renderIcon(IconId id, const QColor& color, int logicalPx = 16,
-                        double strokeWidth = 1.55) {
+                        double strokeWidth = 1.55, qreal dprOverride = 0.0) {
     QIcon icon;
-    icon.addPixmap(renderIconPixmap(id, color, logicalPx, strokeWidth), QIcon::Normal);
+    icon.addPixmap(renderIconPixmap(id, color, logicalPx, strokeWidth, dprOverride), QIcon::Normal);
     QColor disabled = color;
     disabled.setAlphaF(color.alphaF() * 0.42);
-    icon.addPixmap(renderIconPixmap(id, disabled, logicalPx, strokeWidth), QIcon::Disabled);
+    icon.addPixmap(renderIconPixmap(id, disabled, logicalPx, strokeWidth, dprOverride),
+                   QIcon::Disabled);
     return icon;
 }
 
-// Aurry v4 Monolithic Matte Architectural Emblem (Braun x Leica):
-// Matte Sumi-Prussian anodized squircle hosting a crisp geometric architectural caliper 'A'
-// with silver-paper vs Prussian-ink tonal contrast — ZERO crystal facets, ZERO neon glow.
-inline QPixmap renderBrandMark(int logicalPx = 28, bool darkMode = false) {
+// Aurry v5 Monolithic Precision Prism Emblem (Alabaster-Zinc x Obsidian Ink + Cobalt-Iris):
+// Crisp geometric monochrome 'A' monogram punctuated by a single surgical Cobalt-Iris fulcrum.
+// Light Mode: Machined Obsidian squircle (#13161B) + Ceramic White 'A' + Cobalt-Iris fulcrum.
+// Dark Mode:  Inverted Ceramic Alabaster squircle (#F2F4F7) + Obsidian Ink 'A' + Cobalt-Iris fulcrum
+//             (razor-sharp top-left brand sovereignty on #0D0E10 dark chrome, zero muddy grey box!).
+inline QPixmap renderBrandMark(int logicalPx = 28, bool darkMode = false,
+                               qreal dprOverride = 0.0) {
     const int px = std::max(16, logicalPx);
-    constexpr int kDpr = 2;
-    QPixmap pix(px * kDpr, px * kDpr);
-    pix.setDevicePixelRatio(static_cast<qreal>(kDpr));
+    const qreal dpr = defaultIconRenderDpr(dprOverride);
+    const int dprX100 = static_cast<int>(std::lround(dpr * 100.0));
+    const QString key = buildBrandCacheKey(px, darkMode, dprX100);
+
+    QPixmap pix;
+    if (QPixmapCache::find(key, &pix)) {
+        return pix;
+    }
+
+    const int physPx = std::max(1, static_cast<int>(std::lround(static_cast<qreal>(px) * dpr)));
+    pix = QPixmap(physPx, physPx);
+    pix.setDevicePixelRatio(dpr);
     pix.fill(Qt::transparent);
 
     QPainter p(&pix);
@@ -929,57 +959,49 @@ inline QPixmap renderBrandMark(int logicalPx = 28, bool darkMode = false) {
     const double s = static_cast<double>(px) / 32.0;
     p.scale(s, s);
 
-    // 1. Matte anodized Sumi-Prussian (Light) / Leica Basalt (Dark) squircle
+    // 1. Machined squircle body (Light: Deep Obsidian; Dark: Inverted Ceramic Alabaster)
     const QRectF base(1.5, 1.5, 29.0, 29.0);
     QLinearGradient bgGrad(base.topLeft(), base.bottomLeft());
     if (darkMode) {
-        bgGrad.setColorAt(0.0, QColor("#282825"));
-        bgGrad.setColorAt(1.0, QColor("#1E1E1C"));
+        bgGrad.setColorAt(0.0, QColor("#F8F9FB"));
+        bgGrad.setColorAt(1.0, QColor("#E9ECF1"));
     } else {
-        bgGrad.setColorAt(0.0, QColor("#212731"));
-        bgGrad.setColorAt(1.0, QColor("#171C24"));
+        bgGrad.setColorAt(0.0, QColor("#1C2027"));
+        bgGrad.setColorAt(1.0, QColor("#101318"));
     }
-    p.setPen(QPen(darkMode ? QColor("#43423D") : QColor("#12161D"), 0.95));
+    p.setPen(QPen(darkMode ? QColor("#DCE0E8") : QColor("#0B0D12"), 0.85));
     p.setBrush(bgGrad);
-    p.drawRoundedRect(base, 7.4, 7.4);
+    p.drawRoundedRect(base, 7.6, 7.6);
 
-    // Whisper-subtle machined top chamfer edge (non-glossy)
-    p.setPen(QPen(QColor(255, 255, 255, darkMode ? 24 : 20), 0.75, Qt::SolidLine, Qt::RoundCap));
-    p.drawLine(QPointF(8.2, 2.35), QPointF(23.8, 2.35));
+    // Subtle top machined chamfer catch
+    p.setPen(QPen(QColor(255, 255, 255, darkMode ? 175 : 34), 0.75, Qt::SolidLine, Qt::RoundCap));
+    p.drawLine(QPointF(8.4, 2.35), QPointF(23.6, 2.35));
 
-    // 2. Architectural Caliper 'A' — Left upright beam (flat matte archival rag paper)
-    const QColor paperInk = darkMode ? QColor("#ECEAE4") : QColor("#F4F2EC");
-    const QColor prussianInk = darkMode ? QColor("#6C9CD2") : QColor("#4F83BC");
+    // 2. Unified architectural monochrome 'A' monogram (two crisp symmetric pillars)
+    const QColor glyphInk = darkMode ? QColor("#111318") : QColor("#F8F9FB");
+    const QColor cobaltFulcrum = QColor("#2E60DA");
 
-    QPainterPath leftBeam;
-    leftBeam.moveTo(15.3, 7.0);
-    leftBeam.lineTo(16.0, 7.0);
-    leftBeam.lineTo(16.0, 12.6);
-    leftBeam.lineTo(11.9, 24.2);
-    leftBeam.lineTo(8.1, 24.2);
-    leftBeam.closeSubpath();
+    QPainterPath archA;
+    // Outer silhouette of precision geometric 'A'
+    archA.moveTo(14.55, 7.2);
+    archA.lineTo(17.45, 7.2);
+    archA.lineTo(24.1, 24.1);
+    archA.lineTo(20.65, 24.1);
+    archA.lineTo(16.0, 11.75);
+    archA.lineTo(11.35, 24.1);
+    archA.lineTo(7.9, 24.1);
+    archA.closeSubpath();
     p.setPen(Qt::NoPen);
-    p.setBrush(paperInk);
-    p.drawPath(leftBeam);
+    p.setBrush(glyphInk);
+    p.drawPath(archA);
 
-    // 3. Opposing right caliper arm (flat matte Prussian ink — zero facet gradients)
-    QPainterPath rightBeam;
-    rightBeam.moveTo(16.0, 7.0);
-    rightBeam.lineTo(16.7, 7.0);
-    rightBeam.lineTo(23.9, 24.2);
-    rightBeam.lineTo(20.1, 24.2);
-    rightBeam.lineTo(16.0, 12.6);
-    rightBeam.closeSubpath();
-    p.setBrush(prussianInk);
-    p.drawPath(rightBeam);
-
-    // 4. Precision horizontal caliper vernier bar with surgical alignment gap
-    p.setBrush(paperInk);
-    p.drawRoundedRect(QRectF(11.5, 18.6, 6.2, 2.1), 0.5, 0.5);
-    p.setBrush(prussianInk);
-    p.drawRoundedRect(QRectF(18.5, 18.6, 2.0, 2.1), 0.5, 0.5);
+    // 3. Single surgical Cobalt-Iris geometric fulcrum node centered inside the aperture
+    p.setBrush(cobaltFulcrum);
+    p.drawEllipse(QPointF(16.0, 19.7), 2.35, 2.35);
 
     p.end();
+
+    QPixmapCache::insert(key, pix);
     return pix;
 }
 

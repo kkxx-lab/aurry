@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -22,13 +23,25 @@ enum class ErrorCode : uint32_t {
     InternalError,
 };
 
+struct SqlErrorLocation {
+    int32_t line = 0;       // 1-based 语句内行号（0 表示未知）
+    int32_t column = 0;     // 1-based 列号（0 表示未知）
+    int32_t length = 0;     // 错词高亮长度（caret '^' 计数）
+    std::string subtype;    // 如 "SYNTAX_ERROR" / "COLUMN_NOT_FOUND" / "TABLE_NOT_FOUND"
+    std::string offending;  // DuckDB ExtraInfo["name"]
+    std::string candidates; // DuckDB ExtraInfo["candidates"]（Did-You-Mean 候选）
+};
+using SqlErrorDiagnostic = SqlErrorLocation;
+
 struct Error {
     ErrorCode code = ErrorCode::InternalError;
     std::string message; // 面向用户的简体中文说明
     std::string detail;  // 可选技术细节（如底层引擎报错）
+    std::optional<SqlErrorLocation> sql_location = std::nullopt; // 可选 SQL 精准行列定位与候选修正
 
-    static Error make(ErrorCode c, std::string msg, std::string det = {}) {
-        return Error{c, std::move(msg), std::move(det)};
+    static Error make(ErrorCode c, std::string msg, std::string det = {},
+                      std::optional<SqlErrorLocation> loc = std::nullopt) {
+        return Error{c, std::move(msg), std::move(det), std::move(loc)};
     }
 
     [[nodiscard]] std::string full_message() const {

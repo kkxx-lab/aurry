@@ -69,7 +69,11 @@ signals:
     void inspectStepRequested(int index);
     void toggleInspectorRequested();
 
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
 private:
+    void updateResponsiveLayout();
     void rebuildChips();
     void rebuildDrillMenu();
     void applyTheme();
@@ -78,7 +82,10 @@ private:
     int activePreviewStep_ = kPreviewAllSteps;
     int editingStepIndex_ = -1;
     int visibleStepChips_ = 0;
+    int lastRibbonWidth_ = 0;
     bool hasDrillableContext_ = false;
+    bool compactActions_ = false;
+    bool rebuildPending_ = false;
 
     std::vector<DimensionHierarchy> hierarchies_;
     QString activeHierarchyId_;

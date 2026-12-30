@@ -330,6 +330,24 @@ Result<AggFunc> agg_func_from_str(std::string_view s) {
     return Error::make(ErrorCode::ParseError, "不支持的聚合函数：" + std::string(s));
 }
 
+std::string_view grouping_mode_to_str(GroupingMode m) {
+    switch (m) {
+        case GroupingMode::Standard: return "standard";
+        case GroupingMode::Rollup: return "rollup";
+        case GroupingMode::Cube: return "cube";
+        case GroupingMode::GroupingSets: return "grouping_sets";
+    }
+    return "standard";
+}
+
+Result<GroupingMode> grouping_mode_from_str(std::string_view s) {
+    if (s == "standard") return GroupingMode::Standard;
+    if (s == "rollup") return GroupingMode::Rollup;
+    if (s == "cube") return GroupingMode::Cube;
+    if (s == "grouping_sets") return GroupingMode::GroupingSets;
+    return Error::make(ErrorCode::ParseError, "不支持的分组小计模式：" + std::string(s));
+}
+
 std::string_view join_type_to_str(JoinType t) {
     switch (t) {
         case JoinType::Inner: return "inner";
@@ -338,6 +356,8 @@ std::string_view join_type_to_str(JoinType t) {
         case JoinType::Full: return "full";
         case JoinType::Semi: return "semi";
         case JoinType::Anti: return "anti";
+        case JoinType::AsofLeft: return "asof_left";
+        case JoinType::AsofInner: return "asof_inner";
     }
     return "left";
 }
@@ -349,6 +369,8 @@ Result<JoinType> join_type_from_str(std::string_view s) {
     if (s == "full") return JoinType::Full;
     if (s == "semi") return JoinType::Semi;
     if (s == "anti") return JoinType::Anti;
+    if (s == "asof_left") return JoinType::AsofLeft;
+    if (s == "asof_inner") return JoinType::AsofInner;
     return Error::make(ErrorCode::ParseError, "不支持的关联类型：" + std::string(s));
 }
 
@@ -789,7 +811,21 @@ Json aggregate_pivot_to_json(const AggregatePivotSpec& spec) {
     Json o = Json::object();
     o.set("mode", agg_mode_to_str(spec.mode));
     o.set("group_by", to_string_array(spec.group_by));
-    o.set("rollup", spec.rollup);
+    GroupingMode eff_mode = spec.grouping_mode;
+    if (eff_mode == GroupingMode::Standard && spec.rollup) {
+        eff_mode = GroupingMode::Rollup;
+    }
+    o.set("rollup", spec.rollup || eff_mode == GroupingMode::Rollup);
+    if (eff_mode != GroupingMode::Standard) {
+        o.set("grouping_mode", grouping_mode_to_str(eff_mode));
+    }
+    if (!spec.grouping_sets.empty()) {
+        Json gsets = Json::array();
+        for (const auto& gs : spec.grouping_sets) {
+            gsets.push_back(to_string_array(gs));
+        }
+        o.set("grouping_sets", std::move(gsets));
+    }
 
     Json aggs = Json::array();
     for (const auto& a : spec.aggregations) {
@@ -838,6 +874,37 @@ Result<AggregatePivotSpec> aggregate_pivot_from_json(const Json& j) {
     spec.mode = mode;
     spec.group_by = std::move(gb);
     spec.rollup = rollup;
+
+    if (const Json* gm = j.find("grouping_mode"); gm && !gm->is_null()) {
+        AURRY_TRY(gm_str, get_string(j, "grouping_mode", false, "standard"));
+        AURRY_TRY(parsed_gm, grouping_mode_from_str(gm_str));
+        spec.grouping_mode = parsed_gm;
+        if (parsed_gm == GroupingMode::Rollup) {
+            spec.rollup = true;
+        }
+    } else if (spec.rollup) {
+        spec.grouping_mode = GroupingMode::Rollup;
+    }
+
+    if (const Json* gsets = j.find("grouping_sets"); gsets && !gsets->is_null()) {
+        if (!gsets->is_array()) {
+            return Error::make(ErrorCode::ParseError, "grouping_sets 必须为二维字符串数组");
+        }
+        for (const auto& elem : gsets->as_array()) {
+            if (!elem.is_array()) {
+                return Error::make(ErrorCode::ParseError, "grouping_sets 中每个元素必须为字符串数组");
+            }
+            std::vector<std::string> one_set;
+            one_set.reserve(elem.as_array().size());
+            for (const auto& col_item : elem.as_array()) {
+                if (!col_item.is_string()) {
+                    return Error::make(ErrorCode::ParseError, "grouping_sets 列名必须为字符串");
+                }
+                one_set.push_back(col_item.as_string());
+            }
+            spec.grouping_sets.push_back(std::move(one_set));
+        }
+    }
 
     const Json* aggs = j.find("aggregations");
     if (aggs && !aggs->is_null()) {

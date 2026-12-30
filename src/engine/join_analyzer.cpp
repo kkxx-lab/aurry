@@ -1,6 +1,7 @@
 #include "engine/join_analyzer.hpp"
 
 #include "core/sql_utils.hpp"
+#include "engine/query_executor.hpp"
 #include "engine/type_formatter.hpp"
 
 #include <algorithm>
@@ -14,7 +15,8 @@ Result<JoinPreflightReport> analyze_join_on_connection(
     duckdb::Connection& conn,
     std::string_view left_sql,
     std::string_view right_relation,
-    const std::vector<JoinKeyPair>& keys) {
+    const std::vector<JoinKeyPair>& keys,
+    const std::shared_ptr<CancelSlot>& cancel_slot) {
     const std::string clean_left = strip_trailing_semicolons(left_sql);
     if (clean_left.empty()) {
         return Error::make(ErrorCode::InvalidArgument, "关联预检失败：左表查询 SQL 不能为空");
@@ -26,21 +28,40 @@ Result<JoinPreflightReport> analyze_join_on_connection(
         return Error::make(ErrorCode::InvalidArgument, "关联预检失败：至少需要指定一组关联键");
     }
 
+    ConnectionCancelGuard guard(cancel_slot, &conn);
+    if (!guard.armed()) {
+        return Error::make(ErrorCode::Cancelled, "关联预检已被取消");
+    }
+
+    auto is_cancelled = [&cancel_slot]() noexcept {
+        return cancel_slot && cancel_slot->is_cancelled();
+    };
+
     bool has_non_equi = false;
+    int ordering_ineq_count = 0;
+    bool has_neq = false;
     for (const auto& k : keys) {
         if (k.left_column.empty() || k.right_column.empty()) {
             return Error::make(ErrorCode::InvalidArgument, "关联预检失败：关联键列名不能为空");
         }
         if (k.op != JoinOp::Eq) {
             has_non_equi = true;
+            if (k.op == JoinOp::Neq) {
+                has_neq = true;
+            } else {
+                ++ordering_ineq_count;
+            }
         }
     }
 
     if (has_non_equi) {
+        const bool is_asof_shape = (!has_neq && ordering_ineq_count == 1);
         JoinPreflightReport report;
         report.has_fanout_warning = false;
         report.fanout_ratio = 1.0;
-        report.warning_text = "含区间/非等值关联条件，跳过等值扇出预检";
+        report.warning_text = is_asof_shape
+                                  ? "含时序/有序不等式键（ASOF 最近邻关联每行最多匹配 1 行，无扇出膨胀风险）"
+                                  : "含区间/非等值关联条件，跳过等值扇出预检";
         try {
             std::ostringstream cnt_sql;
             cnt_sql << "WITH\n"
@@ -49,18 +70,27 @@ Result<JoinPreflightReport> analyze_join_on_connection(
                     << "    (SELECT COUNT(*)::BIGINT FROM _l_raw) AS left_rows,\n"
                     << "    (SELECT COUNT(*)::BIGINT FROM " << quote_ident(right_relation) << ") AS right_rows";
             auto res = conn.Query(cnt_sql.str());
+            if (is_cancelled()) {
+                return Error::make(ErrorCode::Cancelled, "关联预检已被取消");
+            }
             if (!res) {
                 return Error::make(ErrorCode::InternalError, "关联预检未返回查询结果");
             }
             if (res->HasError()) {
-                return translate_duckdb_error(res->GetError());
+                return translate_duckdb_error(res->GetErrorObject());
             }
             if (auto chunk = res->Fetch(); chunk && chunk->size() > 0) {
                 report.left_rows = chunk->GetValue(0, 0).GetValue<int64_t>();
                 report.right_rows = chunk->GetValue(1, 0).GetValue<int64_t>();
+                if (is_asof_shape) {
+                    report.estimated_output_rows = report.left_rows;
+                }
             }
             return report;
         } catch (const std::exception& ex) {
+            if (is_cancelled()) {
+                return Error::make(ErrorCode::Cancelled, "关联预检已被取消");
+            }
             return translate_duckdb_error(ex.what());
         }
     }
@@ -147,6 +177,9 @@ Result<JoinPreflightReport> analyze_join_on_connection(
 
     try {
         auto res = conn.Query(sql.str());
+        if (is_cancelled()) {
+            return Error::make(ErrorCode::Cancelled, "关联预检已被取消");
+        }
         if (!res) {
             return Error::make(ErrorCode::InternalError, "关联预检未返回查询结果");
         }
@@ -201,6 +234,9 @@ Result<JoinPreflightReport> analyze_join_on_connection(
 
         return report;
     } catch (const std::exception& ex) {
+        if (is_cancelled()) {
+            return Error::make(ErrorCode::Cancelled, "关联预检已被取消");
+        }
         return translate_duckdb_error(ex.what());
     }
 }

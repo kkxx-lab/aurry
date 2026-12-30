@@ -1,10 +1,13 @@
 #include "ui/studio/main_window.hpp"
 
 #include "core/sql_utils.hpp"
+#include "ui/common/hidpi_paint.hpp"
+#include "ui/common/ui_channel_scope.hpp"
 #include "ui/charts/exploratory_chart_widget.hpp"
 #include "ui/grid/column_profile_drawer.hpp"
 #include "ui/grid/data_grid_view.hpp"
 #include "ui/grid/long_text_drawer.hpp"
+#include "ui/grid/virtual_table_model.hpp"
 #include "ui/studio/command_palette.hpp"
 #include "ui/studio/drill_bar.hpp"
 #include "ui/studio/export_dialog.hpp"
@@ -24,6 +27,7 @@
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QElapsedTimer>
 #include <QEnterEvent>
 #include <QEvent>
 #include <QFileDialog>
@@ -34,6 +38,7 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLinearGradient>
 #include <QMenu>
 #include <QMetaObject>
 #include <QMimeData>
@@ -43,6 +48,7 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QShortcut>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -55,10 +61,8 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <functional>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -83,7 +87,131 @@ constexpr int kRoleCount = Qt::UserRole + 4;
 constexpr int kCatalogDefaultWidth = 232;
 constexpr int kInspectorDefaultWidth = 304;
 constexpr int kDrawerMinWindowWidth = 960;
-constexpr int kDrawerAutoTuckCatalogThreshold = 1280;
+constexpr int kDrawerAutoTuckCatalogThreshold = 1520; // D6: 1440x900 展开抽屉自动收起左目录，归还 +284px 实时预览网格宽
+
+// 工程切换胶囊按钮（D1：未保存状态圆点内嵌于胶囊右侧菜单箭头前，零漂浮外部圆点）
+class WorkspacePillButton final : public QPushButton {
+public:
+    explicit WorkspacePillButton(const QString& text, QWidget* parent = nullptr)
+        : QPushButton(text, parent) {
+        setObjectName(QStringLiteral("workspacePillBtn"));
+    }
+
+    void setDirtyIndicator(bool dirty) {
+        if (dirty_ != dirty) {
+            dirty_ = dirty;
+            update();
+        }
+    }
+
+protected:
+    void paintEvent(QPaintEvent* event) override {
+        QPushButton::paintEvent(event);
+        if (!dirty_) return;
+        const auto& p = ThemeManager::instance().palette();
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(p.semantic_changed);
+        painter.drawEllipse(QPointF(static_cast<qreal>(width()) - 20.0, height() * 0.5), 2.6, 2.6);
+    }
+
+private:
+    bool dirty_ = false;
+};
+
+// 底栏状态点悬停动态刷新 duckdb_memory() 遥测（D12：0 空闲定时器，仅悬停实时采集）
+class StatusTelemetryTooltipFilter final : public QObject {
+public:
+    StatusTelemetryTooltipFilter(IQueryEngine* engine, QObject* parent = nullptr)
+        : QObject(parent), engine_(engine) {}
+
+protected:
+    bool eventFilter(QObject* obj, QEvent* event) override {
+        if (event->type() == QEvent::ToolTip && engine_) {
+            if (auto* w = qobject_cast<QWidget*>(obj)) {
+                QString tip = QStringLiteral("DuckDB 2.0.1 本地引擎 · 6 持久连接 · 100% 离线");
+                if (auto res = engine_->engine_memory_stats(); res.has_value()) {
+                    const double memMb = static_cast<double>(res->memory_bytes) / (1024.0 * 1024.0);
+                    tip = QStringLiteral("DuckDB 2.0.1 · 内存 %1 MB · 6 持久连接 · 100% 离线")
+                              .arg(memMb, 0, 'f', 1);
+                    if (res->spill_bytes > 0) {
+                        const double spillMb =
+                            static_cast<double>(res->spill_bytes) / (1024.0 * 1024.0);
+                        tip += QStringLiteral(" · 磁盘溢写 %1 MB").arg(spillMb, 0, 'f', 1);
+                    }
+                }
+                w->setToolTip(tip);
+            }
+        }
+        return QObject::eventFilter(obj, event);
+    }
+
+private:
+    IQueryEngine* engine_ = nullptr;
+};
+
+// 欢迎页数据表名录底部 22px 纸面渐隐遮罩（D4：滚出可视区柔和淡出，彻底杜绝腰斩半截行）
+class WelcomeLedgerFadeOverlay final : public QWidget {
+public:
+    explicit WelcomeLedgerFadeOverlay(QScrollArea* scrollArea)
+        : QWidget(scrollArea ? scrollArea->viewport() : nullptr), scrollArea_(scrollArea) {
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        setAttribute(Qt::WA_TranslucentBackground, true);
+        setFocusPolicy(Qt::NoFocus);
+        if (scrollArea_ && scrollArea_->viewport()) {
+            scrollArea_->viewport()->installEventFilter(this);
+        }
+        if (scrollArea_ && scrollArea_->verticalScrollBar()) {
+            QObject::connect(scrollArea_->verticalScrollBar(), &QScrollBar::valueChanged, this,
+                             [this](int) { syncGeometry(); });
+            QObject::connect(scrollArea_->verticalScrollBar(), &QScrollBar::rangeChanged, this,
+                             [this](int, int) { syncGeometry(); });
+        }
+        QObject::connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
+                         [this](ThemeMode) { update(); });
+        syncGeometry();
+    }
+
+    void syncGeometry() {
+        if (!scrollArea_ || !scrollArea_->viewport()) return;
+        const QRect vr = scrollArea_->viewport()->rect();
+        constexpr int kFadeH = 22;
+        setGeometry(0, std::max(0, vr.height() - kFadeH), vr.width(), kFadeH);
+        const QScrollBar* vb = scrollArea_->verticalScrollBar();
+        const bool hasBelow = vb && vb->maximum() > 0 && vb->value() < vb->maximum();
+        setVisible(hasBelow);
+        if (hasBelow) {
+            raise();
+            update();
+        }
+    }
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (scrollArea_ && watched == scrollArea_->viewport() &&
+            (event->type() == QEvent::Resize || event->type() == QEvent::Show)) {
+            syncGeometry();
+        }
+        return QWidget::eventFilter(watched, event);
+    }
+
+    void paintEvent(QPaintEvent*) override {
+        const auto& p = ThemeManager::instance().palette();
+        QPainter painter(this);
+        QColor topCol = p.bg_surface;
+        topCol.setAlpha(0);
+        QColor botCol = p.bg_surface;
+        botCol.setAlpha(248);
+        QLinearGradient grad(0.0, 0.0, 0.0, static_cast<qreal>(height()));
+        grad.setColorAt(0.0, topCol);
+        grad.setColorAt(1.0, botCol);
+        painter.fillRect(rect(), grad);
+    }
+
+private:
+    QPointer<QScrollArea> scrollArea_;
+};
 
 // Tier 3 非模态右侧步骤编辑抽屉（位于统一 Folio 内，40px 紧凑顶栏锁死 Datum H1 = 90.5px，零冗余左描边）
 class StepEditorDrawerHost final : public QWidget {
@@ -106,6 +234,13 @@ public:
         trailLay->setContentsMargins(0, 0, 0, 0);
         trailLay->setSpacing(4);
 
+        livePreviewTag_ = new QLabel(QStringLiteral("实时预览"), headerTrail);
+        livePreviewTag_->setObjectName(QStringLiteral("drawerLivePreviewTag"));
+        livePreviewTag_->setFont(ThemeManager::instance().captionFont(11, true));
+        livePreviewTag_->setFixedHeight(20);
+        livePreviewTag_->setAlignment(Qt::AlignCenter);
+        livePreviewTag_->setVisible(false);
+
         detachBtn_ = new QPushButton(headerTrail);
         detachBtn_->setObjectName(QStringLiteral("iconOnlyBtn"));
         detachBtn_->setFixedSize(28, 28);
@@ -113,6 +248,7 @@ public:
         detachBtn_->setFocusPolicy(Qt::NoFocus); // #149：初始焦点永不落在头按钮，稳落主配置控件
         detachBtn_->setCursor(Qt::PointingHandCursor);
         detachBtn_->setToolTip(QStringLiteral("分离为独立浮层窗口"));
+        trailLay->addWidget(livePreviewTag_);
         trailLay->addWidget(detachBtn_);
         header_->setTrailingWidget(headerTrail);
         lay->addWidget(header_);
@@ -197,6 +333,19 @@ public:
         raw->focusPrimaryField();
     }
 
+    void setLivePreviewBadgeVisible(bool visible) {
+        if (livePreviewTag_) livePreviewTag_->setVisible(visible);
+    }
+
+    void setLivePreviewStatusText(const QString& text) {
+        if (!text.isEmpty()) {
+            fullStatusText_ = text;
+        } else if (editor_) {
+            fullStatusText_ = editor_->statusText();
+        }
+        updateElidedChrome();
+    }
+
     void clearEditor() {
         if (QWidget* old = bodyScroll_->takeWidget()) {
             old->hide();
@@ -206,6 +355,7 @@ public:
         editor_ = nullptr;
         subtitleLabel_ = nullptr;
         fullStatusText_.clear();
+        if (livePreviewTag_) livePreviewTag_->setVisible(false);
     }
 
     [[nodiscard]] StepEditorWidget* editor() const noexcept { return editor_; }
@@ -253,6 +403,12 @@ private:
                     "QWidget#drawerBodyWrap { background:%1; }")
                     .arg(p.bg_surface.name()));
         }
+        if (livePreviewTag_) {
+            livePreviewTag_->setStyleSheet(
+                QStringLiteral("background:%1; color:%2; border:1px solid %3; "
+                               "border-radius:5px; padding:0px 6px;")
+                    .arg(p.bg_recessed.name(), p.text_secondary.name(), p.border_hairline.name()));
+        }
         if (subtitleLabel_) {
             subtitleLabel_->setStyleSheet(
                 QStringLiteral("color:%1; background:transparent;").arg(p.text_muted.name()));
@@ -262,6 +418,7 @@ private:
     }
 
     AurrySheetHeader* header_ = nullptr;
+    QLabel* livePreviewTag_ = nullptr;
     QPushButton* detachBtn_ = nullptr;
     QScrollArea* bodyScroll_ = nullptr;
     QPointer<QLabel> subtitleLabel_;
@@ -273,14 +430,14 @@ private:
     std::function<void()> onDetach_;
 };
 
-// 152px 宣纸拖放对开页（bg_surface + 1px 虚线 border_control；悬停/拖入切换普鲁士蓝实线 + 裸图标）
+// 108px 现代精工水平拖放区（D4：静默态 1px 实线柔底，仅悬停/拖拽态显形虚线与柔焦，零笨重虚线框）
 class PaperDropFolio final : public QWidget {
 public:
     explicit PaperDropFolio(std::function<void()> onClick, QWidget* parent = nullptr)
         : QWidget(parent), onClick_(std::move(onClick)) {
         setCursor(Qt::PointingHandCursor);
         setAttribute(Qt::WA_Hover, true);
-        setFixedHeight(152);
+        setFixedHeight(108);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     }
 
@@ -299,16 +456,21 @@ protected:
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing, true);
 
-        const QRectF r = QRectF(rect()).adjusted(0.75, 0.75, -0.75, -0.75);
-        const bool active = hovered_ || dragHover_;
-        painter.setBrush(active ? p.accent_subtle : p.bg_surface);
-        QPen borderPen(active ? p.accent : p.border_control, active ? 1.25 : 1.0);
-        if (!active) {
-            borderPen.setStyle(Qt::CustomDashLine);
-            borderPen.setDashPattern({4.0, 4.0});
+        const QRectF r = snapStrokeRect(QRectF(rect()), painterDpr(painter), 1.0);
+        if (dragHover_) {
+            QPen pen(p.accent, 1.25);
+            pen.setStyle(Qt::CustomDashLine);
+            pen.setDashPattern({4.0, 4.0});
+            painter.setPen(pen);
+            painter.setBrush(p.accent_subtle);
+        } else if (hovered_) {
+            painter.setPen(QPen(p.border_control, 1.0));
+            painter.setBrush(p.bg_hover);
+        } else {
+            painter.setPen(QPen(p.border_hairline, 1.0));
+            painter.setBrush(p.bg_subtle);
         }
-        painter.setPen(borderPen);
-        painter.drawRoundedRect(r, 6.0, 6.0);
+        painter.drawRoundedRect(r, 10.0, 10.0);
     }
 
     void enterEvent(QEnterEvent* e) override {
@@ -337,93 +499,7 @@ private:
     std::function<void()> onClick_;
 };
 
-// 36px 瑞士无边框细线分隔动作行（零卡片堆砌，裸图标 + 13px 正文 + 静默右侧提示/快捷键）
-class SwissActionRow final : public QWidget {
-public:
-    SwissActionRow(IconId icon, const QString& label, const QString& trailingHint,
-                   bool trailingIsMono, bool drawBottomRule, std::function<void()> onClick,
-                   QWidget* parent = nullptr)
-        : QWidget(parent),
-          icon_(icon),
-          label_(label),
-          trailingHint_(trailingHint),
-          trailingIsMono_(trailingIsMono),
-          drawBottomRule_(drawBottomRule),
-          onClick_(std::move(onClick)) {
-        setFixedHeight(36);
-        setCursor(Qt::PointingHandCursor);
-        setAttribute(Qt::WA_Hover, true);
-    }
-
-protected:
-    void paintEvent(QPaintEvent*) override {
-        const auto& tm = ThemeManager::instance();
-        const auto& p = tm.palette();
-        QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing, true);
-
-        if (hovered_) {
-            painter.setPen(Qt::NoPen);
-            painter.setBrush(p.bg_hover);
-            painter.drawRoundedRect(QRectF(rect()).adjusted(0.0, 1.0, 0.0, -2.0), 5.0, 5.0);
-        }
-
-        if (drawBottomRule_) {
-            painter.setPen(QPen(p.border_hairline, 1.0));
-            painter.drawLine(QPointF(0.0, height() - 0.5), QPointF(width(), height() - 0.5));
-        }
-
-        const QColor icColor = hovered_ ? p.accent : p.text_secondary;
-        const QPixmap pm = renderIconPixmap(icon_, icColor, 15, 1.55);
-        painter.drawPixmap(8, (height() - 15) / 2, pm);
-
-        QFont lf = tm.uiFont(13, hovered_ ? QFont::Medium : QFont::Normal);
-        painter.setFont(lf);
-        painter.setPen(p.text_primary);
-        const int rightReserve = trailingHint_.isEmpty() ? 10 : 108;
-        painter.drawText(QRect(32, 0, std::max(40, width() - 32 - rightReserve), height()),
-                         Qt::AlignVCenter | Qt::AlignLeft, label_);
-
-        if (!trailingHint_.isEmpty()) {
-            QFont hf = trailingIsMono_ ? tm.monoFont(11.0, false) : tm.captionFont(12, false);
-            painter.setFont(hf);
-            painter.setPen(p.text_muted);
-            painter.drawText(QRect(width() - rightReserve, 0, rightReserve - 8, height()),
-                             Qt::AlignVCenter | Qt::AlignRight, trailingHint_);
-        }
-    }
-
-    void enterEvent(QEnterEvent* e) override {
-        hovered_ = true;
-        update();
-        QWidget::enterEvent(e);
-    }
-
-    void leaveEvent(QEvent* e) override {
-        hovered_ = false;
-        update();
-        QWidget::leaveEvent(e);
-    }
-
-    void mousePressEvent(QMouseEvent* e) override {
-        if (e->button() == Qt::LeftButton && onClick_) {
-            onClick_();
-            return;
-        }
-        QWidget::mousePressEvent(e);
-    }
-
-private:
-    IconId icon_;
-    QString label_;
-    QString trailingHint_;
-    bool trailingIsMono_ = false;
-    bool drawBottomRule_ = true;
-    bool hovered_ = false;
-    std::function<void()> onClick_;
-};
-
-// 48px 瑞士编辑部数据表名录行（完整无截断表名 + 12px 等宽行列数 + 静默 分析→ / SQL / 对比）
+// 48px 现代精工数据表名录行（D4：消除 7 行吵闹蓝链；静默态克制单色，悬停显形抬升胶囊与 SQL/对比操作）
 class WelcomeLedgerRow final : public QWidget {
 public:
     WelcomeLedgerRow(const QString& tableName,
@@ -445,7 +521,7 @@ public:
         const auto& p = tm.palette();
 
         auto* lay = new QHBoxLayout(this);
-        lay->setContentsMargins(6, 4, 4, 5);
+        lay->setContentsMargins(8, 4, 6, 5);
         lay->setSpacing(10);
 
         auto* ic = new QLabel(this);
@@ -479,51 +555,44 @@ public:
         textCol->addWidget(metaLbl);
         textCol->addStretch(1);
 
-        // 静默 分析 → 按钮（保留 property("welcomeTableChip") = true 契约）
-        auto* analyzeBtn = new QPushButton(QStringLiteral("分析 →"), this);
-        analyzeBtn->setProperty("welcomeTableChip", true);
-        analyzeBtn->setCursor(Qt::PointingHandCursor);
-        analyzeBtn->setFixedHeight(26);
-        analyzeBtn->setFont(tm.captionFont(12, true));
-        analyzeBtn->setStyleSheet(
-            QStringLiteral(
-                "QPushButton { background:transparent; color:%1; border:1px solid transparent; "
-                "border-radius:5px; padding:0px 8px; font-size:12px; font-weight:600; min-height:0px; }"
-                "QPushButton:hover { background:%2; border-color:%3; }")
-                .arg(p.accent.name(), p.accent_subtle.name(), p.border_accent.name(QColor::HexArgb)));
-        connect(analyzeBtn, &QPushButton::clicked, this, [this]() {
+        // 克制单色 分析 → 胶囊（保留 property("welcomeTableChip") = true 契约，零刺眼蓝链）
+        analyzeBtn_ = new QPushButton(QStringLiteral("分析 →"), this);
+        analyzeBtn_->setProperty("welcomeTableChip", true);
+        analyzeBtn_->setCursor(Qt::PointingHandCursor);
+        analyzeBtn_->setFixedHeight(26);
+        analyzeBtn_->setFont(tm.captionFont(12, true));
+        connect(analyzeBtn_, &QPushButton::clicked, this, [this]() {
             if (onAnalyze_) onAnalyze_();
         });
 
-        // 静默无边框 SQL 图标按钮
-        auto* sqlBtn = new QPushButton(this);
-        sqlBtn->setObjectName(QStringLiteral("iconOnlyBtn"));
-        sqlBtn->setFixedSize(26, 26);
-        sqlBtn->setIconSize(QSize(13, 13));
-        sqlBtn->setIcon(renderIcon(IconId::SqlTerminal, p.text_muted, 13, 1.55));
-        sqlBtn->setCursor(Qt::PointingHandCursor);
-        sqlBtn->setToolTip(QStringLiteral("在 SQL 工作台查询 %1").arg(tableName));
-        connect(sqlBtn, &QPushButton::clicked, this, [fn = std::move(onSql)]() {
+        // 悬停显形 SQL / 表对比微图标按钮
+        sqlBtn_ = new QPushButton(this);
+        sqlBtn_->setObjectName(QStringLiteral("iconOnlyBtn"));
+        sqlBtn_->setFixedSize(26, 26);
+        sqlBtn_->setIconSize(QSize(13, 13));
+        sqlBtn_->setCursor(Qt::PointingHandCursor);
+        sqlBtn_->setToolTip(QStringLiteral("在 SQL 工作台查询 %1").arg(tableName));
+        connect(sqlBtn_, &QPushButton::clicked, this, [fn = std::move(onSql)]() {
             if (fn) fn();
         });
 
-        // 静默无边框 对比 图标按钮
-        auto* diffBtn = new QPushButton(this);
-        diffBtn->setObjectName(QStringLiteral("iconOnlyBtn"));
-        diffBtn->setFixedSize(26, 26);
-        diffBtn->setIconSize(QSize(13, 13));
-        diffBtn->setIcon(renderIcon(IconId::TableDiff, p.text_muted, 13, 1.55));
-        diffBtn->setCursor(Qt::PointingHandCursor);
-        diffBtn->setToolTip(QStringLiteral("将 %1 设为表对比基准表").arg(tableName));
-        connect(diffBtn, &QPushButton::clicked, this, [fn = std::move(onDiff)]() {
+        diffBtn_ = new QPushButton(this);
+        diffBtn_->setObjectName(QStringLiteral("iconOnlyBtn"));
+        diffBtn_->setFixedSize(26, 26);
+        diffBtn_->setIconSize(QSize(13, 13));
+        diffBtn_->setCursor(Qt::PointingHandCursor);
+        diffBtn_->setToolTip(QStringLiteral("将 %1 设为表对比基准表").arg(tableName));
+        connect(diffBtn_, &QPushButton::clicked, this, [fn = std::move(onDiff)]() {
             if (fn) fn();
         });
 
         lay->addWidget(ic, 0, Qt::AlignVCenter);
         lay->addLayout(textCol, 1);
-        lay->addWidget(analyzeBtn, 0, Qt::AlignVCenter);
-        lay->addWidget(sqlBtn, 0, Qt::AlignVCenter);
-        lay->addWidget(diffBtn, 0, Qt::AlignVCenter);
+        lay->addWidget(analyzeBtn_, 0, Qt::AlignVCenter);
+        lay->addWidget(sqlBtn_, 0, Qt::AlignVCenter);
+        lay->addWidget(diffBtn_, 0, Qt::AlignVCenter);
+
+        syncHoverChrome();
     }
 
 protected:
@@ -535,22 +604,24 @@ protected:
         if (hovered_) {
             painter.setPen(Qt::NoPen);
             painter.setBrush(p.bg_hover);
-            painter.drawRoundedRect(QRectF(rect()).adjusted(0.0, 2.0, 0.0, -3.0), 5.0, 5.0);
+            painter.drawRoundedRect(QRectF(rect()).adjusted(0.0, 2.0, 0.0, -3.0), 7.0, 7.0);
         }
         if (drawBottomRule_) {
-            painter.setPen(QPen(p.border_hairline, 1.0));
-            painter.drawLine(QPointF(0.0, height() - 0.5), QPointF(width(), height() - 0.5));
+            drawSnappedHorizontalRule(painter, 0.0, static_cast<qreal>(width()),
+                                      static_cast<qreal>(height()) - 1.0, p.border_hairline);
         }
     }
 
     void enterEvent(QEnterEvent* e) override {
         hovered_ = true;
+        syncHoverChrome();
         update();
         QWidget::enterEvent(e);
     }
 
     void leaveEvent(QEvent* e) override {
         hovered_ = false;
+        syncHoverChrome();
         update();
         QWidget::leaveEvent(e);
     }
@@ -564,17 +635,55 @@ protected:
     }
 
 private:
+    void syncHoverChrome() {
+        const auto& p = ThemeManager::instance().palette();
+        if (analyzeBtn_) {
+            if (hovered_) {
+                analyzeBtn_->setStyleSheet(
+                    QStringLiteral(
+                        "QPushButton { background:%1; color:%2; border:1px solid %3; "
+                        "border-radius:6px; padding:0px 9px; font-size:12px; font-weight:600; min-height:0px; }"
+                        "QPushButton:hover { background:%4; border-color:%5; }")
+                        .arg(p.bg_elevated.name(), p.text_primary.name(), p.border_hairline.name(),
+                             p.bg_surface.name(), p.border_control.name()));
+            } else {
+                analyzeBtn_->setStyleSheet(
+                    QStringLiteral(
+                        "QPushButton { background:transparent; color:%1; border:1px solid transparent; "
+                        "border-radius:6px; padding:0px 9px; font-size:12px; font-weight:500; min-height:0px; }"
+                        "QPushButton:hover { background:%2; color:%3; }")
+                        .arg(p.text_muted.name(), p.bg_elevated.name(), p.text_primary.name()));
+            }
+        }
+        const QColor iconCol = hovered_ ? p.text_secondary : p.text_faint;
+        if (sqlBtn_) {
+            sqlBtn_->setIcon(renderIcon(IconId::SqlTerminal, iconCol, 13, 1.55));
+        }
+        if (diffBtn_) {
+            diffBtn_->setIcon(renderIcon(IconId::TableDiff, iconCol, 13, 1.55));
+        }
+    }
+
     bool drawBottomRule_ = true;
     bool hovered_ = false;
+    QPushButton* analyzeBtn_ = nullptr;
+    QPushButton* sqlBtn_ = nullptr;
+    QPushButton* diffBtn_ = nullptr;
     std::function<void()> onAnalyze_;
 };
 
-// 40px 左侧数据目录标题栏（y=51..91，底细线精确落于 y=90.5，与右侧 Folio Datum H1 严丝合缝）
+// 40px 无缝左侧数据目录标题栏（D4：删除硬底横线，无缝融合进 bg_chrome 壳层，底缘仍严格锁死 y=91px）
 class CatalogHeaderBar final : public QWidget {
 public:
     explicit CatalogHeaderBar(QWidget* parent = nullptr) : QWidget(parent) {
         setObjectName(QStringLiteral("catalogHeaderBar"));
         setFixedHeight(40);
+        setAttribute(Qt::WA_Hover, true);
+    }
+
+    void setHoverCollapseButton(QPushButton* btn) {
+        collapseBtn_ = btn;
+        if (collapseBtn_) collapseBtn_->setVisible(false);
     }
 
 protected:
@@ -582,13 +691,23 @@ protected:
         const auto& p = ThemeManager::instance().palette();
         QPainter painter(this);
         painter.fillRect(rect(), p.bg_chrome);
-        painter.setPen(QPen(p.border_hairline, 1.0));
-        painter.drawLine(QPointF(10.0, static_cast<qreal>(height()) - 0.5),
-                         QPointF(static_cast<qreal>(width()) - 6.0, static_cast<qreal>(height()) - 0.5));
     }
+
+    void enterEvent(QEnterEvent* e) override {
+        if (collapseBtn_) collapseBtn_->setVisible(true);
+        QWidget::enterEvent(e);
+    }
+
+    void leaveEvent(QEvent* e) override {
+        if (collapseBtn_) collapseBtn_->setVisible(false);
+        QWidget::leaveEvent(e);
+    }
+
+private:
+    QPointer<QPushButton> collapseBtn_;
 };
 
-// 30px 精致侧栏目录委托（12px 分组头、13px 行文、12px 中英空格计数、2px 普鲁士蓝左指示条、悬停 '+'）
+// 30px 精致侧栏目录委托（D3 #5：彻底清零 2.2px 左蓝条！改用中性抬升胶囊 + 钴蓝图标）
 class CatalogItemDelegate final : public QStyledItemDelegate {
 public:
     explicit CatalogItemDelegate(QTreeWidget* tree) : QStyledItemDelegate(tree), tree_(tree) {}
@@ -630,8 +749,10 @@ public:
 
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing, true);
+        painter->setRenderHint(QPainter::TextAntialiasing, true);
+        const qreal dpr = painterDpr(*painter);
 
-        const QRect fullRect(4, option.rect.top(), tree_->viewport()->width() - 8,
+        const QRect fullRect(6, option.rect.top(), tree_->viewport()->width() - 12,
                              option.rect.height());
 
         if (kind == CatalogItemKind::Group) {
@@ -640,7 +761,7 @@ public:
             const int cnt = index.data(kRoleCount).toInt();
 
             const QPixmap chev = renderIconPixmap(
-                expanded ? IconId::ChevronDown : IconId::ChevronRight, p.text_muted, 10, 1.6);
+                expanded ? IconId::ChevronDown : IconId::ChevronRight, p.text_muted, 10, 1.6, dpr);
             const int chevY = fullRect.top() + (fullRect.height() - 10) / 2 + 1;
             painter->drawPixmap(fullRect.left() + 4, chevY, chev);
 
@@ -663,23 +784,20 @@ public:
 
         const QRect pillRect = fullRect.adjusted(2, 1, -2, -1);
         if (isSelected) {
-            painter->setPen(Qt::NoPen);
-            painter->setBrush(p.accent_subtle);
-            painter->drawRoundedRect(pillRect, 6, 6);
-
-            // 2px 普鲁士蓝实心左指示条（零发光晕）
-            const QRectF bar(pillRect.left() + 1.0, pillRect.top() + 6.0, 2.2,
-                             std::max(10.0, pillRect.height() - 12.0));
-            painter->setBrush(p.accent);
-            painter->drawRoundedRect(bar, 1.0, 1.0);
+            // Linear / Apple 抬升中性胶囊（ZERO 左侧 2.2px 蓝条！）
+            const QRectF pr = snapStrokeRect(QRectF(pillRect), dpr, 1.0);
+            painter->setPen(QPen(p.border_hairline, 1.0));
+            painter->setBrush(p.bg_elevated);
+            painter->drawRoundedRect(pr, 7.0, 7.0);
         } else if (isSheetDimmedActive) {
+            const QRectF pr = snapStrokeRect(QRectF(pillRect), dpr, 1.0);
             painter->setPen(QPen(p.border_hairline, 1.0));
             painter->setBrush(isHover ? p.bg_hover : p.bg_subtle);
-            painter->drawRoundedRect(QRectF(pillRect).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6);
+            painter->drawRoundedRect(pr, 7.0, 7.0);
         } else if (isHover) {
             painter->setPen(Qt::NoPen);
             painter->setBrush(p.bg_hover);
-            painter->drawRoundedRect(pillRect, 6, 6);
+            painter->drawRoundedRect(pillRect, 7, 7);
         }
 
         IconId iconId = IconId::Table;
@@ -689,8 +807,8 @@ public:
 
         const QColor iconColor = isSelected ? p.accent
                                             : (isSheetDimmedActive ? p.text_muted : p.text_secondary);
-        const QPixmap iconPm = renderIconPixmap(iconId, iconColor, 14, 1.55);
-        const int iconX = pillRect.left() + 10;
+        const QPixmap iconPm = renderIconPixmap(iconId, iconColor, 14, 1.55, dpr);
+        const int iconX = pillRect.left() + 9;
         const int iconY = pillRect.top() + (pillRect.height() - 14) / 2;
         painter->drawPixmap(iconX, iconY, iconPm);
 
@@ -703,7 +821,7 @@ public:
             painter->setPen(QPen(p.border_control, 1.0));
             painter->setBrush(p.bg_surface);
             painter->drawRoundedRect(pr, 5, 5);
-            const QPixmap plusPm = renderIconPixmap(IconId::Plus, p.accent, 11, 1.8);
+            const QPixmap plusPm = renderIconPixmap(IconId::Plus, p.text_primary, 11, 1.8, dpr);
             painter->drawPixmap(pr.left() + 4, pr.top() + 4, plusPm);
             rightReserve = 30;
         } else {
@@ -713,7 +831,7 @@ public:
                 painter->setFont(mf);
                 QFontMetrics fm(mf);
                 const int metaW = std::min(76, fm.horizontalAdvance(meta) + 8);
-                painter->setPen(isSelected ? p.accent : p.text_muted);
+                painter->setPen(isSelected ? p.text_secondary : p.text_muted);
                 painter->drawText(QRect(pillRect.right() - metaW - 6, pillRect.top(),
                                         metaW, pillRect.height()),
                                   Qt::AlignVCenter | Qt::AlignRight, meta);
@@ -724,7 +842,7 @@ public:
         const QString text = index.data(Qt::DisplayRole).toString();
         QFont tf = tm.uiFont(13, isSelected ? QFont::DemiBold : QFont::Normal);
         painter->setFont(tf);
-        painter->setPen(isSelected ? p.accent
+        painter->setPen(isSelected ? p.text_primary
                                    : (isSheetDimmedActive ? p.text_secondary : p.text_primary));
         const int textLeft = iconX + 20;
         const int textAvail = std::max(24, pillRect.right() - textLeft - rightReserve);
@@ -797,18 +915,18 @@ struct FolioSlot {
     AurryWorkspaceCard* card = nullptr;
 };
 
-// 将活跃工作区包裹在 6px 建筑宣纸平面 AurryWorkspaceCard 内：
-// AurryWorkspaceCard 自身已预留 (1,1,1,1) 边线槽 (#161)，故 cardLay 严格设 (0,0,0,0) 以防 2px 缺口并锁死 y_start=51
+// 将活跃工作区包裹在 10px 同心圆角现代浮动 Folio 平面 AurryWorkspaceCard 内（D4：覆盖全 4 模式含欢迎页）：
+// 46px 无缝顶栏 + 4px 顶边距 + 1px Rim = 51px，内含 40px 顶栏精准锁死 Datum H1 = 91px！
 FolioSlot wrapInArchitecturalFolio(QWidget* child, QWidget* parent) {
     auto* outer = new QWidget(parent);
     outer->setObjectName(QStringLiteral("workspaceFolioOuter"));
     outer->setStyleSheet(QStringLiteral("QWidget#workspaceFolioOuter { background:transparent; }"));
     auto* outerLay = new QVBoxLayout(outer);
-    outerLay->setContentsMargins(6, 6, 6, 6);
+    outerLay->setContentsMargins(8, 4, 8, 4);
     outerLay->setSpacing(0);
 
     auto* card = new AurryWorkspaceCard(outer);
-    card->setCornerRadius(6.0);
+    card->setCornerRadius(10.0);
     auto* cardLay = new QVBoxLayout(card);
     cardLay->setContentsMargins(0, 0, 0, 0);
     cardLay->setSpacing(0);
@@ -889,15 +1007,14 @@ struct MainWindow::Impl {
     bool welcomeCatalogManualOpen = false;
     bool inspectorOpen = false;
 
-    // 1. 44px 建筑级顶栏（3 列严格对称 0.0px 居中锁）
+    // 1. 46px 无缝顶栏（D1 1C：最左上角 Logo 绝对主权 + 中置 W/2 锁 + 右区布局控件组）
     QWidget* topBar = nullptr;
     QPushButton* catalogToggleBtn = nullptr;
     QLabel* brandIcon = nullptr;
     QLabel* brandTitle = nullptr;
     QLabel* brandSlash = nullptr;
-    QPushButton* workspacePillBtn = nullptr;
+    WorkspacePillButton* workspacePillBtn = nullptr;
     QMenu* workspaceMenu = nullptr;
-    QLabel* dirtyDot = nullptr;
 
     AurrySegmentedControl* viewModeSeg = nullptr;
 
@@ -908,30 +1025,30 @@ struct MainWindow::Impl {
     QPushButton* inspectorToggleBtn = nullptr;
     QPushButton* themeToggleBtn = nullptr;
 
-    // 2. 232px 静默极简左目录（隐藏空分组 + >8 项自动显现搜索框，无 border-right）
+    // 2. 232px 无缝左目录（无硬底横线 + 悬停微收起键 + 中性抬升胶囊）
     AurryHairlineSplitter* bodySplitter = nullptr;
     QWidget* catalogPanel = nullptr;
-    QWidget* catalogHeaderBar = nullptr;
+    CatalogHeaderBar* catalogHeaderBar = nullptr;
     QWidget* catalogFilterWrap = nullptr;
     QLineEdit* catalogFilterEdit = nullptr;
     QTreeWidget* catalogTree = nullptr;
     CatalogItemDelegate* catalogDelegate = nullptr;
     QPushButton* refreshCatBtn = nullptr;
+    QPushButton* collapseCatBtn = nullptr;
 
-    // 3. 中央主视图栈 (0=数据分析, 1=SQL 工作台, 2=表对比)
+    // 3. 中央主视图栈 (0=数据分析, 1=SQL 工作台, 2=表对比) — 全 4 模式（含欢迎页）10px 浮动 Folio
     QStackedWidget* mainStack = nullptr;
+    FolioSlot welcomeFolio;
     FolioSlot analysisFolio;
     FolioSlot sqlFolio;
     FolioSlot diffFolio;
 
-    // 3a. 数据分析内部栈 (0=瑞士专著欢迎页, 1=活跃工作表页)
+    // 3a. 数据分析内部栈 (0=10px 浮动欢迎画布, 1=活跃工作表页)
     QStackedWidget* analysisStack = nullptr;
     QWidget* welcomeCanvas = nullptr;
     QLabel* welcomeBrandMark = nullptr;
     QLabel* welcomeTitleLabel = nullptr;
     QLabel* welcomeSubLabel = nullptr;
-    QFrame* welcomeMastheadRule = nullptr;
-    QFrame* welcomeCenterRule = nullptr;
     QFrame* welcomeLedgerHeaderRule = nullptr;
     QFrame* welcomeFooterRule = nullptr;
 
@@ -940,15 +1057,19 @@ struct MainWindow::Impl {
     QLabel* welcomeDropHint = nullptr;
     QLabel* welcomeFormatsLabel = nullptr;
     QPushButton* welcomeImportBtn = nullptr;
-    QWidget* welcomeActionsHost = nullptr;
+    QPushButton* welcomeOpenWsBtn = nullptr;
+    QPushButton* welcomeFolderBtn = nullptr;
+    QPushButton* welcomeSqlBtn = nullptr;
 
     QLabel* welcomeTablesHeader = nullptr;
     QPushButton* welcomeQuickDiffBtn = nullptr;
+    QScrollArea* welcomeLedgerScroll = nullptr;
+    WelcomeLedgerFadeOverlay* welcomeLedgerFade = nullptr;
     QWidget* welcomeLedgerHost = nullptr;
     QVBoxLayout* welcomeLedgerLayout = nullptr;
     QLabel* welcomeFooterLegend = nullptr;
 
-    // 3b. 活跃工作表页（统一 AurryWorkspaceCard 承载 sheetSplitter[centerInner | rightPaneStack]）
+    // 3b. 活跃工作表页（统一 10px AurryWorkspaceCard 承载 sheetSplitter[centerInner | rightPaneStack]）
     AurryHairlineSplitter* sheetSplitter = nullptr;
     QWidget* centerInner = nullptr;
     AurryHairlineSplitter* gridChartSplitter = nullptr;
@@ -962,7 +1083,7 @@ struct MainWindow::Impl {
     SqlWorkbench* sqlWorkbench = nullptr;
     TableDiffView* tableDiffView = nullptr;
 
-    // 4. 28px 静默状态栏（6px 4 色语义状态点 + 12px 遥测 + 统一取消按钮 + 右置上下文与千分位开关）
+    // 4. 28px 无缝静默底栏（状态点悬停展示 duckdb_memory() Tooltip；零裸线程）
     QWidget* statusBarWidget = nullptr;
     QLabel* statusLiveDot = nullptr;
     QLabel* statusMetricsLabel = nullptr;
@@ -970,20 +1091,27 @@ struct MainWindow::Impl {
     QLabel* statusContextLabel = nullptr;
     AurryToggleSwitch* thousandSepSwitch = nullptr;
 
-    std::atomic<uint64_t> profileGen{0};
-    std::thread profileWorker;
+    // 5. D6/D11 非模态步骤抽屉 LivePreviewController（UiChannelScope + __aurry_memo，0 裸线程）
+    std::unique_ptr<UiChannelScope> livePreviewScope;
+    QTimer* livePreviewTimer = nullptr;
+    bool drawerPreviewSessionActive = false;
+    bool drawerPreviewMatchesDraft = false;
+    int64_t drawerBaseRows = -1;
+    int drawerBaseCols = 0;
+    QString drawerPreviewSql;
+    std::string drawerMemoRelation;
+    int drawerMemoStepIndex = -1;
+    QString drawerMemoPrefixSql;
+
+    // 6. D12 确定性 1.5px 顶缝真实进度轮询（仅查询活跃期运行，空闲 0 定时器唤醒）
+    QTimer* progressPollTimer = nullptr;
+    QElapsedTimer queryClock;
+    int activeProgressMode = -1;
 
     ~Impl() {
-        profileGen.fetch_add(1);
-        if (profileWorker.joinable()) {
-            profileWorker.join();
-        }
-    }
-
-    void joinProfileWorker() {
-        if (profileWorker.joinable()) {
-            profileWorker.join();
-        }
+        if (livePreviewTimer) livePreviewTimer->stop();
+        if (progressPollTimer) progressPollTimer->stop();
+        if (livePreviewScope) livePreviewScope->cancelAll();
     }
 
     SheetDef* activeSheet() {
@@ -1196,22 +1324,92 @@ struct MainWindow::Impl {
         updateWorkspacePill();
     }
 
+    AurryWorkspaceCard* folioCardForMode(int mode) const {
+        if (mode == 0) return isOnWelcomeView() ? welcomeFolio.card : analysisFolio.card;
+        if (mode == 1) return sqlFolio.card;
+        if (mode == 2) return diffFolio.card;
+        return nullptr;
+    }
+
+    void startProgressTracking(int mode) {
+        activeProgressMode = std::clamp(mode, 0, 2);
+        queryClock.restart();
+        if (progressPollTimer && !progressPollTimer->isActive()) {
+            progressPollTimer->start(60);
+        }
+    }
+
+    void stopProgressTracking(int mode) {
+        if (AurryWorkspaceCard* card = folioCardForMode(mode)) {
+            card->setLoadingProgress(-1.0);
+            card->setLoadingShimmer(false);
+        }
+        if (activeProgressMode == mode || mode < 0) {
+            activeProgressMode = -1;
+            if (progressPollTimer) progressPollTimer->stop();
+            for (AurryWorkspaceCard* c :
+                 {welcomeFolio.card, analysisFolio.card, sqlFolio.card, diffFolio.card}) {
+                if (c) {
+                    c->setLoadingProgress(-1.0);
+                    c->setLoadingShimmer(false);
+                }
+            }
+        }
+    }
+
+    void pollActiveQueryProgress() {
+        if (activeProgressMode < 0 || !progressPollTimer) return;
+        const int curMode = mainStack ? std::clamp(mainStack->currentIndex(), 0, 2) : 0;
+        if (!statusPerMode_[static_cast<size_t>(activeProgressMode)].running) {
+            stopProgressTracking(activeProgressMode);
+            return;
+        }
+        // D12: <120ms 绝对静默（0ms-feel）；>=120ms 才驱动顶缝 1.5px 确定性进展束
+        if (queryClock.elapsed() < 120) return;
+
+        AurryWorkspaceCard* card = folioCardForMode(activeProgressMode);
+        double pct = -1.0;
+        if (activeProgressMode == 0 && dataGrid) {
+            if (auto* m = dataGrid->tableModel()) {
+                const QueryProgressSnapshot snap = m->activeInitialHandle().progress();
+                if (snap.percentage >= 0.0) {
+                    pct = std::clamp(snap.percentage, 0.0, 100.0);
+                }
+            }
+        }
+        if (card) {
+            if (pct >= 0.0) {
+                card->setLoadingProgress(pct / 100.0);
+            } else {
+                card->setLoadingProgress(-1.0);
+                card->setLoadingShimmer(true);
+            }
+        }
+        if (activeProgressMode == curMode && statusMetricsLabel && pct >= 0.0) {
+            statusMetricsLabel->setText(
+                QStringLiteral("查询执行中 · %1%").arg(static_cast<int>(std::lround(pct))));
+        }
+    }
+
+    QString formatSpillSuffixIfAny() const {
+        if (!engine) return {};
+        if (auto res = engine->engine_memory_stats(); res.has_value() && res->spill_bytes > 0) {
+            const double spillMb = static_cast<double>(res->spill_bytes) / (1024.0 * 1024.0);
+            return QStringLiteral(" · 溢写 %1 MB").arg(spillMb, 0, 'f', 1);
+        }
+        return {};
+    }
+
     void updateWorkspacePill() {
         const QString name = currentWorkspaceDisplayName();
         if (workspacePillBtn) {
             const QFontMetrics fm(ThemeManager::instance().uiFont(13, QFont::Medium));
-            const QString elided = fm.elidedText(name, Qt::ElideMiddle, 142);
+            const QString elided = fm.elidedText(name, Qt::ElideMiddle, 152);
             workspacePillBtn->setText(elided);
+            workspacePillBtn->setDirtyIndicator(dirty);
             workspacePillBtn->setToolTip(
-                QStringLiteral("%1 — 工程管理：保存 / 另存为 / 打开 .aurrydb").arg(name));
-        }
-        if (dirtyDot) {
-            // 永久占位 6×6 槽位（clean 时透明），首次编辑零横向抖动
-            const auto& p = ThemeManager::instance().palette();
-            dirtyDot->setStyleSheet(
-                dirty ? QStringLiteral("background:%1; border-radius:3px;").arg(p.semantic_changed.name())
-                      : QStringLiteral("background:transparent; border-radius:3px;"));
-            dirtyDot->setToolTip(dirty ? QStringLiteral("存在未保存的更改") : QString());
+                QStringLiteral("%1%2 — 工程管理：保存 / 另存为 / 打开 .aurrydb")
+                    .arg(name, dirty ? QStringLiteral("（未保存）") : QString()));
         }
         q->setWindowTitle(
             QStringLiteral("Aurry — %1%2").arg(name, dirty ? QStringLiteral(" •") : QString()));
@@ -1222,11 +1420,12 @@ struct MainWindow::Impl {
 
     void syncFolioLeftMargins() {
         const bool catVis = catalogPanel && !catalogPanel->isHidden();
-        // 目录展开时左侧由 6px ChromeGutter 提供呼吸通道，故 Folio 左外边距为 0；目录隐藏时为 6px 保持左右完全对称
-        const int leftM = catVis ? 0 : 6;
-        for (auto* lay : {analysisFolio.outerLay, sqlFolio.outerLay, diffFolio.outerLay}) {
+        // D4 无缝壳层：目录展开时左侧贴 6px ChromeGutter 边距 0；目录隐藏时左右对称 8px；顶/底 4px 锁死 Datum H1=91px
+        const int leftM = catVis ? 0 : 8;
+        for (auto* lay :
+             {welcomeFolio.outerLay, analysisFolio.outerLay, sqlFolio.outerLay, diffFolio.outerLay}) {
             if (lay) {
-                lay->setContentsMargins(leftM, 6, 6, 6);
+                lay->setContentsMargins(leftM, 4, 8, 4);
             }
         }
     }
@@ -1414,8 +1613,144 @@ struct MainWindow::Impl {
         }
     }
 
-    void closeDrawerImmediate() {
+    void resetLivePreviewSession(bool revertModel) {
+        if (livePreviewTimer) livePreviewTimer->stop();
+        if (livePreviewScope) livePreviewScope->cancelAll();
+        drawerPreviewMatchesDraft = false;
+        drawerPreviewSql.clear();
+        drawerMemoRelation.clear();
+        drawerMemoStepIndex = -1;
+        drawerMemoPrefixSql.clear();
+        if (drawerPreviewSessionActive) {
+            drawerPreviewSessionActive = false;
+            if (dataGrid) {
+                dataGrid->setLivePreviewMode(false);
+                if (revertModel) {
+                    if (auto* m = dataGrid->tableModel(); m && m->isPreviewSessionActive()) {
+                        m->revertPreview();
+                    }
+                    if (!lastQueryTelemetryText.isEmpty()) {
+                        setModeStatus(0, StatusTone::Ready, lastQueryTelemetryText, false);
+                    }
+                }
+            }
+        }
+        if (stepDrawerHost) {
+            stepDrawerHost->setLivePreviewBadgeVisible(false);
+        }
+    }
+
+    void beginLivePreviewForDrawer(const SheetDef* sheet, int editIdx) {
+        resetLivePreviewSession(false);
+        if (!sheet || !dataGrid || !engine || !compiler) return;
+
+        drawerBaseRows = dataGrid->totalRowCount();
+        drawerBaseCols = static_cast<int>(activeColumns.size());
+        drawerPreviewSessionActive = true;
+        drawerPreviewMatchesDraft = false;
+        drawerPreviewSql.clear();
+
+        if (auto* m = dataGrid->tableModel()) {
+            m->beginPreviewSession();
+        }
+        dataGrid->setLivePreviewMode(true);
+        if (stepDrawerHost) {
+            stepDrawerHost->setLivePreviewBadgeVisible(true);
+        }
+
+        // D11：异步准备上游前缀 __aurry_memo（步骤 0..prevIdx），使后续调参实时预览直降 <3ms！
+        const int prevIdx =
+            (editIdx >= 0) ? (editIdx - 1) : (static_cast<int>(sheet->pipeline.steps.size()) - 1);
+        if (prevIdx >= 0) {
+            if (auto prefixComp = compiler->compile(sheet->pipeline, prevIdx);
+                prefixComp.has_value() && !prefixComp->sql.empty()) {
+                drawerMemoStepIndex = prevIdx;
+                drawerMemoPrefixSql = studio::toQ(prefixComp->sql);
+                if (auto cachedMemo = engine->lookup_prefix_memo(prefixComp->sql);
+                    cachedMemo.has_value()) {
+                    drawerMemoRelation = *cachedMemo;
+                } else if (livePreviewScope) {
+                    const uint64_t gen = livePreviewScope->nextGen("memo");
+                    const std::string expectedSheetId = sheet->id;
+                    const int expectedMemoIdx = prevIdx;
+                    (void)engine->submit_ensure_prefix_memo(
+                        livePreviewScope->channel("memo"),
+                        prefixComp->sql,
+                        livePreviewScope->bind<Result<std::string>>(
+                            "memo", gen,
+                            [this, expectedSheetId, expectedMemoIdx](Result<std::string> res) {
+                                if (!drawerOpen || drawerTargetSheetId != expectedSheetId ||
+                                    drawerMemoStepIndex != expectedMemoIdx) {
+                                    return;
+                                }
+                                if (res.has_value()) {
+                                    drawerMemoRelation = std::move(res.value());
+                                }
+                            }));
+                }
+            }
+        }
+    }
+
+    void triggerDebouncedLivePreview() {
+        if (!drawerOpen || !drawerPreviewSessionActive || !stepDrawerHost || !stepDrawerHost->editor() ||
+            !compiler || !dataGrid) {
+            return;
+        }
+        auto* s = activeSheet();
+        if (!s || s->id != drawerTargetSheetId) return;
+
+        PipelineStep draftStep = stepDrawerHost->editor()->buildStep();
+        // Join 未选右表或自定义 SQL 为空时跳过预览，防止无意义报错闪烁
+        if (draftStep.kind == StepKind::JoinSetOp) {
+            const auto& js = std::get<JoinSetOpSpec>(draftStep.spec);
+            if (js.right_source.empty()) return;
+            if (js.mode == JoinSetMode::Join && js.keys.empty()) return;
+        } else if (draftStep.kind == StepKind::RawSql) {
+            const auto& rs = std::get<RawSqlSpec>(draftStep.spec);
+            if (studio::toQ(rs.sql).trimmed().isEmpty()) return;
+        }
+
+        PipelineDef draftPipe = s->pipeline;
+        int targetIdx = drawerEditStepIndex;
+        if (targetIdx >= 0 && static_cast<size_t>(targetIdx) < draftPipe.steps.size()) {
+            draftStep.enabled = true;
+            draftPipe.steps[static_cast<size_t>(targetIdx)] = std::move(draftStep);
+        } else {
+            draftStep.enabled = true;
+            draftPipe.steps.push_back(std::move(draftStep));
+            targetIdx = static_cast<int>(draftPipe.steps.size()) - 1;
+        }
+
+        Result<CompiledPipeline> compRes =
+            (!drawerMemoRelation.empty() && drawerMemoStepIndex >= 0 &&
+             drawerMemoStepIndex < targetIdx)
+                ? compiler->compile_from_memo(draftPipe, drawerMemoStepIndex, drawerMemoRelation,
+                                              targetIdx)
+                : compiler->compile(draftPipe, targetIdx);
+
+        if (!compRes.has_value()) {
+            drawerPreviewMatchesDraft = false;
+            if (stepDrawerHost) {
+                stepDrawerHost->setLivePreviewStatusText(QStringLiteral("草稿语法待完善，应用前可继续编辑"));
+            }
+            return;
+        }
+
+        const QString previewSql = studio::toQ(compRes->sql);
+        if (previewSql == drawerPreviewSql && drawerPreviewMatchesDraft) {
+            return;
+        }
+        drawerPreviewSql = previewSql;
+        drawerPreviewMatchesDraft = false;
+        if (auto* m = dataGrid->tableModel()) {
+            m->setPreviewQuery(previewSql, QStringLiteral("sheet_%1:preview").arg(studio::toQ(s->id)));
+        }
+    }
+
+    void closeDrawerImmediate(bool revertPreview = true) {
         if (!drawerOpen) return;
+        resetLivePreviewSession(revertPreview);
         drawerOpen = false;
         drawerEditStepIndex = -1;
         drawerTargetSheetId.clear();
@@ -1457,13 +1792,19 @@ struct MainWindow::Impl {
         if (!drawerOpen || !stepDrawerHost || !stepDrawerHost->editor()) return;
         auto* s = activeSheet();
         if (!s || s->id != drawerTargetSheetId) {
-            closeDrawerImmediate();
+            closeDrawerImmediate(true);
             return;
         }
 
         PipelineStep built = stepDrawerHost->editor()->buildStep();
         const int editIdx = drawerEditStepIndex;
-        closeDrawerImmediate();
+        const bool canCommitPreview = drawerPreviewSessionActive && drawerPreviewMatchesDraft &&
+                                      dataGrid && dataGrid->tableModel() &&
+                                      dataGrid->tableModel()->isPreviewSessionActive();
+        if (canCommitPreview) {
+            dataGrid->tableModel()->commitPreview();
+        }
+        closeDrawerImmediate(/*revertPreview=*/!canCommitPreview);
 
         if (editIdx >= 0 && static_cast<size_t>(editIdx) < s->pipeline.steps.size()) {
             auto& existing = s->pipeline.steps[static_cast<size_t>(editIdx)];
@@ -1569,7 +1910,7 @@ struct MainWindow::Impl {
                                                  EditorLayoutMode::SideDrawer, stepDrawerHost);
             if (!editor) return;
 
-            const int preferredW = std::clamp(editor->preferredDrawerWidth(), 480, 520);
+            const int preferredW = std::clamp(editor->preferredDrawerWidth(), 432, 480);
             if (!drawerOpen) {
                 if (longTextOpen) {
                     wasInspectorOpenBeforeDrawer = wasInspectorOpenBeforeLongText;
@@ -1579,7 +1920,7 @@ struct MainWindow::Impl {
                 }
                 wasCatalogOpenBeforeDrawer = q->isCatalogVisible();
                 catalogAutoTuckedForDrawer = false;
-                if (q->width() < kDrawerAutoTuckCatalogThreshold && wasCatalogOpenBeforeDrawer) {
+                if (q->width() <= kDrawerAutoTuckCatalogThreshold && wasCatalogOpenBeforeDrawer) {
                     catalogAutoTuckedForDrawer = true;
                     catalogPanel->setVisible(false);
                     catalogToggleBtn->setChecked(false);
@@ -1592,6 +1933,7 @@ struct MainWindow::Impl {
             drawerStepKind = kind;
             drawerTargetSheetId = curSheet->id;
 
+            StepEditorWidget* rawEditor = editor.get();
             stepDrawerHost->setEditor(std::move(editor));
             rightPaneStack->setCurrentIndex(1);
             rightPaneStack->setVisible(true);
@@ -1607,6 +1949,16 @@ struct MainWindow::Impl {
             if (chartWidget && chartWidget->isVisible()) {
                 clampChartHeight();
             }
+
+            // 接入 LivePreviewController：监听草稿变化 110ms 防抖实时预览，Esc 零查询瞬间回滚
+            beginLivePreviewForDrawer(curSheet, editIdx);
+            if (rawEditor && livePreviewTimer) {
+                QObject::connect(rawEditor, &StepEditorWidget::draftChanged, q, [this]() {
+                    if (drawerOpen && drawerPreviewSessionActive && livePreviewTimer) {
+                        livePreviewTimer->start(110);
+                    }
+                });
+            }
         };
 
         if (drawerOpen) {
@@ -1620,20 +1972,19 @@ struct MainWindow::Impl {
         const int mode = mainStack ? mainStack->currentIndex() : 0;
         const bool onWelcome = isOnWelcomeView();
 
-        // A.2 零跳动顶栏：inspectorToggleBtn 常驻右侧最边缘占位，仅在活跃分析工作表态可点
+        // D1 1C：彻底消灭 Welcome/SQL/Diff 灰置僵尸按钮！仅在活跃分析工作表态显形（retainSizeWhenHidden 保 0px 零跳动）
         if (inspectorToggleBtn) {
             const bool canInspect = (mode == 0 && !onWelcome);
+            inspectorToggleBtn->setVisible(canInspect);
             inspectorToggleBtn->setEnabled(canInspect);
-            inspectorToggleBtn->setToolTip(
-                canInspect ? QStringLiteral("展开 / 收起右侧检查器 (⌘\\)")
-                           : QStringLiteral("右侧检查器（打开分析工作表后可用）"));
+            inspectorToggleBtn->setToolTip(QStringLiteral("展开 / 收起右侧检查器 (⌘\\)"));
         }
         if (catalogDelegate) {
             catalogDelegate->setAnalysisModeActive(mode == 0);
         }
         syncInspectorRibbonState();
 
-        // 状态栏千分位开关在 Welcome 专著页隐藏
+        // 状态栏千分位开关在 Welcome 页隐藏
         if (thousandSepSwitch) {
             thousandSepSwitch->setVisible(!onWelcome);
         }
@@ -1792,6 +2143,11 @@ struct MainWindow::Impl {
             welcomeLedgerLayout->addWidget(row);
         }
         welcomeLedgerLayout->addStretch(1);
+        if (welcomeLedgerFade) {
+            QTimer::singleShot(0, welcomeLedgerFade, [fade = welcomeLedgerFade]() {
+                if (fade) fade->syncGeometry();
+            });
+        }
     }
 
     void refreshThemeStyles() {
@@ -1805,21 +2161,17 @@ struct MainWindow::Impl {
         }
         q->setStyleSheet(studio::buildStudioChromeQss());
 
-        // 44px 顶栏图标与单色哑光品牌徽标
+        // 46px 无缝顶栏图标与升级版单色几何 BrandMark（深色自动反转陶瓷白底）
         catalogToggleBtn->setIcon(renderIcon(IconId::SidebarLeft, p.text_secondary, 15, 1.55));
-        brandIcon->setPixmap(renderBrandMark(22, dark));
+        brandIcon->setPixmap(renderBrandMark(24, dark));
         brandTitle->setFont(tm.uiFont(14, QFont::DemiBold));
         brandTitle->setStyleSheet(
             QStringLiteral("color:%1; font-weight:600; font-size:14px; background:transparent;")
                 .arg(p.text_primary.name()));
         brandSlash->setStyleSheet(
             QStringLiteral("color:%1; font-size:13px; background:transparent;")
-                .arg(p.border_strong.name()));
-        if (dirtyDot) {
-            dirtyDot->setStyleSheet(
-                dirty ? QStringLiteral("background:%1; border-radius:3px;").arg(p.semantic_changed.name())
-                      : QStringLiteral("background:transparent; border-radius:3px;"));
-        }
+                .arg(p.text_faint.name()));
+        if (workspacePillBtn) workspacePillBtn->update();
         if (topRightSep) {
             topRightSep->setStyleSheet(QStringLiteral("background:%1;").arg(p.border_hairline.name()));
         }
@@ -1831,34 +2183,39 @@ struct MainWindow::Impl {
         themeToggleBtn->setIcon(
             renderIcon(dark ? IconId::Sun : IconId::Moon, p.text_secondary, 15, 1.6));
 
-        // 左侧目录刷新图标与标题栏重绘
-        refreshCatBtn->setIcon(renderIcon(IconId::Refresh, p.text_secondary, 14, 1.55));
+        // 左侧目录刷新与悬停收起图标
+        refreshCatBtn->setIcon(renderIcon(IconId::Refresh, p.text_secondary, 13, 1.55));
+        if (collapseCatBtn) {
+            collapseCatBtn->setIcon(renderIcon(IconId::SidebarLeft, p.text_muted, 13, 1.55));
+        }
         if (catalogHeaderBar) catalogHeaderBar->update();
 
-        // Welcome 瑞士专著页（零辉光、零营销标语、零图标方块）
+        // Welcome 10px 浮动工作室画布（Direction 2A 极净白瓷/深曜石 + 单色玄墨/陶瓷小 CTA）
         if (welcomeBrandMark) {
-            welcomeBrandMark->setPixmap(renderBrandMark(34, dark));
+            welcomeBrandMark->setPixmap(renderBrandMark(38, dark));
         }
         if (welcomeTitleLabel) {
-            welcomeTitleLabel->setFont(tm.displayFont(28));
+            welcomeTitleLabel->setFont(tm.displayFont(26));
             welcomeTitleLabel->setStyleSheet(
-                QStringLiteral("color:%1; font-size:28px; font-weight:600; background:transparent;")
+                QStringLiteral("color:%1; font-size:26px; font-weight:600; background:transparent;")
                     .arg(p.text_primary.name()));
         }
         if (welcomeSubLabel) {
-            welcomeSubLabel->setFont(tm.uiFont(14, QFont::Normal));
+            welcomeSubLabel->setFont(tm.uiFont(13, QFont::Normal));
             welcomeSubLabel->setStyleSheet(
-                QStringLiteral("color:%1; font-size:14px; font-weight:400; background:transparent;")
+                QStringLiteral("color:%1; font-size:13px; font-weight:400; background:transparent;")
                     .arg(p.text_muted.name()));
         }
-        for (QFrame* rule :
-             {welcomeMastheadRule, welcomeCenterRule, welcomeLedgerHeaderRule, welcomeFooterRule}) {
+        for (QFrame* rule : {welcomeLedgerHeaderRule, welcomeFooterRule}) {
             if (rule) {
                 rule->setStyleSheet(QStringLiteral("background:%1;").arg(p.border_hairline.name()));
             }
         }
         if (welcomeDropIcon) {
-            welcomeDropIcon->setPixmap(renderIconPixmap(IconId::LocalImport, p.text_secondary, 22, 1.45));
+            welcomeDropIcon->setPixmap(renderIconPixmap(IconId::LocalImport, p.text_secondary, 18, 1.55));
+            welcomeDropIcon->setStyleSheet(
+                QStringLiteral("background:%1; border:1px solid %2; border-radius:19px;")
+                    .arg(p.bg_elevated.name(), p.border_hairline.name()));
         }
         if (welcomeDropHint) {
             welcomeDropHint->setFont(tm.uiFont(14, QFont::Medium));
@@ -1873,22 +2230,34 @@ struct MainWindow::Impl {
                     .arg(p.text_muted.name()));
         }
         if (welcomeImportBtn) {
-            welcomeImportBtn->setIcon(renderIcon(IconId::LocalImport, p.primary_fg, 14, 1.65));
+            welcomeImportBtn->setIcon(renderIcon(IconId::Plus, p.primary_fg, 13, 1.8));
             studio::polishWidget(welcomeImportBtn);
+        }
+        if (welcomeOpenWsBtn) {
+            welcomeOpenWsBtn->setIcon(renderIcon(IconId::FolderOpen, p.text_secondary, 13, 1.55));
+            studio::polishWidget(welcomeOpenWsBtn);
+        }
+        if (welcomeFolderBtn) {
+            welcomeFolderBtn->setIcon(renderIcon(IconId::FolderOpen, p.text_secondary, 13, 1.55));
+            studio::polishWidget(welcomeFolderBtn);
+        }
+        if (welcomeSqlBtn) {
+            welcomeSqlBtn->setIcon(renderIcon(IconId::SqlTerminal, p.text_secondary, 13, 1.55));
+            studio::polishWidget(welcomeSqlBtn);
         }
         if (welcomeTablesHeader) {
             welcomeTablesHeader->setFont(tm.captionFont(12, true));
             welcomeTablesHeader->setStyleSheet(
-                QStringLiteral("color:%1; font-size:12px; font-weight:500; background:transparent;")
+                QStringLiteral("color:%1; font-size:12px; font-weight:600; background:transparent;")
                     .arg(p.text_muted.name()));
         }
         if (welcomeQuickDiffBtn) {
             welcomeQuickDiffBtn->setStyleSheet(
                 QStringLiteral(
-                    "QPushButton { background:transparent; color:%1; border:none; padding:0px 4px; "
-                    "font-size:12px; font-weight:500; min-height:0px; }"
-                    "QPushButton:hover { color:%2; }")
-                    .arg(p.text_muted.name(), p.accent.name()));
+                    "QPushButton { background:transparent; color:%1; border:none; border-radius:6px; "
+                    "padding:2px 8px; font-size:12px; font-weight:500; min-height:0px; }"
+                    "QPushButton:hover { background:%2; color:%3; }")
+                    .arg(p.text_secondary.name(), p.bg_hover.name(), p.text_primary.name()));
         }
         if (welcomeFooterLegend) {
             welcomeFooterLegend->setFont(tm.captionFont(12, false));
@@ -1896,11 +2265,11 @@ struct MainWindow::Impl {
                 QStringLiteral("color:%1; font-size:12px; background:transparent;")
                     .arg(p.text_muted.name()));
         }
-        if (welcomeActionsHost) welcomeActionsHost->update();
         if (welcomeDropWell) welcomeDropWell->update();
+        if (welcomeLedgerFade) welcomeLedgerFade->update();
         rebuildWelcomeLedger();
 
-        // 28px 静默状态栏（12px CJK/等宽遥测 + 4 色语义状态点）
+        // 28px 无缝静默底栏（12px CJK/等宽遥测 + 4 色语义状态点）
         statusMetricsLabel->setFont(tm.captionFont(12, false));
         statusMetricsLabel->setStyleSheet(
             QStringLiteral("color:%1; font-size:12px; background:transparent;")
@@ -1949,26 +2318,6 @@ struct MainWindow::Impl {
             ctx.inputColumns = activeColumns;
         }
         return ctx;
-    }
-
-    void triggerBriefProfileAsync(const QString& sql) {
-        if (!engine || sql.trimmed().isEmpty()) return;
-        const uint64_t gen = profileGen.fetch_add(1) + 1;
-        joinProfileWorker();
-
-        const std::string stdSql = studio::toStd(sql);
-        profileWorker = std::thread([this, gen, stdSql]() {
-            auto res = engine->profile_columns_brief(stdSql, 48);
-            QMetaObject::invokeMethod(
-                q,
-                [this, gen, res = std::move(res)]() mutable {
-                    if (profileGen.load() != gen) return;
-                    if (res.has_value() && dataGrid) {
-                        dataGrid->setColumnProfiles(res.value());
-                    }
-                },
-                Qt::QueuedConnection);
-        });
     }
 
     void rebuildCatalogTree() {
@@ -3009,43 +3358,34 @@ MainWindow::MainWindow(IQueryEngine* engine,
     rootLay->setSpacing(0);
 
     // =========================================================================
-    // 1. 44px 建筑级顶栏（bg_chrome + 1px 底细线，3 列严格对称 0.0px 居中锁）
+    // 1. 46px 无缝顶栏（D1 1C：最左上角 BrandMark 24 绝对主权 + 中置 W/2 锁 + 右区布局控件组）
     // =========================================================================
     d_->topBar = new QWidget(root);
     d_->topBar->setObjectName(QStringLiteral("studioTopBar"));
-    d_->topBar->setFixedHeight(44);
+    d_->topBar->setFixedHeight(46);
     auto* topLay = new QHBoxLayout(d_->topBar);
-    topLay->setContentsMargins(12, 0, 12, 0);
+    topLay->setContentsMargins(14, 0, 14, 0);
     topLay->setSpacing(8);
 
-    // 左区 (Ignored, stretch=1)：[SidebarLeft ⌘B] [8] [BrandMark 22] [6] Aurry [6] / [4] [workspacePill maxW=184] [4] [dirtyDot 6×6]
+    // 左区 (Ignored, stretch=1)：100% 纯净最左上角品牌 + 文档面包屑（零侧栏图标抢位！）
     auto* topLeftZone = new QWidget(d_->topBar);
     topLeftZone->setObjectName(QStringLiteral("topBarLeftZone"));
     topLeftZone->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-    topLeftZone->setFixedHeight(44);
+    topLeftZone->setFixedHeight(46);
     topLeftZone->setStyleSheet(QStringLiteral("QWidget#topBarLeftZone { background:transparent; }"));
     auto* leftLay = new QHBoxLayout(topLeftZone);
     leftLay->setContentsMargins(0, 0, 0, 0);
     leftLay->setSpacing(0);
 
-    d_->catalogToggleBtn = new QPushButton(topLeftZone);
-    d_->catalogToggleBtn->setObjectName(QStringLiteral("iconOnlyBtn"));
-    d_->catalogToggleBtn->setCheckable(true);
-    d_->catalogToggleBtn->setChecked(false); // Welcome 自动隐藏目录
-    d_->catalogToggleBtn->setFixedSize(28, 28);
-    d_->catalogToggleBtn->setIconSize(QSize(15, 15));
-    d_->catalogToggleBtn->setToolTip(QStringLiteral("展开 / 收起数据目录 (⌘B)"));
-
     d_->brandIcon = new QLabel(topLeftZone);
-    d_->brandIcon->setFixedSize(22, 22);
+    d_->brandIcon->setFixedSize(24, 24);
     d_->brandIcon->setAlignment(Qt::AlignCenter);
 
     d_->brandTitle = new QLabel(QStringLiteral("Aurry"), topLeftZone);
     d_->brandSlash = new QLabel(QStringLiteral("/"), topLeftZone);
 
-    d_->workspacePillBtn = new QPushButton(QStringLiteral("临时工作区"), topLeftZone);
-    d_->workspacePillBtn->setObjectName(QStringLiteral("workspacePillBtn"));
-    d_->workspacePillBtn->setMaximumWidth(184);
+    d_->workspacePillBtn = new WorkspacePillButton(QStringLiteral("临时工作区"), topLeftZone);
+    d_->workspacePillBtn->setMaximumWidth(196);
     d_->workspacePillBtn->setToolTip(QStringLiteral("工程管理：保存 / 另存为 / 打开 .aurrydb"));
 
     d_->workspaceMenu = new QMenu(d_->workspacePillBtn);
@@ -3058,21 +3398,13 @@ MainWindow::MainWindow(IQueryEngine* engine,
     connect(actOpen, &QAction::triggered, this, [this]() { d_->showOpenWorkspaceFileDialog(); });
     d_->workspacePillBtn->setMenu(d_->workspaceMenu);
 
-    d_->dirtyDot = new QLabel(topLeftZone);
-    d_->dirtyDot->setFixedSize(6, 6);
-    d_->dirtyDot->setStyleSheet(QStringLiteral("background:transparent; border-radius:3px;"));
-
-    leftLay->addWidget(d_->catalogToggleBtn, 0, Qt::AlignVCenter);
-    leftLay->addSpacing(8);
     leftLay->addWidget(d_->brandIcon, 0, Qt::AlignVCenter);
-    leftLay->addSpacing(6);
+    leftLay->addSpacing(8);
     leftLay->addWidget(d_->brandTitle, 0, Qt::AlignVCenter);
-    leftLay->addSpacing(6);
+    leftLay->addSpacing(7);
     leftLay->addWidget(d_->brandSlash, 0, Qt::AlignVCenter);
     leftLay->addSpacing(4);
     leftLay->addWidget(d_->workspacePillBtn, 0, Qt::AlignVCenter);
-    leftLay->addSpacing(4);
-    leftLay->addWidget(d_->dirtyDot, 0, Qt::AlignVCenter);
     leftLay->addStretch(1);
 
     // 中区 (Fixed, stretch=0)：AurrySegmentedControl (30px: 数据分析 | SQL 工作台 | 表对比)，数学锁死 W/2 ± 0.5px
@@ -3085,11 +3417,11 @@ MainWindow::MainWindow(IQueryEngine* engine,
     });
     d_->viewModeSeg->setCurrentIndex(0, false);
 
-    // 右区 (Ignored, stretch=1)：[stretch] [⌘K min144..max196] [8] [+ 导入] [6] [1×16] [6] [☾] [4] [SidebarRight 常驻镜像]
+    // 右区 (Ignored, stretch=1)：[stretch] [⌘K] [+ 导入(玄墨/陶瓷)] | [☾/☀] [◧ ⌘B] ([◨ ⌘\] 仅分析态显形，零僵尸灰图标且 0px 零跳动！)
     auto* topRightZone = new QWidget(d_->topBar);
     topRightZone->setObjectName(QStringLiteral("topBarRightZone"));
     topRightZone->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-    topRightZone->setFixedHeight(44);
+    topRightZone->setFixedHeight(46);
     topRightZone->setStyleSheet(QStringLiteral("QWidget#topBarRightZone { background:transparent; }"));
     auto* rightLay = new QHBoxLayout(topRightZone);
     rightLay->setContentsMargins(0, 0, 0, 0);
@@ -3127,13 +3459,21 @@ MainWindow::MainWindow(IQueryEngine* engine,
     d_->importBtn->setToolTip(QStringLiteral("导入本地数据文件或文件夹 (⌘I)"));
 
     d_->topRightSep = new QFrame(topRightZone);
-    d_->topRightSep->setFixedSize(1, 16);
+    d_->topRightSep->setFixedSize(1, 14);
 
     d_->themeToggleBtn = new QPushButton(topRightZone);
     d_->themeToggleBtn->setObjectName(QStringLiteral("iconOnlyBtn"));
     d_->themeToggleBtn->setFixedSize(28, 28);
     d_->themeToggleBtn->setIconSize(QSize(15, 15));
-    d_->themeToggleBtn->setToolTip(QStringLiteral("切换宣纸浅色 / 玄岩深色外观 (⌘⇧D)"));
+    d_->themeToggleBtn->setToolTip(QStringLiteral("切换浅色 (Alabaster) / 深色 (Obsidian) 外观 (⌘⇧D)"));
+
+    d_->catalogToggleBtn = new QPushButton(topRightZone);
+    d_->catalogToggleBtn->setObjectName(QStringLiteral("iconOnlyBtn"));
+    d_->catalogToggleBtn->setCheckable(true);
+    d_->catalogToggleBtn->setChecked(false); // Welcome 自动隐藏目录
+    d_->catalogToggleBtn->setFixedSize(28, 28);
+    d_->catalogToggleBtn->setIconSize(QSize(15, 15));
+    d_->catalogToggleBtn->setToolTip(QStringLiteral("展开 / 收起左侧数据目录 (⌘B)"));
 
     d_->inspectorToggleBtn = new QPushButton(topRightZone);
     d_->inspectorToggleBtn->setObjectName(QStringLiteral("iconOnlyBtn"));
@@ -3141,17 +3481,24 @@ MainWindow::MainWindow(IQueryEngine* engine,
     d_->inspectorToggleBtn->setChecked(false); // Focus Mode 默认折叠右侧检查器
     d_->inspectorToggleBtn->setFixedSize(28, 28);
     d_->inspectorToggleBtn->setIconSize(QSize(15, 15));
-    d_->inspectorToggleBtn->setToolTip(QStringLiteral("右侧检查器（打开分析工作表后可用）"));
+    d_->inspectorToggleBtn->setToolTip(QStringLiteral("展开 / 收起右侧检查器 (⌘\\)"));
+    {
+        QSizePolicy sp = d_->inspectorToggleBtn->sizePolicy();
+        sp.setRetainSizeWhenHidden(true); // 隐藏时 0px 零跳动，同时彻底消灭灰置僵尸图标
+        d_->inspectorToggleBtn->setSizePolicy(sp);
+    }
 
     rightLay->addStretch(1);
     rightLay->addWidget(d_->cmdPaletteBtn, 0, Qt::AlignVCenter);
     rightLay->addSpacing(8);
     rightLay->addWidget(d_->importBtn, 0, Qt::AlignVCenter);
-    rightLay->addSpacing(6);
+    rightLay->addSpacing(8);
     rightLay->addWidget(d_->topRightSep, 0, Qt::AlignVCenter);
     rightLay->addSpacing(6);
     rightLay->addWidget(d_->themeToggleBtn, 0, Qt::AlignVCenter);
-    rightLay->addSpacing(4);
+    rightLay->addSpacing(2);
+    rightLay->addWidget(d_->catalogToggleBtn, 0, Qt::AlignVCenter);
+    rightLay->addSpacing(2);
     rightLay->addWidget(d_->inspectorToggleBtn, 0, Qt::AlignVCenter);
 
     topLay->addWidget(topLeftZone, 1);
@@ -3160,7 +3507,7 @@ MainWindow::MainWindow(IQueryEngine* engine,
     rootLay->addWidget(d_->topBar);
 
     // =========================================================================
-    // 2. 主内容区（232px 零噪音左目录 + 6px ChromeGutter 磁性通道 + 中央主视图栈）
+    // 2. 主内容区（232px 无缝极简左目录 + 6px ChromeGutter 磁性通道 + 中央 10px 浮动 Folio 视图栈）
     // =========================================================================
     d_->bodySplitter = new AurryHairlineSplitter(
         Qt::Horizontal, AurryHairlineSplitter::SeamStyle::ChromeGutter, root);
@@ -3170,15 +3517,15 @@ MainWindow::MainWindow(IQueryEngine* engine,
     d_->catalogPanel->setMinimumWidth(204);
     d_->catalogPanel->setMaximumWidth(310);
     auto* catLay = new QVBoxLayout(d_->catalogPanel);
-    // 7px 顶内边距对齐 Folio 内缘 y=51，40px 目录头底细线精确落于 y=90.5（Datum H1！）
-    catLay->setContentsMargins(0, 7, 0, 6);
+    // 5px 顶内边距对齐 46+4+1=51px Folio 内缘，40px 目录头底缘锁死 y=91px（Datum H1！）
+    catLay->setContentsMargins(0, 5, 0, 4);
     catLay->setSpacing(0);
 
-    // 目录标题头 (40px，底细线严格锁死 Datum H1 = 90.5px)
+    // 目录标题头 (40px 无硬底线，右上角悬停显现轻量收起键)
     d_->catalogHeaderBar = new CatalogHeaderBar(d_->catalogPanel);
     auto* catHdr = new QHBoxLayout(d_->catalogHeaderBar);
-    catHdr->setContentsMargins(14, 0, 8, 0);
-    catHdr->setSpacing(4);
+    catHdr->setContentsMargins(14, 0, 6, 0);
+    catHdr->setSpacing(2);
     auto* catTitle = new QLabel(QStringLiteral("数据目录"), d_->catalogHeaderBar);
     catTitle->setFont(tm.captionFont(12, true));
     catTitle->setProperty("secondary", true);
@@ -3189,9 +3536,17 @@ MainWindow::MainWindow(IQueryEngine* engine,
     d_->refreshCatBtn->setIconSize(QSize(13, 13));
     d_->refreshCatBtn->setToolTip(QStringLiteral("刷新数据目录"));
 
+    d_->collapseCatBtn = new QPushButton(d_->catalogHeaderBar);
+    d_->collapseCatBtn->setObjectName(QStringLiteral("iconOnlyBtn"));
+    d_->collapseCatBtn->setFixedSize(24, 24);
+    d_->collapseCatBtn->setIconSize(QSize(13, 13));
+    d_->collapseCatBtn->setToolTip(QStringLiteral("收起数据目录 (⌘B)"));
+    d_->catalogHeaderBar->setHoverCollapseButton(d_->collapseCatBtn);
+
     catHdr->addWidget(catTitle);
     catHdr->addStretch(1);
     catHdr->addWidget(d_->refreshCatBtn);
+    catHdr->addWidget(d_->collapseCatBtn);
     catLay->addWidget(d_->catalogHeaderBar);
 
     // 自动显现内联搜索框（34px 锁死 Datum H2 = 125px，仅在目录总项数 > 8 时显示）
@@ -3235,152 +3590,117 @@ MainWindow::MainWindow(IQueryEngine* engine,
     d_->analysisStack = new QStackedWidget(d_->mainStack);
 
     // =========================================================================
-    // 0.0 瑞士专著欢迎页（860px 非对称双栏 · iA Writer × Things 3 × 瑞士书籍封面）
-    //     ZERO 径向辉光 · ZERO 营销标语 · ZERO 3能力胶囊 · ZERO 2×2 Bento 卡片！
+    // 0.0 现代浮动工作室欢迎页（D4：包裹于 10px 同心浮动 Folio，零巨型蓝砖、零重复蓝链、整数 6 行+底部淡出零腰斩）
     // =========================================================================
-    d_->welcomeCanvas = new QWidget(d_->analysisStack);
+    d_->welcomeCanvas = new QWidget();
     d_->welcomeCanvas->setObjectName(QStringLiteral("welcomeCanvas"));
     auto* wLay = new QVBoxLayout(d_->welcomeCanvas);
-    wLay->setContentsMargins(48, 32, 48, 28);
-    wLay->addStretch(3);
+    wLay->setContentsMargins(48, 28, 48, 24);
+    wLay->addStretch(2);
 
     auto* monograph = new QWidget(d_->welcomeCanvas);
     monograph->setObjectName(QStringLiteral("welcomeMonograph"));
-    monograph->setFixedWidth(860);
+    monograph->setFixedWidth(880);
     monograph->setStyleSheet(QStringLiteral("QWidget#welcomeMonograph { background:transparent; }"));
     auto* monoCol = new QVBoxLayout(monograph);
     monoCol->setContentsMargins(0, 0, 0, 0);
     monoCol->setSpacing(0);
 
-    // 1) 左对齐专著页眉：34px 单色品牌徽标 + Aurry (28px SemiBold) + 本地关系数据工作室 (14px muted)
+    // 1) 现代精工页眉：38px BrandMark + Aurry + 副标题 | 右侧紧凑玄墨主 CTA + 打开工程
     auto* mastheadRow = new QHBoxLayout();
     mastheadRow->setContentsMargins(0, 0, 0, 0);
     mastheadRow->setSpacing(14);
 
     d_->welcomeBrandMark = new QLabel(monograph);
-    d_->welcomeBrandMark->setFixedSize(36, 36);
+    d_->welcomeBrandMark->setFixedSize(38, 38);
     d_->welcomeBrandMark->setAlignment(Qt::AlignCenter);
 
     auto* mastheadText = new QVBoxLayout();
     mastheadText->setContentsMargins(0, 0, 0, 0);
-    mastheadText->setSpacing(4);
+    mastheadText->setSpacing(3);
 
     d_->welcomeTitleLabel = new QLabel(QStringLiteral("Aurry"), monograph);
-    d_->welcomeTitleLabel->setFont(tm.displayFont(28));
-    d_->welcomeTitleLabel->setMinimumHeight(34);
+    d_->welcomeTitleLabel->setFont(tm.displayFont(26));
+    d_->welcomeTitleLabel->setMinimumHeight(32);
 
-    d_->welcomeSubLabel = new QLabel(QStringLiteral("本地关系数据工作室"), monograph);
-    d_->welcomeSubLabel->setFont(tm.uiFont(14, QFont::Normal));
+    d_->welcomeSubLabel = new QLabel(QStringLiteral("本地离线关系数据工作室 · DuckDB 2.0"), monograph);
+    d_->welcomeSubLabel->setFont(tm.uiFont(13, QFont::Normal));
 
     mastheadText->addWidget(d_->welcomeTitleLabel);
     mastheadText->addWidget(d_->welcomeSubLabel);
 
+    d_->welcomeOpenWsBtn = new QPushButton(QStringLiteral("打开工程  ⌘O"), monograph);
+    d_->welcomeOpenWsBtn->setFixedHeight(32);
+    d_->welcomeOpenWsBtn->setFont(tm.uiFont(13, QFont::Medium));
+    d_->welcomeOpenWsBtn->setIconSize(QSize(13, 13));
+    studio::applyButtonVariant(d_->welcomeOpenWsBtn, "outline");
+    d_->welcomeOpenWsBtn->setCursor(Qt::PointingHandCursor);
+
+    d_->welcomeImportBtn = new QPushButton(QStringLiteral("导入本地数据  ⌘I"), monograph);
+    d_->welcomeImportBtn->setFixedHeight(32);
+    d_->welcomeImportBtn->setFont(tm.uiFont(13, QFont::DemiBold));
+    d_->welcomeImportBtn->setIconSize(QSize(13, 13));
+    studio::applyButtonVariant(d_->welcomeImportBtn, "primary");
+    d_->welcomeImportBtn->setCursor(Qt::PointingHandCursor);
+
     mastheadRow->addWidget(d_->welcomeBrandMark, 0, Qt::AlignVCenter);
     mastheadRow->addLayout(mastheadText, 1);
+    mastheadRow->addWidget(d_->welcomeOpenWsBtn, 0, Qt::AlignVCenter);
+    mastheadRow->addSpacing(4);
+    mastheadRow->addWidget(d_->welcomeImportBtn, 0, Qt::AlignVCenter);
     monoCol->addLayout(mastheadRow);
-    monoCol->addSpacing(22);
+    monoCol->addSpacing(20);
 
-    d_->welcomeMastheadRule = new QFrame(monograph);
-    d_->welcomeMastheadRule->setFixedHeight(1);
-    monoCol->addWidget(d_->welcomeMastheadRule);
-    monoCol->addSpacing(26);
+    // 2) 全宽 108px 静默现代水平拖放区（仅拖拽悬停显虚线，右侧内置轻量快捷入口）
+    d_->welcomeDropWell = new PaperDropFolio([this]() { openImportWizard(); }, monograph);
+    auto* dzLay = new QHBoxLayout(d_->welcomeDropWell);
+    dzLay->setContentsMargins(22, 18, 20, 18);
+    dzLay->setSpacing(16);
 
-    // 2) 2-Column 瑞士非对称双栏（左 46% / 1px 垂直细线 / 右 54%）
-    auto* splitRow = new QHBoxLayout();
-    splitRow->setContentsMargins(0, 0, 0, 0);
-    splitRow->setSpacing(0);
-
-    // 左栏 (46% ≈ 396px，右侧留 28px 呼吸边距；作用域严格限定为 QWidget#welcomeLeftCol，绝不级联覆盖子按钮！)
-    auto* leftColW = new QWidget(monograph);
-    leftColW->setObjectName(QStringLiteral("welcomeLeftCol"));
-    leftColW->setFixedWidth(396);
-    leftColW->setStyleSheet(QStringLiteral("QWidget#welcomeLeftCol { background:transparent; }"));
-    auto* leftCol = new QVBoxLayout(leftColW);
-    leftCol->setContentsMargins(0, 0, 28, 0);
-    leftCol->setSpacing(0);
-
-    d_->welcomeDropWell = new PaperDropFolio([this]() { openImportWizard(); }, leftColW);
-    auto* dzLay = new QVBoxLayout(d_->welcomeDropWell);
-    dzLay->setContentsMargins(20, 22, 20, 22);
-    dzLay->setSpacing(8);
-    dzLay->setAlignment(Qt::AlignCenter);
-
-    // 裸 LocalImport 矢量图标（零圆形/方形着色底框！）
     d_->welcomeDropIcon = new QLabel(d_->welcomeDropWell);
-    d_->welcomeDropIcon->setFixedSize(24, 24);
+    d_->welcomeDropIcon->setFixedSize(38, 38);
     d_->welcomeDropIcon->setAlignment(Qt::AlignCenter);
-    d_->welcomeDropIcon->setStyleSheet(QStringLiteral("background:transparent;"));
 
-    d_->welcomeDropHint = new QLabel(QStringLiteral("拖放数据文件或文件夹至此"), d_->welcomeDropWell);
-    d_->welcomeDropHint->setAlignment(Qt::AlignCenter);
+    auto* dzTextCol = new QVBoxLayout();
+    dzTextCol->setContentsMargins(0, 0, 0, 0);
+    dzTextCol->setSpacing(4);
 
+    d_->welcomeDropHint = new QLabel(QStringLiteral("拖放数据文件或文件夹至此，立即离线探索"), d_->welcomeDropWell);
     d_->welcomeFormatsLabel = new QLabel(
-        QStringLiteral("CSV · Excel · Parquet · JSON · SQLite · DuckDB"), d_->welcomeDropWell);
-    d_->welcomeFormatsLabel->setAlignment(Qt::AlignCenter);
+        QStringLiteral("支持 CSV · Excel · Parquet · JSON · SQLite · DuckDB  ·  或按 ⌘V 粘贴剪贴板表格"),
+        d_->welcomeDropWell);
+    dzTextCol->addStretch(1);
+    dzTextCol->addWidget(d_->welcomeDropHint);
+    dzTextCol->addWidget(d_->welcomeFormatsLabel);
+    dzTextCol->addStretch(1);
 
-    dzLay->addWidget(d_->welcomeDropIcon, 0, Qt::AlignHCenter);
-    dzLay->addWidget(d_->welcomeDropHint);
-    dzLay->addWidget(d_->welcomeFormatsLabel);
+    d_->welcomeFolderBtn = new QPushButton(QStringLiteral("合并文件夹"), d_->welcomeDropWell);
+    d_->welcomeFolderBtn->setFixedHeight(28);
+    d_->welcomeFolderBtn->setIconSize(QSize(13, 13));
+    studio::applyButtonVariant(d_->welcomeFolderBtn, "outline");
+    d_->welcomeFolderBtn->setCursor(Qt::PointingHandCursor);
 
-    d_->welcomeImportBtn = new QPushButton(QStringLiteral("导入本地数据  ⌘I"), leftColW);
-    d_->welcomeImportBtn->setFixedHeight(36);
-    d_->welcomeImportBtn->setFont(tm.uiFont(13, QFont::DemiBold));
-    d_->welcomeImportBtn->setIconSize(QSize(14, 14));
-    studio::applyButtonVariant(d_->welcomeImportBtn, "primary");
+    d_->welcomeSqlBtn = new QPushButton(QStringLiteral("SQL 工作台"), d_->welcomeDropWell);
+    d_->welcomeSqlBtn->setFixedHeight(28);
+    d_->welcomeSqlBtn->setIconSize(QSize(13, 13));
+    studio::applyButtonVariant(d_->welcomeSqlBtn, "ghost");
+    d_->welcomeSqlBtn->setCursor(Qt::PointingHandCursor);
 
-    // 3 行静默无边框细线分隔动作行
-    d_->welcomeActionsHost = new QWidget(leftColW);
-    d_->welcomeActionsHost->setObjectName(QStringLiteral("welcomeActionsHost"));
-    d_->welcomeActionsHost->setStyleSheet(QStringLiteral("QWidget#welcomeActionsHost { background:transparent; }"));
-    auto* actRowsLay = new QVBoxLayout(d_->welcomeActionsHost);
-    actRowsLay->setContentsMargins(0, 0, 0, 0);
-    actRowsLay->setSpacing(0);
+    dzLay->addWidget(d_->welcomeDropIcon, 0, Qt::AlignVCenter);
+    dzLay->addLayout(dzTextCol, 1);
+    dzLay->addWidget(d_->welcomeFolderBtn, 0, Qt::AlignVCenter);
+    dzLay->addWidget(d_->welcomeSqlBtn, 0, Qt::AlignVCenter);
 
-    auto* rowFolder = new SwissActionRow(
-        IconId::FolderOpen, QStringLiteral("批量合并文件夹"), QStringLiteral("多文件纵向合并"),
-        false, true,
-        [this]() {
-            QString dir = QFileDialog::getExistingDirectory(
-                this, QStringLiteral("选择要批量合并的文件夹"), QDir::homePath());
-            if (!dir.isEmpty()) openImportWizard(dir);
-        },
-        d_->welcomeActionsHost);
-    auto* rowOpen = new SwissActionRow(
-        IconId::Database, QStringLiteral("打开工程 (.aurrydb)"), QStringLiteral("⌘O"),
-        true, true, [this]() { d_->showOpenWorkspaceFileDialog(); }, d_->welcomeActionsHost);
-    auto* rowSql = new SwissActionRow(
-        IconId::SqlTerminal, QStringLiteral("SQL 工作台"), QStringLiteral("⌘2"),
-        true, false, [this]() { switchViewMode(1); }, d_->welcomeActionsHost);
+    monoCol->addWidget(d_->welcomeDropWell);
+    monoCol->addSpacing(24);
 
-    actRowsLay->addWidget(rowFolder);
-    actRowsLay->addWidget(rowOpen);
-    actRowsLay->addWidget(rowSql);
-
-    leftCol->addWidget(d_->welcomeDropWell);
-    leftCol->addSpacing(12);
-    leftCol->addWidget(d_->welcomeImportBtn);
-    leftCol->addSpacing(14);
-    leftCol->addWidget(d_->welcomeActionsHost);
-    leftCol->addStretch(1);
-
-    // 居中单根 1px 瑞士垂直细线
-    d_->welcomeCenterRule = new QFrame(monograph);
-    d_->welcomeCenterRule->setFixedWidth(1);
-
-    // 右栏 (54% ≈ 463px，左侧留 28px 呼吸边距)：编辑部数据表名录
-    auto* rightColW = new QWidget(monograph);
-    rightColW->setObjectName(QStringLiteral("welcomeRightCol"));
-    rightColW->setStyleSheet(QStringLiteral("QWidget#welcomeRightCol { background:transparent; }"));
-    auto* rightCol = new QVBoxLayout(rightColW);
-    rightCol->setContentsMargins(28, 0, 0, 0);
-    rightCol->setSpacing(0);
-
+    // 3) 整行无腰斩工作区数据表名录（6 × 48px = 288px 整数视口 + 底部 22px 纸面淡出遮罩）
     auto* ledgerHdrRow = new QHBoxLayout();
     ledgerHdrRow->setContentsMargins(2, 0, 2, 8);
     ledgerHdrRow->setSpacing(8);
 
-    d_->welcomeTablesHeader = new QLabel(QStringLiteral("工作区数据表 · 0"), rightColW);
-    d_->welcomeQuickDiffBtn = new QPushButton(QStringLiteral("表对比 →"), rightColW);
+    d_->welcomeTablesHeader = new QLabel(QStringLiteral("工作区数据表 · 0"), monograph);
+    d_->welcomeQuickDiffBtn = new QPushButton(QStringLiteral("表对比 →"), monograph);
     d_->welcomeQuickDiffBtn->setCursor(Qt::PointingHandCursor);
     d_->welcomeQuickDiffBtn->setVisible(false);
     connect(d_->welcomeQuickDiffBtn, &QPushButton::clicked, this, [this]() { switchViewMode(2); });
@@ -3388,38 +3708,34 @@ MainWindow::MainWindow(IQueryEngine* engine,
     ledgerHdrRow->addWidget(d_->welcomeTablesHeader);
     ledgerHdrRow->addStretch(1);
     ledgerHdrRow->addWidget(d_->welcomeQuickDiffBtn);
-    rightCol->addLayout(ledgerHdrRow);
+    monoCol->addLayout(ledgerHdrRow);
 
-    d_->welcomeLedgerHeaderRule = new QFrame(rightColW);
+    d_->welcomeLedgerHeaderRule = new QFrame(monograph);
     d_->welcomeLedgerHeaderRule->setFixedHeight(1);
-    rightCol->addWidget(d_->welcomeLedgerHeaderRule);
+    monoCol->addWidget(d_->welcomeLedgerHeaderRule);
 
-    auto* ledgerScroll = new QScrollArea(rightColW);
-    ledgerScroll->setWidgetResizable(true);
-    ledgerScroll->setFrameShape(QFrame::NoFrame);
-    ledgerScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    ledgerScroll->setMinimumHeight(310);
-    ledgerScroll->setMaximumHeight(350);
-    ledgerScroll->setStyleSheet(QStringLiteral("QScrollArea { background:transparent; border:none; }"));
+    d_->welcomeLedgerScroll = new QScrollArea(monograph);
+    d_->welcomeLedgerScroll->setWidgetResizable(true);
+    d_->welcomeLedgerScroll->setFrameShape(QFrame::NoFrame);
+    d_->welcomeLedgerScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    // 严格 6 行整数高度 (6 * 48 = 288px) + 顶部 2px 余量，配合底部 22px 渐隐遮罩杜绝腰斩！
+    d_->welcomeLedgerScroll->setFixedHeight(290);
+    d_->welcomeLedgerScroll->setStyleSheet(QStringLiteral("QScrollArea { background:transparent; border:none; }"));
 
-    d_->welcomeLedgerHost = new QWidget(ledgerScroll);
+    d_->welcomeLedgerHost = new QWidget(d_->welcomeLedgerScroll);
     d_->welcomeLedgerHost->setObjectName(QStringLiteral("welcomeLedgerHost"));
     d_->welcomeLedgerHost->setStyleSheet(
         QStringLiteral("QWidget#welcomeLedgerHost { background:transparent; }"));
     d_->welcomeLedgerLayout = new QVBoxLayout(d_->welcomeLedgerHost);
-    d_->welcomeLedgerLayout->setContentsMargins(0, 2, 0, 2);
+    d_->welcomeLedgerLayout->setContentsMargins(0, 2, 0, 8);
     d_->welcomeLedgerLayout->setSpacing(0);
     d_->welcomeLedgerLayout->addStretch(1);
-    ledgerScroll->setWidget(d_->welcomeLedgerHost);
-    rightCol->addWidget(ledgerScroll, 1);
+    d_->welcomeLedgerScroll->setWidget(d_->welcomeLedgerHost);
+    d_->welcomeLedgerFade = new WelcomeLedgerFadeOverlay(d_->welcomeLedgerScroll);
+    monoCol->addWidget(d_->welcomeLedgerScroll);
+    monoCol->addSpacing(20);
 
-    splitRow->addWidget(leftColW, 0);
-    splitRow->addWidget(d_->welcomeCenterRule, 0);
-    splitRow->addWidget(rightColW, 1);
-    monoCol->addLayout(splitRow);
-    monoCol->addSpacing(26);
-
-    // 3) 静默纯排版页脚（仅快捷键图例；零厚重键帽方块，引擎状态归属全局底栏绝不重复）
+    // 4) 静默纯排版页脚（零重复引擎状态）
     d_->welcomeFooterRule = new QFrame(monograph);
     d_->welcomeFooterRule->setFixedHeight(1);
     monoCol->addWidget(d_->welcomeFooterRule);
@@ -3430,16 +3746,17 @@ MainWindow::MainWindow(IQueryEngine* engine,
     footerRow->setSpacing(12);
 
     d_->welcomeFooterLegend = new QLabel(
-        QStringLiteral("⌘K 命令  ·  ⌘I 导入  ·  ⌘E 导出  ·  ⌘⇧D 外观"), monograph);
+        QStringLiteral("⌘K 命令面板  ·  ⌘I 导入数据  ·  ⌘V 粘贴建表  ·  ⌘E 导出  ·  ⌘⇧D 外观"), monograph);
 
     footerRow->addWidget(d_->welcomeFooterLegend);
     footerRow->addStretch(1);
     monoCol->addLayout(footerRow);
 
     wLay->addWidget(monograph, 0, Qt::AlignHCenter);
-    wLay->addStretch(4);
+    wLay->addStretch(3);
 
-    d_->analysisStack->addWidget(d_->welcomeCanvas);
+    d_->welcomeFolio = wrapInArchitecturalFolio(d_->welcomeCanvas, d_->analysisStack);
+    d_->analysisStack->addWidget(d_->welcomeFolio.outer);
 
     // =========================================================================
     // 0.1 活跃工作表页：统一 6px AurryWorkspaceCard 整体承载 sheetSplitter[centerInner | rightPaneStack]
@@ -3545,6 +3862,23 @@ MainWindow::MainWindow(IQueryEngine* engine,
     d_->statusMetricsLabel->setObjectName(QStringLiteral("statusMetricsLabel"));
     d_->statusMetricsLabel->setFont(tm.captionFont(12, false));
 
+    // D12: 仅悬停状态圆点/遥测文字时实时展示 duckdb_memory() 内存占用，常态底栏保持绝对清净
+    auto* memTooltipFilter = new StatusTelemetryTooltipFilter(engine, d_->statusBarWidget);
+    d_->statusLiveDot->installEventFilter(memTooltipFilter);
+    d_->statusMetricsLabel->installEventFilter(memTooltipFilter);
+
+    // 初始化 LivePreviewController 作用域与防抖定时器 + D12 进度轮询定时器（空闲 0 唤醒）
+    d_->livePreviewScope = std::make_unique<UiChannelScope>(this, engine, "main_live_preview");
+    d_->livePreviewTimer = new QTimer(this);
+    d_->livePreviewTimer->setSingleShot(true);
+    connect(d_->livePreviewTimer, &QTimer::timeout, this,
+            [this]() { d_->triggerDebouncedLivePreview(); });
+
+    d_->progressPollTimer = new QTimer(this);
+    d_->progressPollTimer->setSingleShot(false);
+    connect(d_->progressPollTimer, &QTimer::timeout, this,
+            [this]() { d_->pollActiveQueryProgress(); });
+
     d_->cancelQueryBtn = new QPushButton(QStringLiteral("停止 (Esc)"), d_->statusBarWidget);
     d_->cancelQueryBtn->setIconSize(QSize(10, 10));
     studio::applyButtonVariant(d_->cancelQueryBtn, "danger");
@@ -3614,8 +3948,18 @@ MainWindow::MainWindow(IQueryEngine* engine,
             &MainWindow::setThousandSeparatorEnabled);
 
     connect(d_->welcomeImportBtn, &QPushButton::clicked, this, [this]() { openImportWizard(); });
+    connect(d_->welcomeOpenWsBtn, &QPushButton::clicked, this,
+            [this]() { d_->showOpenWorkspaceFileDialog(); });
+    connect(d_->welcomeFolderBtn, &QPushButton::clicked, this, [this]() {
+        QString dir = QFileDialog::getExistingDirectory(
+            this, QStringLiteral("选择要批量合并的文件夹"), QDir::homePath());
+        if (!dir.isEmpty()) openImportWizard(dir);
+    });
+    connect(d_->welcomeSqlBtn, &QPushButton::clicked, this, [this]() { switchViewMode(1); });
 
     connect(d_->refreshCatBtn, &QPushButton::clicked, this, &MainWindow::refreshCatalog);
+    connect(d_->collapseCatBtn, &QPushButton::clicked, this,
+            [this]() { setCatalogVisible(false); });
     connect(d_->catalogFilterEdit, &QLineEdit::textChanged, this,
             [this](const QString&) { d_->rebuildCatalogTree(); });
     connect(d_->catalogTree, &QTreeWidget::customContextMenuRequested, this,
@@ -3775,12 +4119,55 @@ MainWindow::MainWindow(IQueryEngine* engine,
         d_->branchActiveSheet(cutoff);
     });
 
-    // DataGridView 全部信号（列画像自动展开右侧检查器 Tab 2，长文本/JSON 路由至 rightPaneStack[2]！）
+    // DataGridView 全部信号（单一归属 2 阶段流式画像 + D12 确定性进度 + LivePreview 实时增减读数）
     connect(d_->dataGrid, &DataGridView::queryStarted, this, [this]() {
         d_->setModeStatus(0, Impl::StatusTone::Running, QStringLiteral("查询执行中…"), true);
+        d_->startProgressTracking(0);
     });
     connect(d_->dataGrid, &DataGridView::queryFinished, this,
             [this](int64_t totalRows, int colCount, double elapsedMs) {
+                d_->stopProgressTracking(0);
+                // 若正在非模态抽屉实时预览，仅更新抽屉精确行/列增减读数（240 → 184 行），不污染已提交列清单与底栏态
+                if (d_->drawerOpen && d_->drawerPreviewSessionActive && d_->stepDrawerHost) {
+                    d_->drawerPreviewMatchesDraft = !d_->drawerPreviewSql.isEmpty();
+                    QString deltaText;
+                    if (d_->drawerBaseRows >= 0 && totalRows >= 0 &&
+                        d_->drawerBaseRows != totalRows) {
+                        const double pct =
+                            d_->drawerBaseRows > 0
+                                ? (static_cast<double>(totalRows - d_->drawerBaseRows) * 100.0 /
+                                   static_cast<double>(d_->drawerBaseRows))
+                                : 0.0;
+                        deltaText =
+                            QStringLiteral("实时预览 · %1 → %2 行 (%3%4%) · %5 ms")
+                                .arg(studio::formatGroupedInt(d_->drawerBaseRows,
+                                                              d_->state.thousand_sep_enabled),
+                                     studio::formatGroupedInt(totalRows,
+                                                              d_->state.thousand_sep_enabled),
+                                     pct >= 0.0 ? QStringLiteral("+") : QString(),
+                                     QString::number(pct, 'f', 1),
+                                     QString::number(elapsedMs, 'f', 1));
+                    } else if (d_->drawerBaseCols > 0 && colCount > 0 &&
+                               d_->drawerBaseCols != colCount) {
+                        deltaText = QStringLiteral("实时预览 · %1 → %2 列 · %3 ms")
+                                        .arg(d_->drawerBaseCols)
+                                        .arg(colCount)
+                                        .arg(elapsedMs, 0, 'f', 1);
+                    } else if (totalRows >= 0) {
+                        deltaText =
+                            QStringLiteral("实时预览 · %1 行 · %2 列 · %3 ms")
+                                .arg(studio::formatGroupedInt(totalRows,
+                                                              d_->state.thousand_sep_enabled))
+                                .arg(colCount)
+                                .arg(elapsedMs, 0, 'f', 1);
+                    }
+                    if (!deltaText.isEmpty()) {
+                        d_->stepDrawerHost->setLivePreviewStatusText(deltaText);
+                        d_->setModeStatus(0, Impl::StatusTone::Ready, deltaText, false);
+                    }
+                    return;
+                }
+
                 QString rowTxt = (totalRows >= 0)
                                      ? QStringLiteral("%1 行").arg(studio::formatGroupedInt(
                                            totalRows, d_->state.thousand_sep_enabled))
@@ -3792,28 +4179,32 @@ MainWindow::MainWindow(IQueryEngine* engine,
                 const Impl::StatusTone tone =
                     (d_->inDrillThrough || isTimeTravel) ? Impl::StatusTone::Warning
                                                          : Impl::StatusTone::Ready;
+                const QString spillSuffix = d_->formatSpillSuffixIfAny();
 
                 if (isTimeTravel) {
                     const QString stepDesc =
                         (cutoff < 0) ? QStringLiteral("原始表")
                                      : QStringLiteral("第 %1 步").arg(cutoff + 1);
                     d_->lastQueryTelemetryText =
-                        QStringLiteral("时间旅行预览 · %1 · %2 · %3 列 · %4 ms")
+                        QStringLiteral("时间旅行预览 · %1 · %2 · %3 列 · %4 ms%5")
                             .arg(stepDesc, rowTxt)
                             .arg(colCount)
-                            .arg(elapsedMs, 0, 'f', 1);
+                            .arg(elapsedMs, 0, 'f', 1)
+                            .arg(spillSuffix);
                 } else if (d_->inDrillThrough) {
                     d_->lastQueryTelemetryText =
-                        QStringLiteral("明细穿透 · %1 · %2 列 · %3 ms")
+                        QStringLiteral("明细穿透 · %1 · %2 列 · %3 ms%4")
                             .arg(rowTxt)
                             .arg(colCount)
-                            .arg(elapsedMs, 0, 'f', 1);
+                            .arg(elapsedMs, 0, 'f', 1)
+                            .arg(spillSuffix);
                 } else {
                     d_->lastQueryTelemetryText =
-                        QStringLiteral("%1 · %2 列 · %3 ms")
+                        QStringLiteral("%1 · %2 列 · %3 ms%4")
                             .arg(rowTxt)
                             .arg(colCount)
-                            .arg(elapsedMs, 0, 'f', 1);
+                            .arg(elapsedMs, 0, 'f', 1)
+                            .arg(spillSuffix);
                 }
                 d_->setModeStatus(0, tone, d_->lastQueryTelemetryText, false);
 
@@ -3821,14 +4212,15 @@ MainWindow::MainWindow(IQueryEngine* engine,
                 d_->pipelinePanel->setAvailableColumns(d_->activeColumns);
                 // D2-a (P0)：在 queryFinished 同步列头排序指示，保证二次点击列头稳定翻转 ASC → DESC
                 d_->syncGridSortIndicator(s, cutoff);
-                d_->triggerBriefProfileAsync(d_->activeCompiledSql);
-                // D2-b (P0)：唯一单次原子图表刷新（彻底消除 5× 冗余查询闪烁）
-                if (s && s->view_state.show_chart) {
+                // D9：彻底删除 MainWindow::profileWorker，由 DataGridView 独占 2 阶段流式画像，零重复风暴！
+                // D2-b (P0)：唯一单次原子图表刷新（抽屉草稿预览期间跳过重复图表刷新）
+                if (s && s->view_state.show_chart && !d_->drawerPreviewSessionActive) {
                     d_->chartWidget->setSourceAndSpec(
                         d_->activeCompiledSql, d_->activeColumns, s->view_state.chart);
                 }
             });
     connect(d_->dataGrid, &DataGridView::queryFailed, this, [this](const QString& err) {
+        d_->stopProgressTracking(0);
         d_->setModeStatus(0, Impl::StatusTone::Error,
                           QStringLiteral("查询失败：%1").arg(err), false);
     });
@@ -4215,8 +4607,12 @@ MainWindow::MainWindow(IQueryEngine* engine,
         if (running) {
             entry.tone = Impl::StatusTone::Running;
             if (entry.leftText.isEmpty()) entry.leftText = QStringLiteral("SQL 查询执行中…");
-        } else if (entry.tone == Impl::StatusTone::Running) {
-            entry.tone = Impl::StatusTone::Ready;
+            d_->startProgressTracking(1);
+        } else {
+            d_->stopProgressTracking(1);
+            if (entry.tone == Impl::StatusTone::Running) {
+                entry.tone = Impl::StatusTone::Ready;
+            }
         }
         if (currentViewMode() == 1) {
             d_->applyActiveModeStatus();
@@ -4246,18 +4642,24 @@ MainWindow::MainWindow(IQueryEngine* engine,
                 const QString effective =
                     detail.isEmpty() ? d_->statusPerMode_[2].leftText : detail;
                 d_->setModeStatus(2, tone, effective, running);
+                if (running) d_->startProgressTracking(2);
+                else d_->stopProgressTracking(2);
             });
 
-    // 统一取消查询按钮（全 3 模式：分析 / SQL 工作台 / 表对比）
+    // 统一取消查询按钮（全 3 模式：cancel_prefix 彻底修复旧后缀取消失效 P0 Bug！）
     connect(d_->cancelQueryBtn, &QPushButton::clicked, this, [this]() {
         const int mode = d_->mainStack->currentIndex();
+        d_->stopProgressTracking(mode);
         if (mode == 1) {
             d_->sqlWorkbench->cancelActiveQuery();
+            if (d_->engine) d_->engine->cancel_prefix("sql");
         } else if (mode == 2 && d_->engine) {
-            d_->engine->cancel_group("table_diff_grid");
+            d_->engine->cancel_prefix("table_diff");
+            d_->engine->cancel_prefix("diff:");
         } else if (d_->engine) {
             if (auto* s = d_->activeSheet()) {
-                d_->engine->cancel_group("sheet_" + s->id);
+                d_->engine->cancel_prefix("sheet_" + s->id);
+                d_->engine->cancel_prefix("sheet:" + s->id);
             }
         }
         d_->setModeStatus(mode, Impl::StatusTone::Warning,
@@ -4864,8 +5266,8 @@ void MainWindow::dropEvent(QDropEvent* event) {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
-    d_->profileGen.fetch_add(1);
-    d_->joinProfileWorker();
+    d_->stopProgressTracking(-1);
+    d_->resetLivePreviewSession(false);
     QMainWindow::closeEvent(event);
 }
 

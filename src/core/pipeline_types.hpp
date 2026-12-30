@@ -270,14 +270,23 @@ struct UnpivotSpec {
     bool include_nulls = false;
 };
 
+enum class GroupingMode : uint8_t {
+    Standard = 0,
+    Rollup = 1,
+    Cube = 2,
+    GroupingSets = 3,
+};
+
 struct AggregatePivotSpec {
     AggregateMode mode = AggregateMode::GroupBy;
     std::vector<std::string> group_by;
-    bool rollup = false;
+    bool rollup = false; // 向后兼容（grouping_mode == Standard 且 rollup == true 时等价于 Rollup）
     std::vector<AggSpec> aggregations;
     std::optional<FilterNode> having;
     PivotSpec pivot;
     UnpivotSpec unpivot;
+    GroupingMode grouping_mode = GroupingMode::Standard;
+    std::vector<std::vector<std::string>> grouping_sets;
 };
 
 // --- (5) JoinSetOp ---
@@ -293,6 +302,8 @@ enum class JoinType : uint8_t {
     Full,
     Semi,
     Anti,
+    AsofLeft,  // DuckDB 原生时序最近左连接 (ASOF LEFT JOIN)
+    AsofInner, // DuckDB 原生时序最近内连接 (ASOF INNER JOIN)
 };
 
 enum class SetOpType : uint8_t {

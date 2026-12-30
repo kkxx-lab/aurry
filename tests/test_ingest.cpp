@@ -1248,6 +1248,131 @@ void test_full_ingest_and_export_with_real_engine(const fs::path& tmp) {
     AURRY_EXPECT_FALSE(bad_clip_view_res.has_value());
     AURRY_EXPECT_EQ(static_cast<int>(bad_clip_view_res.error().code),
                     static_cast<int>(ErrorCode::InvalidArgument));
+
+    // ------------------------------------------------------------------------
+    // 5.14 v5 DuckDB 原生多文件列表批量合并（同质 Parquet + Hive 分区、同质 UTF-8 CSV + 长编码保护、
+    //      同质 JSON，含用户同名 filename 列不冲突、ExternalView 零拷贝与单遍流式 XLSX 导出）
+    // ------------------------------------------------------------------------
+    // (a) Hive 分区 Parquet 文件夹（ManagedTable + ExternalView + O(1) parquet_file_metadata 行数）
+    fs::path hive_pq_dir = tmp / "hive_parquet";
+    fs::create_directories(hive_pq_dir / "region=east");
+    fs::create_directories(hive_pq_dir / "region=west");
+    AURRY_EXPECT_TRUE(engine->execute_ddl(
+        "COPY (SELECT 1 AS id, '001' AS code, 'user_fn_1' AS filename, 100.5 AS amt) "
+        "TO " + quote_literal((hive_pq_dir / "region=east" / "part1.parquet").string()) +
+        " (FORMAT PARQUET, COMPRESSION ZSTD)").has_value());
+    AURRY_EXPECT_TRUE(engine->execute_ddl(
+        "COPY (SELECT 2 AS id, '002' AS code, 'user_fn_2' AS filename, 200.5 AS amt, 'extra' AS tag) "
+        "TO " + quote_literal((hive_pq_dir / "region=west" / "part2.parquet").string()) +
+        " (FORMAT PARQUET, COMPRESSION ZSTD)").has_value());
+
+    ImportRequest req_pq_dir;
+    req_pq_dir.path = hive_pq_dir.string();
+    req_pq_dir.target_name = "v_hive_pq_folder";
+    req_pq_dir.format = SourceFormat::FolderBatch;
+    req_pq_dir.mode = ImportMode::ExternalView;
+    req_pq_dir.folder.glob_pattern = "*.parquet";
+    req_pq_dir.folder.recursive = true;
+    req_pq_dir.folder.union_by_name = true;
+    req_pq_dir.folder.add_source_file_column = true;
+    auto imp_pq_dir = ingest->import_data(req_pq_dir);
+    AURRY_EXPECT_TRUE(imp_pq_dir.has_value());
+    // ExternalView 同样通过 O(1) parquet_file_metadata 返回精确总行数 2
+    AURRY_EXPECT_EQ(imp_pq_dir->row_count, static_cast<int64_t>(2));
+
+    auto q_hpq = engine->execute_sync(
+        "SELECT id, code, filename, tag, region, \"_source_file\" "
+        "FROM \"v_hive_pq_folder\" ORDER BY id");
+    AURRY_EXPECT_TRUE(q_hpq.has_value());
+    AURRY_EXPECT_EQ(q_hpq->rows.size(), static_cast<size_t>(2));
+    AURRY_EXPECT_EQ(q_hpq->rows[0][1].text, std::string("001"));
+    AURRY_EXPECT_EQ(q_hpq->rows[0][2].text, std::string("user_fn_1"));
+    AURRY_EXPECT_TRUE(q_hpq->rows[0][3].is_null);
+    AURRY_EXPECT_EQ(q_hpq->rows[0][4].text, std::string("east"));
+    AURRY_EXPECT_EQ(q_hpq->rows[0][5].text, std::string("part1.parquet"));
+    AURRY_EXPECT_EQ(q_hpq->rows[1][3].text, std::string("extra"));
+    AURRY_EXPECT_EQ(q_hpq->rows[1][4].text, std::string("west"));
+    AURRY_EXPECT_EQ(q_hpq->rows[1][5].text, std::string("part2.parquet"));
+
+    // (b) 同质纯 UTF-8 CSV 文件夹（原生 read_csv([...], union_by_name, filename, types={...})）
+    fs::path utf8_csv_dir = tmp / "native_utf8_csvs";
+    fs::create_directories(utf8_csv_dir);
+    write_bytes(utf8_csv_dir / "a.csv",
+                "acct_no,city,amt\n110101199001011234,北京,10\n000123,上海,20\n");
+    write_bytes(utf8_csv_dir / "b.csv",
+                "city,acct_no,amt,ext_code\n广州,000456,30,00999\n");
+
+    ImportRequest req_u8_dir;
+    req_u8_dir.path = utf8_csv_dir.string();
+    req_u8_dir.target_name = "v_native_utf8_csv";
+    req_u8_dir.format = SourceFormat::FolderBatch;
+    req_u8_dir.mode = ImportMode::ExternalView;
+    req_u8_dir.folder.glob_pattern = "*.csv";
+    req_u8_dir.folder.union_by_name = true;
+    req_u8_dir.folder.add_source_file_column = true;
+    auto imp_u8_dir = ingest->import_data(req_u8_dir);
+    AURRY_EXPECT_TRUE(imp_u8_dir.has_value());
+    AURRY_EXPECT_TRUE(imp_u8_dir->protected_id_columns.size() >= 2);
+
+    auto q_u8_dir = engine->execute_sync(
+        "SELECT acct_no, city, ext_code, \"_source_file\" "
+        "FROM \"v_native_utf8_csv\" ORDER BY acct_no");
+    AURRY_EXPECT_TRUE(q_u8_dir.has_value());
+    AURRY_EXPECT_EQ(q_u8_dir->rows.size(), static_cast<size_t>(3));
+    AURRY_EXPECT_EQ(q_u8_dir->columns[0].duckdb_type, std::string("VARCHAR"));
+    AURRY_EXPECT_EQ(q_u8_dir->columns[2].duckdb_type, std::string("VARCHAR"));
+    AURRY_EXPECT_EQ(q_u8_dir->rows[0][0].text, std::string("000123"));
+    AURRY_EXPECT_EQ(q_u8_dir->rows[0][3].text, std::string("a.csv"));
+    AURRY_EXPECT_EQ(q_u8_dir->rows[1][0].text, std::string("000456"));
+    AURRY_EXPECT_EQ(q_u8_dir->rows[1][2].text, std::string("00999"));
+    AURRY_EXPECT_EQ(q_u8_dir->rows[1][3].text, std::string("b.csv"));
+    AURRY_EXPECT_EQ(q_u8_dir->rows[2][0].text, std::string("110101199001011234"));
+
+    // (c) 同质 JSON 文件夹（原生 read_json_auto([...], union_by_name, filename)）
+    fs::path json_dir = tmp / "native_jsons";
+    fs::create_directories(json_dir);
+    write_bytes(json_dir / "j1.json", R"([{"id": 1, "name": "甲"}])");
+    write_bytes(json_dir / "j2.json", R"([{"id": 2, "name": "乙", "score": 95}])");
+
+    ImportRequest req_j_dir;
+    req_j_dir.path = json_dir.string();
+    req_j_dir.target_name = "t_native_json_dir";
+    req_j_dir.format = SourceFormat::FolderBatch;
+    req_j_dir.mode = ImportMode::ManagedTable;
+    req_j_dir.folder.glob_pattern = "*.json";
+    req_j_dir.folder.union_by_name = true;
+    req_j_dir.folder.add_source_file_column = true;
+    auto imp_j_dir = ingest->import_data(req_j_dir);
+    AURRY_EXPECT_TRUE(imp_j_dir.has_value());
+    AURRY_EXPECT_EQ(imp_j_dir->row_count, static_cast<int64_t>(2));
+
+    auto q_j_dir = engine->execute_sync(
+        "SELECT id, name, score, \"_source_file\" FROM \"t_native_json_dir\" ORDER BY id");
+    AURRY_EXPECT_TRUE(q_j_dir.has_value());
+    AURRY_EXPECT_EQ(q_j_dir->rows.size(), static_cast<size_t>(2));
+    AURRY_EXPECT_EQ(q_j_dir->rows[0][3].text, std::string("j1.json"));
+    AURRY_EXPECT_EQ(q_j_dir->rows[1][2].text, std::string("95"));
+    AURRY_EXPECT_EQ(q_j_dir->rows[1][3].text, std::string("j2.json"));
+
+    // (d) 单遍流式 XLSX 导出压力校验（6000 行 > 旧 5000 页宽，验证单遍完整导出无截断）
+    fs::path out_stream_xlsx = tmp / "stream_6k.xlsx";
+    ExportRequest er_6k{
+        "SELECT i AS id, LPAD(CAST(i AS VARCHAR), 6, '0') AS code, i * 1.25 AS amt "
+        "FROM range(6000) t(i)",
+        out_stream_xlsx.string(),
+        ExportFormat::Xlsx,
+        "流式结果",
+        "",
+        true};
+    auto r_6k = ingest->export_data(er_6k);
+    AURRY_EXPECT_TRUE(r_6k.has_value());
+    AURRY_EXPECT_EQ(r_6k->rows_exported, static_cast<int64_t>(6000));
+    auto r_6k_back = XlsxReader::open(out_stream_xlsx.string());
+    AURRY_EXPECT_TRUE(r_6k_back.has_value());
+    auto p_6k = r_6k_back->preview_sheet({}, 10);
+    AURRY_EXPECT_TRUE(p_6k.has_value());
+    AURRY_EXPECT_EQ(p_6k->sample_rows[0][1].text, std::string("000000"));
+    AURRY_EXPECT_EQ(p_6k->sample_rows[9][1].text, std::string("000009"));
 }
 
 } // namespace

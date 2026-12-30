@@ -1,6 +1,8 @@
 #include "ui/studio/step_editors.hpp"
 
 #include "core/sql_utils.hpp"
+#include "ui/common/hidpi_paint.hpp"
+#include "ui/common/ui_channel_scope.hpp"
 #include "ui/studio/sql_workbench.hpp"
 #include "ui/studio/studio_helpers.hpp"
 #include "ui/theme/aurry_controls.hpp"
@@ -43,11 +45,10 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <functional>
+#include <memory>
 #include <set>
-#include <thread>
 #include <utility>
 
 namespace aurry::ui {
@@ -97,7 +98,7 @@ QWidget#stepModeStrip { background: transparent; border-bottom: 1px solid %BORDE
 QWidget#stepInlineNameBar { background: transparent; border-bottom: 1px solid %BORDER_HAIRLINE%; }
 QWidget#stepSubPageBar { background: %BG_SUBTLE%; border-bottom: 1px solid %BORDER_HAIRLINE%; }
 QFrame[stepPane="true"] {
-    background: %BG_SUBTLE%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 6px;
+    background: %BG_SUBTLE%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 8px;
 }
 QFrame[stepPane="flush"] {
     background: transparent; border: none; border-radius: 0px;
@@ -106,11 +107,11 @@ QFrame[stepHairline="true"] {
     background: %BORDER_HAIRLINE%; border: none;
 }
 QListWidget[stepList="true"] {
-    background: %BG_SURFACE%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 6px;
+    background: %BG_SURFACE%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 8px;
     padding: 3px; outline: none;
 }
 QTableWidget[stepTable="true"] {
-    background: %BG_SURFACE%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 6px;
+    background: %BG_SURFACE%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 8px;
     gridline-color: %GRID_LINE%;
 }
 QTableWidget[stepTable="true"] QHeaderView::section {
@@ -119,18 +120,33 @@ QTableWidget[stepTable="true"] QHeaderView::section {
     padding: 4px 8px; font-size: 12px; font-weight: 600;
 }
 QFrame#filterCondRow {
-    background: %BG_SURFACE%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 6px;
+    background: %BG_SURFACE%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 8px;
 }
 QFrame#filterCondRow[drawerMode="true"] {
     background: transparent; border: none; border-bottom: 1px solid %BORDER_HAIRLINE%; border-radius: 0px;
 }
 QFrame#filterSummaryStrip, QFrame#winClausePreview {
-    background: %BG_SUBTLE%; border: 1px solid %BORDER_HAIRLINE%;
-    border-left: 2px solid %ACCENT%; border-radius: 6px;
+    background: %BG_RECESSED%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 8px;
+}
+QPushButton[chip="true"] {
+    background: transparent; color: %TEXT_MUTED%;
+    border: 1px solid transparent; border-radius: 6px;
+    min-height: 0px; padding: 2px 8px; font-size: 12px; font-weight: 500;
+}
+QPushButton[chip="true"]:hover {
+    background: %BG_HOVER%; color: %TEXT_PRIMARY%;
+}
+QPushButton[chip="true"]:checked {
+    background: %BG_ELEVATED%; color: %TEXT_PRIMARY%;
+    border: 1px solid %BORDER_CONTROL%; font-weight: 600;
+}
+QPushButton[dangerChip="true"]:checked {
+    background: %SEMANTIC_REMOVED_BG%; color: %SEMANTIC_REMOVED%;
+    border: 1px solid transparent; font-weight: 600;
 }
 QLineEdit#stepHeaderNameEdit {
     background: %BG_SUBTLE%; color: %TEXT_PRIMARY%;
-    border: 1px solid %BORDER_HAIRLINE%; border-radius: 6px;
+    border: 1px solid %BORDER_HAIRLINE%; border-radius: 7px;
     padding: 2px 8px; font-size: 12px; font-weight: 500; min-height: 20px;
 }
 QLineEdit#stepHeaderNameEdit:hover {
@@ -148,11 +164,17 @@ QScrollArea[stepScroll="true"] > QWidget > QWidget {
 )");
     qss.replace(QStringLiteral("%BG_SUBTLE%"), p.bg_subtle.name());
     qss.replace(QStringLiteral("%BG_SURFACE%"), p.bg_surface.name());
+    qss.replace(QStringLiteral("%BG_RECESSED%"), p.bg_recessed.name());
+    qss.replace(QStringLiteral("%BG_ELEVATED%"), p.bg_elevated.name());
+    qss.replace(QStringLiteral("%BG_HOVER%"), p.bg_hover.name());
     qss.replace(QStringLiteral("%BORDER_HAIRLINE%"), p.border_hairline.name());
     qss.replace(QStringLiteral("%BORDER_CONTROL%"), p.border_control.name());
     qss.replace(QStringLiteral("%GRID_LINE%"), p.grid_line.name());
     qss.replace(QStringLiteral("%TEXT_PRIMARY%"), p.text_primary.name());
     qss.replace(QStringLiteral("%TEXT_SECONDARY%"), p.text_secondary.name());
+    qss.replace(QStringLiteral("%TEXT_MUTED%"), p.text_muted.name());
+    qss.replace(QStringLiteral("%SEMANTIC_REMOVED%"), p.semantic_removed.name());
+    qss.replace(QStringLiteral("%SEMANTIC_REMOVED_BG%"), p.semantic_removed_bg.name());
     qss.replace(QStringLiteral("%ACCENT%"), p.accent.name());
     return qss;
 }
@@ -1042,10 +1064,10 @@ public:
         const bool isDrawer = (mode == EditorLayoutMode::SideDrawer);
         auto* mainLay = new QVBoxLayout(this);
         if (isDrawer) {
-            mainLay->setContentsMargins(isRoot ? 0 : 6, isRoot ? 2 : 6, 0, isRoot ? 2 : 6);
-            mainLay->setSpacing(4);
+            mainLay->setContentsMargins(isRoot ? 0 : 10, isRoot ? 2 : 8, isRoot ? 0 : 10, isRoot ? 2 : 8);
+            mainLay->setSpacing(6);
         } else {
-            mainLay->setContentsMargins(isRoot ? 4 : 10, isRoot ? 2 : 8, isRoot ? 2 : 8, isRoot ? 2 : 8);
+            mainLay->setContentsMargins(isRoot ? 2 : 12, isRoot ? 2 : 10, isRoot ? 2 : 12, isRoot ? 2 : 10);
             mainLay->setSpacing(6);
         }
 
@@ -1065,6 +1087,7 @@ public:
         negateBtn_->setCheckable(true);
         negateBtn_->setChecked(init.negate);
         negateBtn_->setProperty("chip", true);
+        negateBtn_->setProperty("dangerChip", true);
         negateBtn_->setFixedHeight(26);
         negateBtn_->setToolTip(QStringLiteral("对整个逻辑组取反 (NOT)"));
         negateBtn_->setCursor(Qt::PointingHandCursor);
@@ -1086,7 +1109,7 @@ public:
         hdr->addWidget(addGrpBtn);
         if (!isRoot) {
             auto* delGrpBtn = new QPushButton(isDrawer ? QStringLiteral("删组") : QStringLiteral("删除组"), this);
-            studio::applyButtonVariant(delGrpBtn, "danger");
+            studio::applyButtonVariant(delGrpBtn, "ghost");
             delGrpBtn->setFixedHeight(26);
             QObject::connect(delGrpBtn, &QPushButton::clicked, this, [this, onRemoveSelf]() {
                 if (onRemoveSelf) onRemoveSelf(this);
@@ -1096,12 +1119,9 @@ public:
         mainLay->addLayout(hdr);
 
         childrenLay_ = new QVBoxLayout();
-        childrenLay_->setContentsMargins(isDrawer ? 12 : 14, 2, 0, 2);
+        childrenLay_->setContentsMargins(0, 2, 0, 2);
         childrenLay_->setSpacing(isDrawer ? 2 : 6);
         mainLay->addLayout(childrenLay_);
-        if (isRoot) {
-            mainLay->addStretch(1);
-        }
 
         QObject::connect(logicCombo_, &QComboBox::currentIndexChanged, this, [this](int) {
             update();
@@ -1193,44 +1213,19 @@ public:
 
 protected:
     void paintEvent(QPaintEvent*) override {
+        // v5 Zero-Colored-Stripe Craft Law:
+        // Root group sits cleanly flush on the canvas (zero vertical colored rail!).
+        // Nested sub-groups render as serene bg_subtle rounded-8 inset cards with 1px neutral hairline.
+        if (isRoot_) return;
+
         const auto& p = ThemeManager::instance().palette();
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing, true);
 
-        const bool isDrawer = (layoutMode_ == EditorLayoutMode::SideDrawer);
-        if (!isRoot_) {
-            if (isDrawer) {
-                // SideDrawer 嵌套子组：零厚重外框，仅底部 1px 瑞士细线
-                painter.setPen(QPen(p.border_hairline, 1.0));
-                painter.drawLine(QPointF(0.0, height() - 0.5), QPointF(width(), height() - 0.5));
-            } else {
-                const QRectF r = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
-                painter.setPen(QPen(p.border_hairline, 1.0));
-                painter.setBrush(p.bg_subtle);
-                painter.drawRoundedRect(r, 6.0, 6.0);
-            }
-        }
-
-        // 2px 左侧垂直逻辑轨：AND 普鲁士蓝实线 / OR 矿石赭石实线 / NOT 印泥朱砂虚线
-        if (!childWidgets_.empty()) {
-            const bool isNot = negateBtn_->isChecked();
-            const bool isOr =
-                (static_cast<LogicOp>(logicCombo_->currentData().toInt()) == LogicOp::Or);
-            const QColor railCol =
-                isNot ? p.semantic_removed : (isOr ? p.semantic_changed : p.accent);
-
-            const qreal railX = isDrawer ? (isRoot_ ? 4.0 : 10.0) : (isRoot_ ? 9.0 : 15.0);
-            const qreal railTop =
-                static_cast<qreal>(childWidgets_.front()->geometry().top()) + 4.0;
-            const qreal railBottom =
-                static_cast<qreal>(childWidgets_.back()->geometry().bottom()) - 4.0;
-            if (railBottom > railTop + 4.0) {
-                QPen railPen(railCol, 2.0, isNot ? Qt::DashLine : Qt::SolidLine, Qt::RoundCap);
-                if (isNot) railPen.setDashPattern({4.0, 3.0});
-                painter.setPen(railPen);
-                painter.drawLine(QPointF(railX, railTop), QPointF(railX, railBottom));
-            }
-        }
+        const QRectF r = snapStrokeRect(QRectF(rect()), painterDpr(painter), 1.0);
+        painter.setPen(QPen(p.border_hairline, 1.0));
+        painter.setBrush(p.bg_subtle);
+        painter.drawRoundedRect(r, 8.0, 8.0);
     }
 
 private:
@@ -1256,9 +1251,17 @@ StepEditorWidget::StepEditorWidget(QWidget* parent) : QWidget(parent) {
 }
 
 void StepEditorWidget::setDirty(bool dirty) {
-    if (dirty_ == dirty) return;
-    dirty_ = dirty;
-    emit dirtyChanged(dirty_);
+    if (dirty_ != dirty) {
+        dirty_ = dirty;
+        emit dirtyChanged(dirty_);
+    }
+    if (dirty_) {
+        emit draftChanged();
+    }
+}
+
+void StepEditorWidget::notifyDraftChanged() {
+    emit draftChanged();
 }
 
 void StepEditorWidget::installSubmitShortcutOnSubtree(QWidget* root) {
@@ -1454,36 +1457,36 @@ void JoinPreflightGauge::paintEvent(QPaintEvent*) {
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.setRenderHint(QPainter::TextAntialiasing, true);
 
-    const QRectF cardRect = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+    const QRectF cardRect = snapStrokeRect(QRectF(rect()), painterDpr(painter), 1.0);
     const bool compact = (width() < 520);
 
     QColor bg = p.bg_subtle;
-    QColor railColor = p.border_strong;
+    QColor statusFg = p.text_secondary;
+    QColor statusPillBg = p.bg_recessed;
     if (state_ == State::Ready) {
         if (report_.has_fanout_warning) {
             const bool severe = report_.fanout_ratio >= 1.5;
             bg = severe ? p.semantic_removed_bg : p.semantic_changed_bg;
-            railColor = severe ? p.semantic_removed : p.semantic_changed;
+            statusFg = severe ? p.semantic_removed : p.semantic_changed;
+            statusPillBg = severe ? p.semantic_removed_bg : p.semantic_changed_bg;
         } else {
-            bg = p.bg_surface;
-            railColor = p.semantic_added;
+            bg = p.bg_subtle;
+            statusFg = p.semantic_added;
+            statusPillBg = p.semantic_added_bg;
         }
     } else if (state_ == State::Loading) {
-        railColor = p.accent;
+        statusFg = p.accent;
+        statusPillBg = p.accent_subtle;
     } else if (state_ == State::Error) {
         bg = p.semantic_removed_bg;
-        railColor = p.semantic_removed;
+        statusFg = p.semantic_removed;
+        statusPillBg = p.semantic_removed_bg;
     }
 
+    // v5 Zero-Colored-Stripe Craft Law: serene 8px card with uniform 1px border (ZERO 2.5px left rail!)
     painter.setPen(QPen(p.border_hairline, 1.0));
     painter.setBrush(bg);
     painter.drawRoundedRect(cardRect, 8.0, 8.0);
-
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(railColor);
-    painter.drawRoundedRect(
-        QRectF(cardRect.left() + 1.0, cardRect.top() + 8.0, 2.5, cardRect.height() - 16.0),
-        1.25, 1.25);
 
     const qreal leftX = cardRect.left() + 14.0;
     const qreal btnLeft = refreshBtn_ ? static_cast<qreal>(refreshBtn_->x()) - 8.0
@@ -1511,15 +1514,20 @@ void JoinPreflightGauge::paintEvent(QPaintEvent*) {
             ? (compact ? QStringLiteral("⚠ %1× 扇出膨胀").arg(report_.fanout_ratio, 0, 'f', 2)
                        : QStringLiteral("⚠ %1× 扇出膨胀警示").arg(report_.fanout_ratio, 0, 'f', 2))
             : QStringLiteral("✓ %1× 精准关联").arg(report_.fanout_ratio, 0, 'f', 2);
-    const QFont fanF = tm.uiFont(compact ? 12 : 13, QFont::DemiBold);
+    const QFont fanF = tm.captionFont(12, true);
     const QFontMetrics fanFm(fanF);
-    const int fanW = fanFm.horizontalAdvance(fanoutText) + 4;
-    const qreal fanX = std::max(leftX + titleW + 8.0, btnLeft - fanW);
+    const qreal pillW = std::min(static_cast<qreal>(fanFm.horizontalAdvance(fanoutText) + 14),
+                                 std::max(60.0, btnLeft - (leftX + titleW + 8.0)));
+    const qreal fanX = btnLeft - pillW;
+    const QRectF pillRect(fanX, 9.0, pillW, 21.0);
 
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(statusPillBg);
+    painter.drawRoundedRect(pillRect, 6.0, 6.0);
     painter.setFont(fanF);
-    painter.setPen(railColor);
-    painter.drawText(QRectF(fanX, 9.0, std::max(40.0, btnLeft - fanX), 22.0),
-                     Qt::AlignRight | Qt::AlignVCenter, fanoutText);
+    painter.setPen(statusFg);
+    painter.drawText(pillRect, Qt::AlignCenter,
+                     fanFm.elidedText(fanoutText, Qt::ElideRight, static_cast<int>(pillW - 8.0)));
 
     const qreal metaX = leftX + titleW + 10.0;
     const qreal metaW = fanX - metaX - 8.0;
@@ -1586,7 +1594,7 @@ void JoinPreflightGauge::paintEvent(QPaintEvent*) {
                              Qt::AlignRight | Qt::AlignVCenter, pctStr);
         }
 
-        const QRectF trackRect(x, 60.0, w, 8.0);
+        const QRectF trackRect(x, 61.0, w, 6.0);
         painter.setPen(Qt::NoPen);
         painter.setBrush(p.bg_recessed);
         painter.drawRoundedRect(trackRect, 3.0, 3.0);
@@ -1594,7 +1602,7 @@ void JoinPreflightGauge::paintEvent(QPaintEvent*) {
         const qreal fillW = (clamped > 0.0) ? std::max(4.0, w * clamped) : 0.0;
         if (fillW > 0.0) {
             painter.setBrush(fillCol);
-            painter.drawRoundedRect(QRectF(x, 60.0, fillW, 8.0), 3.0, 3.0);
+            painter.drawRoundedRect(QRectF(x, 61.0, fillW, 6.0), 3.0, 3.0);
         }
     };
 
@@ -1612,7 +1620,7 @@ void JoinPreflightGauge::paintEvent(QPaintEvent*) {
     const QFont noteF = tm.captionFont(12);
     const QFontMetrics noteFm(noteF);
     painter.setFont(noteF);
-    painter.setPen(report_.has_fanout_warning ? railColor : p.text_muted);
+    painter.setPen(report_.has_fanout_warning ? statusFg : p.text_muted);
     painter.drawText(QRectF(leftX, 78.0, rightEdge - leftX, 20.0),
                      Qt::AlignLeft | Qt::AlignVCenter,
                      noteFm.elidedText(footerNote, Qt::ElideRight, static_cast<int>(rightEdge - leftX)));
@@ -2382,7 +2390,7 @@ public:
         topActionRow->setSpacing(6);
         auto* hintLbl = makeSectionCaption(QStringLiteral("筛选条件树"), body);
         pasteInBtn_ = new QPushButton(QStringLiteral("剪贴板新建 IN"), body);
-        studio::applyButtonVariant(pasteInBtn_, "outline");
+        studio::applyButtonVariant(pasteInBtn_, "ghost");
         pasteInBtn_->setFixedHeight(26);
         pasteInBtn_->setCursor(Qt::PointingHandCursor);
         topActionRow->addWidget(hintLbl);
@@ -2390,27 +2398,37 @@ public:
         topActionRow->addWidget(pasteInBtn_);
         bodyLay_->addLayout(topActionRow);
 
+        // Place summaryStrip_ directly below treeWidget_ inside the scroll flow (eliminates 340px vertical void!)
         auto* scroll = makeStepScrollArea(body);
-        treeWidget_ = new FilterTreeWidget(ctx_.inputColumns, scroll, mode);
-        scroll->setWidget(treeWidget_);
-        bodyLay_->addWidget(scroll, 1);
+        auto* scrollHost = new QWidget(scroll);
+        scrollHost->setStyleSheet(QStringLiteral("background: transparent;"));
+        auto* scrollHostLay = new QVBoxLayout(scrollHost);
+        scrollHostLay->setContentsMargins(0, 0, 0, 0);
+        scrollHostLay->setSpacing(10);
 
-        summaryStrip_ = new QFrame(body);
+        treeWidget_ = new FilterTreeWidget(ctx_.inputColumns, scrollHost, mode);
+        scrollHostLay->addWidget(treeWidget_);
+
+        summaryStrip_ = new QFrame(scrollHost);
         summaryStrip_->setObjectName(QStringLiteral("filterSummaryStrip"));
         summaryStrip_->setMinimumHeight(34);
         auto* sumLay = new QHBoxLayout(summaryStrip_);
-        sumLay->setContentsMargins(12, 6, 12, 6);
+        sumLay->setContentsMargins(12, 7, 12, 7);
         sumLay->setSpacing(8);
 
         summaryIcon_ = new QLabel(summaryStrip_);
         summaryIcon_->setFixedSize(14, 14);
         summaryLabel_ = new QLabel(summaryStrip_);
-        summaryLabel_->setFont(ThemeManager::instance().captionFont(12));
+        summaryLabel_->setFont(ThemeManager::instance().monoFont(12.0, false));
         summaryLabel_->setWordWrap(true);
 
         sumLay->addWidget(summaryIcon_, 0, Qt::AlignVCenter);
         sumLay->addWidget(summaryLabel_, 1, Qt::AlignVCenter);
-        bodyLay_->addWidget(summaryStrip_);
+        scrollHostLay->addWidget(summaryStrip_);
+        scrollHostLay->addStretch(1);
+
+        scroll->setWidget(scrollHost);
+        bodyLay_->addWidget(scroll, 1);
 
         rootLay->addWidget(body, 1);
 
@@ -2542,7 +2560,7 @@ private:
         const auto& p = ThemeManager::instance().palette();
         setStyleSheet(buildStepEditorQss());
         if (summaryIcon_) {
-            summaryIcon_->setPixmap(renderIconPixmap(IconId::Filter, p.accent, 14, 1.55));
+            summaryIcon_->setPixmap(renderIconPixmap(IconId::Filter, p.text_muted, 13, 1.55));
         }
         if (summaryLabel_) {
             summaryLabel_->setStyleSheet(
@@ -3602,8 +3620,20 @@ public:
         groupByList_ = new QListWidget(grpPage);
         styleStepList(groupByList_);
         gLeft->addWidget(groupByList_, 1);
-        rollupCheck_ = new QCheckBox(QStringLiteral("启用 ROLLUP 自动小计与总计"), grpPage);
-        gLeft->addWidget(rollupCheck_);
+        auto* grpModeRow = new QHBoxLayout();
+        grpModeRow->setContentsMargins(0, 0, 0, 0);
+        grpModeRow->setSpacing(8);
+        grpModeRow->addWidget(makeSectionCaption(QStringLiteral("小计模式"), grpPage));
+        groupingModeCombo_ = new QComboBox(grpPage);
+        groupingModeCombo_->setFixedHeight(28);
+        groupingModeCombo_->addItem(QStringLiteral("无小计（标准分组）"),
+                                    static_cast<int>(GroupingMode::Standard));
+        groupingModeCombo_->addItem(QStringLiteral("层级小计 (ROLLUP)"),
+                                    static_cast<int>(GroupingMode::Rollup));
+        groupingModeCombo_->addItem(QStringLiteral("全维交叉小计 (CUBE)"),
+                                    static_cast<int>(GroupingMode::Cube));
+        grpModeRow->addWidget(groupingModeCombo_, 1);
+        gLeft->addLayout(grpModeRow);
 
         auto* gRight = new QVBoxLayout();
         gRight->setSpacing(6);
@@ -3785,7 +3815,10 @@ public:
             markChanged();
         });
         connect(groupByList_, &QListWidget::itemChanged, this, [markChanged](QListWidgetItem*) { markChanged(); });
-        connect(rollupCheck_, &QCheckBox::toggled, this, [markChanged](bool) { markChanged(); });
+        connect(groupingModeCombo_, &QComboBox::currentIndexChanged, this, [this, markChanged](int) {
+            customGroupingSetsActive_ = false;
+            markChanged();
+        });
         connect(aggTable_, &QTableWidget::itemChanged, this, [markChanged](QTableWidgetItem*) { markChanged(); });
         connect(pivotRowKeysList_, &QListWidget::itemChanged, this, [markChanged](QListWidgetItem*) { markChanged(); });
         connect(pivotColCombo_, &QComboBox::currentTextChanged, this, [markChanged](const QString&) { markChanged(); });
@@ -3849,7 +3882,7 @@ public:
     [[nodiscard]] StepKind stepKind() const noexcept override { return StepKind::AggregatePivot; }
     [[nodiscard]] QString headerTitle() const override { return QStringLiteral("分组汇总与透视"); }
     [[nodiscard]] QString headerSubtitle() const override {
-        return QStringLiteral("支持 GROUP BY 多维汇总、ROLLUP 小计、HAVING 后筛以及 PIVOT / UNPIVOT");
+        return QStringLiteral("支持 GROUP BY 多维汇总、ROLLUP / CUBE 小计、HAVING 后筛以及 PIVOT / UNPIVOT");
     }
     [[nodiscard]] QString primaryActionLabel() const override { return QStringLiteral("应用步骤"); }
     [[nodiscard]] QString stepLabelText() const override { return modeHeader_.labelText(); }
@@ -3883,7 +3916,15 @@ public:
         modeTabBar_->setCurrentIndex(idx, false);
         modeStack_->setCurrentIndex(idx);
         populateCheckableColumnList(groupByList_, ctx_.inputColumns, spec.group_by);
-        rollupCheck_->setChecked(spec.rollup);
+        GroupingMode effMode = spec.grouping_mode;
+        if (effMode == GroupingMode::Standard && spec.rollup) {
+            effMode = GroupingMode::Rollup;
+        }
+        customGroupingSets_ = spec.grouping_sets;
+        customGroupingSetsActive_ = (effMode == GroupingMode::GroupingSets);
+        const int gmIdx = groupingModeCombo_->findData(
+            static_cast<int>(customGroupingSetsActive_ ? GroupingMode::Standard : effMode));
+        groupingModeCombo_->setCurrentIndex(gmIdx >= 0 ? gmIdx : 0);
 
         aggTable_->setRowCount(0);
         for (const auto& a : spec.aggregations) {
@@ -3917,7 +3958,15 @@ public:
         AggregatePivotSpec spec;
         spec.mode = static_cast<AggregateMode>(modeStack_->currentIndex());
         spec.group_by = checkedItemsFromList(groupByList_);
-        spec.rollup = rollupCheck_->isChecked();
+        if (customGroupingSetsActive_) {
+            spec.grouping_mode = GroupingMode::GroupingSets;
+            spec.grouping_sets = customGroupingSets_;
+            spec.rollup = false;
+        } else {
+            spec.grouping_mode =
+                static_cast<GroupingMode>(groupingModeCombo_->currentData().toInt());
+            spec.rollup = (spec.grouping_mode == GroupingMode::Rollup);
+        }
         spec.having = havingFilter_;
 
         for (int r = 0; r < aggTable_->rowCount(); ++r) {
@@ -4125,7 +4174,9 @@ private:
 
     QBoxLayout* grpLayout_ = nullptr;
     QListWidget* groupByList_ = nullptr;
-    QCheckBox* rollupCheck_ = nullptr;
+    QComboBox* groupingModeCombo_ = nullptr;
+    bool customGroupingSetsActive_ = false;
+    std::vector<std::vector<std::string>> customGroupingSets_;
     QTableWidget* aggTable_ = nullptr;
     QPushButton* havingBtn_ = nullptr;
     QPushButton* clearHavingBtn_ = nullptr;
@@ -4227,7 +4278,7 @@ public:
         joinTypeLbl_ = makeSectionCaption(QStringLiteral("关联方式"), topConfigHost_);
         joinTypeCombo_ = new QComboBox(topConfigHost_);
         joinTypeCombo_->setFixedHeight(28);
-        for (int i = 0; i <= static_cast<int>(JoinType::Anti); ++i) {
+        for (int i = 0; i <= static_cast<int>(JoinType::AsofInner); ++i) {
             joinTypeCombo_->addItem(studio::joinTypeLabelZh(static_cast<JoinType>(i)), i);
         }
         joinTypeCombo_->setCurrentIndex(static_cast<int>(JoinType::Left));
@@ -4238,6 +4289,16 @@ public:
         rightPrefixEdit_->setMaximumWidth(92);
 
         jLay->addWidget(topConfigHost_);
+
+        asofHintLabel_ = new QLabel(
+            QStringLiteral("ASOF 时序最近邻关联：请配置且仅配置 1 对排序不等式键（≥ / ≤ / > / <），其余等值键用于精确分组。"),
+            joinContent);
+        asofHintLabel_->setFont(ThemeManager::instance().captionFont(12));
+        asofHintLabel_->setProperty("muted", true);
+        asofHintLabel_->setWordWrap(true);
+        asofHintLabel_->setVisible(false);
+        jLay->addWidget(asofHintLabel_);
+
         jLay->addLayout(joinTopGaugeSlot_);
 
         // Join keys + Right cols
@@ -4334,6 +4395,9 @@ public:
         bodyLay_->addWidget(modeStack_, 1);
         rootLay->addWidget(body, 1);
 
+        preflightScope_ = std::make_unique<UiChannelScope>(
+            this, ctx_.engine, "join_preflight:" + stepId_);
+
         preflightTimer_ = new QTimer(this);
         preflightTimer_->setSingleShot(true);
         preflightTimer_->setInterval(250);
@@ -4355,7 +4419,11 @@ public:
             schedulePreflight();
             markChanged();
         });
-        connect(joinTypeCombo_, &QComboBox::currentIndexChanged, this, [markChanged](int) { markChanged(); });
+        connect(joinTypeCombo_, &QComboBox::currentIndexChanged, this, [this, markChanged](int) {
+            updateAsofHintVisibility();
+            schedulePreflight();
+            markChanged();
+        });
         connect(rightPrefixEdit_, &QLineEdit::textChanged, this, [markChanged](const QString&) { markChanged(); });
         connect(rightColsList_, &QListWidget::itemChanged, this, [this, markChanged](QListWidgetItem*) {
             updateRightColsToggleText();
@@ -4406,8 +4474,7 @@ public:
     }
 
     ~JoinSetOpStepEditor() override {
-        preflightGen_.fetch_add(1);
-        joinPreflightThread();
+        if (preflightScope_) preflightScope_->cancelAll();
     }
 
     [[nodiscard]] StepKind stepKind() const noexcept override { return StepKind::JoinSetOp; }
@@ -4447,7 +4514,9 @@ public:
             setRightCombo_->setCurrentText(studio::toQ(spec.right_source));
         }
         reloadRightSchema();
-        joinTypeCombo_->setCurrentIndex(static_cast<int>(spec.join_type));
+        const int jtIdx = joinTypeCombo_->findData(static_cast<int>(spec.join_type));
+        joinTypeCombo_->setCurrentIndex(jtIdx >= 0 ? jtIdx : static_cast<int>(JoinType::Left));
+        updateAsofHintVisibility();
         rightPrefixEdit_->setText(studio::toQ(spec.right_prefix));
 
         keysTable_->setRowCount(0);
@@ -4584,10 +4653,10 @@ private:
         }
     }
 
-    void joinPreflightThread() {
-        if (preflightWorker_.joinable()) {
-            preflightWorker_.join();
-        }
+    void updateAsofHintVisibility() {
+        if (!asofHintLabel_ || !joinTypeCombo_) return;
+        const auto jt = static_cast<JoinType>(joinTypeCombo_->currentData().toInt());
+        asofHintLabel_->setVisible(jt == JoinType::AsofLeft || jt == JoinType::AsofInner);
     }
 
     void reloadRightSchema() {
@@ -4646,8 +4715,12 @@ private:
         const QString rightRel = joinRightCombo_->currentText().trimmed();
         if (rightRel.isEmpty()) return;
 
+        const auto jt = static_cast<JoinType>(joinTypeCombo_->currentData().toInt());
+        const bool isAsof = (jt == JoinType::AsofLeft || jt == JoinType::AsofInner);
+
         std::vector<JoinKeyPair> keys;
         bool hasNonEqui = false;
+        int inequalityCount = 0;
         for (int r = 0; r < keysTable_->rowCount(); ++r) {
             auto* lCb = qobject_cast<QComboBox*>(keysTable_->cellWidget(r, 0));
             auto* rCb = qobject_cast<QComboBox*>(keysTable_->cellWidget(r, 1));
@@ -4657,7 +4730,13 @@ private:
             std::string rc = studio::toStd(rCb->currentText().trimmed());
             if (!lc.empty() && !rc.empty()) {
                 const auto [op, nullSafe] = decodeJoinOpCombo(opCb);
-                if (op != JoinOp::Eq) hasNonEqui = true;
+                if (op != JoinOp::Eq) {
+                    hasNonEqui = true;
+                    if (op == JoinOp::Gt || op == JoinOp::Gte ||
+                        op == JoinOp::Lt || op == JoinOp::Lte) {
+                        ++inequalityCount;
+                    }
+                }
                 keys.push_back(JoinKeyPair{std::move(lc), std::move(rc), nullSafe, op});
             }
         }
@@ -4665,33 +4744,37 @@ private:
             preflightGauge_->setIdleMessage(QStringLiteral("请添加至少一对关联键以执行实时匹配率预检。"));
             return;
         }
-        if (hasNonEqui) {
+        if (isAsof && inequalityCount != 1) {
+            preflightGauge_->setIdleMessage(
+                QStringLiteral("ASOF 最近邻关联需配置且仅配置 1 对排序不等式键（≥ / ≤ / > / <）。"));
+            return;
+        }
+        if (hasNonEqui && !isAsof) {
             preflightGauge_->setIdleMessage(QStringLiteral("含区间 / 非等值关联条件，跳过等值扇出预检。"));
             return;
         }
 
-        const uint64_t gen = preflightGen_.fetch_add(1) + 1;
-        joinPreflightThread();
+        if (!preflightScope_) return;
+        const uint64_t gen = preflightScope_->nextGen("analyze");
         preflightGauge_->setLoading(QStringLiteral("正在分析左 / 右表关联匹配率与扇出倍数…"));
 
         const std::string leftSql = studio::toStd(ctx_.prevStepSql);
         const std::string rightStd = studio::toStd(rightRel);
 
-        preflightWorker_ = std::thread([this, gen, leftSql, rightStd, keys = std::move(keys)]() {
-            auto res = ctx_.engine->analyze_join(leftSql, rightStd, keys);
-            QMetaObject::invokeMethod(
-                this,
-                [this, gen, res = std::move(res)]() mutable {
-                    if (preflightGen_.load() != gen) return;
+        ctx_.engine->submit_analyze_join(
+            preflightScope_->channel("analyze"),
+            leftSql, rightStd, std::move(keys),
+            preflightScope_->bind<Result<JoinPreflightReport>>(
+                "analyze", gen,
+                [this](Result<JoinPreflightReport> res) {
                     if (!res.has_value()) {
+                        if (res.error().code == ErrorCode::Cancelled) return;
                         preflightGauge_->setError(
                             QStringLiteral("预检暂不可用：%1").arg(studio::toQ(res.error().message)));
                         return;
                     }
                     preflightGauge_->setReport(res.value());
-                },
-                Qt::QueuedConnection);
-        });
+                }));
     }
 
     void applyTheme() {
@@ -4724,6 +4807,7 @@ private:
     QComboBox* joinRightCombo_ = nullptr;
     QComboBox* joinTypeCombo_ = nullptr;
     QLineEdit* rightPrefixEdit_ = nullptr;
+    QLabel* asofHintLabel_ = nullptr;
     QSplitter* bodySplit_ = nullptr;
     QTableWidget* keysTable_ = nullptr;
     QLabel* rColsCaption_ = nullptr;
@@ -4736,8 +4820,7 @@ private:
     QComboBox* setOpCombo_ = nullptr;
     QCheckBox* byNameCheck_ = nullptr;
 
-    std::atomic<uint64_t> preflightGen_{0};
-    std::thread preflightWorker_;
+    std::unique_ptr<UiChannelScope> preflightScope_;
 };
 
 // ============================================================================

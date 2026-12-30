@@ -171,6 +171,107 @@ struct SqliteStmtGuard {
     return false;
 }
 
+// 将多文件路径序列化为 DuckDB SQL VARCHAR 数组字面量 ['a', 'b', ...]
+[[nodiscard]] std::string build_duckdb_path_list_literal(const std::vector<std::string>& paths) {
+    std::string out = "[";
+    for (size_t i = 0; i < paths.size(); ++i) {
+        if (i > 0) out += ", ";
+        out += quote_literal(paths[i]);
+    }
+    out += "]";
+    return out;
+}
+
+// O(1) 通过 DuckDB parquet_file_metadata(...) 汇总单个或多个 Parquet 文件精确总行数，免扫列数据
+[[nodiscard]] std::optional<int64_t> query_parquet_metadata_row_count(
+    IQueryEngine* engine, const std::vector<std::string>& paths) {
+    if (engine == nullptr || paths.empty()) return std::nullopt;
+    std::string arg = (paths.size() == 1) ? quote_literal(paths.front())
+                                          : build_duckdb_path_list_literal(paths);
+    std::string sql =
+        "SELECT COALESCE(SUM(num_rows), 0)::BIGINT FROM parquet_file_metadata(" + arg + ")";
+    auto res = engine->execute_sync(sql, 1);
+    if (!res.has_value() || res->rows.empty() || res->rows[0].empty() || res->rows[0][0].is_null) {
+        return std::nullopt;
+    }
+    if (res->rows[0][0].numeric_hint.has_value()) {
+        return static_cast<int64_t>(*res->rows[0][0].numeric_hint);
+    }
+    try {
+        return std::stoll(res->rows[0][0].text);
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+// 为同质 UTF-8 CSV 文件列表构造 DuckDB 原生多文件 read_csv([...]) 表达式
+// （支持 union_by_name、自定义无冲突 filename 列名及跨文件并集 types={'col':'VARCHAR'} 长编码保护）
+[[nodiscard]] std::string build_duckdb_multi_csv_expr(
+    const std::vector<std::string>& file_paths,
+    const CsvSniffResult& base_sniff,
+    const CsvImportOptions& opts,
+    const std::vector<std::string>& protected_cols,
+    bool union_by_name,
+    bool include_filename_col) {
+    std::string expr = "read_csv(" + build_duckdb_path_list_literal(file_paths);
+    expr += ", delim = " + quote_literal(std::string(1, base_sniff.delimiter));
+    if (base_sniff.quote_char != '\0') {
+        expr += ", quote = " + quote_literal(std::string(1, base_sniff.quote_char));
+    }
+    expr += ", header = ";
+    expr += (base_sniff.has_header ? "true" : "false");
+    if (base_sniff.skip_rows > 0) {
+        expr += ", skip = " + std::to_string(base_sniff.skip_rows);
+    }
+    expr += ", auto_detect = true";
+    if (union_by_name) {
+        expr += ", union_by_name = true";
+    }
+    if (include_filename_col) {
+        expr += ", filename = '__aurry_src_filename'";
+    }
+
+    std::vector<std::string> varchar_cols;
+    std::unordered_set<std::string> seen;
+    for (const auto& col : protected_cols) {
+        if (!col.empty() && seen.insert(col).second) {
+            varchar_cols.push_back(col);
+        }
+    }
+    for (const auto& forced : opts.force_varchar_columns) {
+        if (!forced.empty() && seen.insert(forced).second) {
+            varchar_cols.push_back(forced);
+        }
+    }
+    if (!varchar_cols.empty()) {
+        expr += ", types = {";
+        for (size_t i = 0; i < varchar_cols.size(); ++i) {
+            if (i > 0) expr += ", ";
+            expr += quote_literal(varchar_cols[i]) + ": 'VARCHAR'";
+        }
+        expr += "}";
+    }
+
+    expr += ")";
+    return expr;
+}
+
+// 构造从 DuckDB 原生多文件列表读取器提取 _source_file 的投影 SQL（保留用户原始 filename 列且防 _source_file 冲突）
+[[nodiscard]] std::string build_native_folder_select_sql(
+    const std::string& reader_expr,
+    bool add_source_file_column,
+    bool already_has_source_file_col) {
+    if (!add_source_file_column) {
+        return "SELECT * FROM " + reader_expr;
+    }
+    std::string exclude_list = "\"__aurry_src_filename\"";
+    if (already_has_source_file_col) {
+        exclude_list += ", \"_source_file\"";
+    }
+    return "SELECT * EXCLUDE (" + exclude_list +
+           "), parse_filename(\"__aurry_src_filename\") AS \"_source_file\" FROM " + reader_expr;
+}
+
 // 为 DuckDB read_csv(...) 构造精确安全表达式（显式注入 types={'col':'VARCHAR'} 长编码保护）
 [[nodiscard]] std::string build_duckdb_read_csv_expr(
     std::string_view file_path,
@@ -1457,16 +1558,19 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
         }
 
         case SourceFormat::Parquet: {
-            std::string reader_sql = "read_parquet(" + quote_literal(req.path) + ")";
+            std::string reader_sql =
+                "read_parquet(" + quote_literal(req.path) + ", hive_partitioning = true)";
             const bool is_view = (req.mode == ImportMode::ExternalView);
             std::string ddl = replace_kw + (is_view ? "VIEW " : "TABLE ") +
                               quote_ident(target_name) + " AS SELECT * FROM " + reader_sql;
             AURRY_TRY_VOID(engine_->execute_ddl(ddl));
 
             AURRY_TRY(desc, engine_->describe_sql("SELECT * FROM " + quote_ident(target_name)));
-            // Parquet 页脚读取行数极快（O(1)）
+            // O(1) 通过 parquet_file_metadata 页脚元数据获取精确行数（无需扫描列数据）
             int64_t row_cnt = -1;
-            if (auto r = engine_->count_rows("SELECT * FROM " + quote_ident(target_name))) {
+            if (auto meta_cnt = query_parquet_metadata_row_count(engine_, {req.path})) {
+                row_cnt = *meta_cnt;
+            } else if (auto r = engine_->count_rows("SELECT * FROM " + quote_ident(target_name))) {
                 row_cnt = *r;
             }
             const double elapsed_ms =
@@ -1770,6 +1874,223 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
             }
 
             const bool is_view = (req.mode == ImportMode::ExternalView);
+            const size_t total_files = fprev.matched_files.size();
+
+            // 检测是否全部匹配文件属于同一 DuckDB 原生多文件列表格式（Parquet / JSON / UTF-8 CSV）
+            const SourceFormat first_fmt = detect_format(fprev.matched_files.front());
+            bool all_same_format = true;
+            for (size_t i = 1; i < total_files; ++i) {
+                if (detect_format(fprev.matched_files[i]) != first_fmt) {
+                    all_same_format = false;
+                    break;
+                }
+            }
+
+            // ------------------------------------------------------------------
+            // DuckDB 2.0.1 原生多文件并行快速路径 1：同质 Parquet 文件夹
+            // （read_parquet([...], union_by_name, hive_partitioning=true, filename='__aurry_src_filename')
+            //   + O(1) parquet_file_metadata 精确总行数，彻底消除 N 路 UNION ALL 计划膨胀）
+            // ------------------------------------------------------------------
+            if (all_same_format && first_fmt == SourceFormat::Parquet) {
+                if (on_progress &&
+                    !on_progress(0.25, "正在通过 DuckDB 原生并行读取器合并 Parquet 文件夹...")) {
+                    return Error::make(ErrorCode::Cancelled, "用户已取消文件夹批量导入");
+                }
+                std::string reader =
+                    "read_parquet(" + build_duckdb_path_list_literal(fprev.matched_files);
+                if (req.folder.union_by_name) {
+                    reader += ", union_by_name = true";
+                }
+                reader += ", hive_partitioning = true";
+                if (req.folder.add_source_file_column) {
+                    reader += ", filename = '__aurry_src_filename'";
+                }
+                reader += ")";
+
+                bool has_src_col = false;
+                if (req.folder.add_source_file_column) {
+                    if (auto probe = engine_->describe_sql("SELECT * FROM " + reader); probe.has_value()) {
+                        has_src_col = std::any_of(
+                            probe->begin(), probe->end(),
+                            [](const ColumnSchema& c) { return c.name == "_source_file"; });
+                    }
+                }
+                std::string select_sql = build_native_folder_select_sql(
+                    reader, req.folder.add_source_file_column, has_src_col);
+                std::string ddl = replace_kw + (is_view ? "VIEW " : "TABLE ") +
+                                  quote_ident(target_name) + " AS\n" + select_sql;
+                AURRY_TRY_VOID(engine_->execute_ddl(ddl));
+
+                AURRY_TRY(desc, engine_->describe_sql("SELECT * FROM " + quote_ident(target_name)));
+                int64_t row_cnt = -1;
+                if (auto meta_cnt = query_parquet_metadata_row_count(engine_, fprev.matched_files)) {
+                    row_cnt = *meta_cnt;
+                } else if (!is_view) {
+                    if (auto r = engine_->count_rows("SELECT * FROM " + quote_ident(target_name))) {
+                        row_cnt = *r;
+                    }
+                }
+                const double elapsed_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                        .count();
+                if (on_progress) on_progress(1.0, "Parquet 文件夹原生并行合并完成");
+                return ImportResult{target_name,
+                                    req.mode,
+                                    row_cnt,
+                                    static_cast<int32_t>(desc.size()),
+                                    elapsed_ms,
+                                    {},
+                                    std::vector<std::string>{target_name}};
+            }
+
+            // ------------------------------------------------------------------
+            // DuckDB 2.0.1 原生多文件并行快速路径 2：同质 JSON / NDJSON 文件夹
+            // （read_json_auto([...], union_by_name, filename='__aurry_src_filename')）
+            // ------------------------------------------------------------------
+            if (all_same_format && first_fmt == SourceFormat::Json) {
+                if (on_progress &&
+                    !on_progress(0.25, "正在通过 DuckDB 原生并行读取器合并 JSON 文件夹...")) {
+                    return Error::make(ErrorCode::Cancelled, "用户已取消文件夹批量导入");
+                }
+                std::string reader =
+                    "read_json_auto(" + build_duckdb_path_list_literal(fprev.matched_files);
+                if (req.folder.union_by_name) {
+                    reader += ", union_by_name = true";
+                }
+                if (req.folder.add_source_file_column) {
+                    reader += ", filename = '__aurry_src_filename'";
+                }
+                reader += ")";
+
+                bool has_src_col = false;
+                if (req.folder.add_source_file_column) {
+                    if (auto probe = engine_->describe_sql("SELECT * FROM " + reader); probe.has_value()) {
+                        has_src_col = std::any_of(
+                            probe->begin(), probe->end(),
+                            [](const ColumnSchema& c) { return c.name == "_source_file"; });
+                    }
+                }
+                std::string select_sql = build_native_folder_select_sql(
+                    reader, req.folder.add_source_file_column, has_src_col);
+                std::string ddl = replace_kw + (is_view ? "VIEW " : "TABLE ") +
+                                  quote_ident(target_name) + " AS\n" + select_sql;
+                AURRY_TRY_VOID(engine_->execute_ddl(ddl));
+
+                AURRY_TRY(desc, engine_->describe_sql("SELECT * FROM " + quote_ident(target_name)));
+                int64_t row_cnt = -1;
+                if (!is_view) {
+                    if (auto r = engine_->count_rows("SELECT * FROM " + quote_ident(target_name))) {
+                        row_cnt = *r;
+                    }
+                }
+                const double elapsed_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                        .count();
+                if (on_progress) on_progress(1.0, "JSON 文件夹原生并行合并完成");
+                return ImportResult{target_name,
+                                    req.mode,
+                                    row_cnt,
+                                    static_cast<int32_t>(desc.size()),
+                                    elapsed_ms,
+                                    {},
+                                    std::vector<std::string>{target_name}};
+            }
+
+            // ------------------------------------------------------------------
+            // DuckDB 2.0.1 原生多文件并行快速路径 3：同质纯 UTF-8 CSV 文件夹
+            // （统一分隔符/引号/表头/跳过行且全员 UTF-8 时，合并全员长编码 VARCHAR 保护并集
+            //   直接调用单条 read_csv([...], union_by_name, filename='__aurry_src_filename', types={...})；
+            //   一旦检测到 GBK/GB18030/UTF-16 或异构分隔符/skip_rows，自动无缝回退至逐文件转码 UNION ALL 路径！）
+            // ------------------------------------------------------------------
+            if (all_same_format && first_fmt == SourceFormat::Csv) {
+                std::vector<CsvSniffResult> sniffs;
+                sniffs.reserve(total_files);
+                bool can_use_native_multi_csv = true;
+                std::vector<std::string> union_protected_ids;
+                std::unordered_set<std::string> seen_union_protected;
+                bool any_has_source_file_col = false;
+
+                for (size_t i = 0; i < total_files; ++i) {
+                    const std::string& fpath = fprev.matched_files[i];
+                    if (on_progress) {
+                        double p = 0.05 + 0.35 * (static_cast<double>(i) /
+                                                  static_cast<double>(std::max<size_t>(1, total_files)));
+                        if (!on_progress(p, "正在探测 CSV 编码与长编码保护列...")) {
+                            return Error::make(ErrorCode::Cancelled, "用户已取消文件夹批量导入");
+                        }
+                    }
+                    AURRY_TRY(sniff, CsvSniffer::sniff_file(fpath, req.folder.csv_options, 100));
+                    const bool is_utf8 = (sniff.detected_encoding == FileEncoding::Utf8 ||
+                                          sniff.detected_encoding == FileEncoding::Utf8Bom);
+                    for (const auto& col : sniff.columns) {
+                        if (col.is_code_like && seen_union_protected.insert(col.name).second) {
+                            union_protected_ids.push_back(col.name);
+                        }
+                        if (col.name == "_source_file") {
+                            any_has_source_file_col = true;
+                        }
+                    }
+                    for (const auto& pid : sniff.protected_id_columns) {
+                        if (seen_union_protected.insert(pid).second) {
+                            union_protected_ids.push_back(pid);
+                        }
+                    }
+                    if (!is_utf8 || !sniff.has_header) {
+                        can_use_native_multi_csv = false;
+                    } else if (!sniffs.empty()) {
+                        const auto& base = sniffs.front();
+                        if (sniff.delimiter != base.delimiter ||
+                            sniff.quote_char != base.quote_char ||
+                            sniff.skip_rows != base.skip_rows) {
+                            can_use_native_multi_csv = false;
+                        }
+                    }
+                    sniffs.push_back(std::move(sniff));
+                    if (!can_use_native_multi_csv) {
+                        break; // 尽早退出探测并回退至混合编码/异构逐文件安全路径
+                    }
+                }
+
+                if (can_use_native_multi_csv && !sniffs.empty()) {
+                    if (on_progress &&
+                        !on_progress(0.55, "正在通过 DuckDB 原生多文件 CSV 读取器并行合并...")) {
+                        return Error::make(ErrorCode::Cancelled, "用户已取消文件夹批量导入");
+                    }
+                    std::string reader = build_duckdb_multi_csv_expr(
+                        fprev.matched_files, sniffs.front(), req.folder.csv_options,
+                        union_protected_ids, req.folder.union_by_name,
+                        req.folder.add_source_file_column);
+                    std::string select_sql = build_native_folder_select_sql(
+                        reader, req.folder.add_source_file_column, any_has_source_file_col);
+                    std::string ddl = replace_kw + (is_view ? "VIEW " : "TABLE ") +
+                                      quote_ident(target_name) + " AS\n" + select_sql;
+                    AURRY_TRY_VOID(engine_->execute_ddl(ddl));
+
+                    AURRY_TRY(desc, engine_->describe_sql("SELECT * FROM " + quote_ident(target_name)));
+                    int64_t row_cnt = -1;
+                    if (!is_view) {
+                        if (auto r = engine_->count_rows("SELECT * FROM " + quote_ident(target_name))) {
+                            row_cnt = *r;
+                        }
+                    }
+                    const double elapsed_ms =
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+                    if (on_progress) on_progress(1.0, "CSV 文件夹原生并行合并完成");
+                    return ImportResult{target_name,
+                                        req.mode,
+                                        row_cnt,
+                                        static_cast<int32_t>(desc.size()),
+                                        elapsed_ms,
+                                        std::move(union_protected_ids),
+                                        std::vector<std::string>{target_name}};
+                }
+            }
+
+            // ------------------------------------------------------------------
+            // 通用安全回退路径：混合编码（含 GBK/GB18030/UTF-16）、混合格式或 XLSX 文件夹
+            // ------------------------------------------------------------------
             const std::string union_op =
                 req.folder.union_by_name ? "\nUNION ALL BY NAME\n" : "\nUNION ALL\n";
 
@@ -1779,7 +2100,6 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
             std::vector<std::string> all_protected_ids;
             std::unordered_set<std::string> seen_protected;
 
-            const size_t total_files = fprev.matched_files.size();
             for (size_t i = 0; i < total_files; ++i) {
                 const std::string& fpath = fprev.matched_files[i];
                 const std::string fname = fs::path(fpath).filename().string();

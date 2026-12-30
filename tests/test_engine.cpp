@@ -46,7 +46,8 @@ void test_offline_config_and_settings() {
     auto r = engine->execute_sync(
         "SELECT name, value FROM duckdb_settings() "
         "WHERE name IN ('autoinstall_known_extensions', 'autoload_known_extensions', "
-        "'enable_progress_bar', 'preserve_insertion_order', 'temp_directory') "
+        "'enable_progress_bar', 'enable_progress_bar_print', 'preserve_insertion_order', "
+        "'temp_directory', 'cache_local_files', 'default_null_order', 'parquet_metadata_cache') "
         "ORDER BY name;");
     AURRY_EXPECT_TRUE(r.has_value());
     if (!r.has_value()) return;
@@ -54,8 +55,12 @@ void test_offline_config_and_settings() {
     bool saw_autoinstall = false;
     bool saw_autoload = false;
     bool saw_progress = false;
+    bool saw_progress_print = false;
     bool saw_preserve = false;
     bool saw_tempdir = false;
+    bool saw_cache_local = false;
+    bool saw_null_order = false;
+    bool saw_parquet_cache = false;
     for (const auto& row : r->rows) {
         const auto& k = row[0].text;
         const auto& v = row[1].text;
@@ -67,6 +72,9 @@ void test_offline_config_and_settings() {
             AURRY_EXPECT_EQ(v, std::string("false"));
         } else if (k == "enable_progress_bar") {
             saw_progress = true;
+            AURRY_EXPECT_EQ(v, std::string("true"));
+        } else if (k == "enable_progress_bar_print") {
+            saw_progress_print = true;
             AURRY_EXPECT_EQ(v, std::string("false"));
         } else if (k == "preserve_insertion_order") {
             saw_preserve = true;
@@ -74,13 +82,32 @@ void test_offline_config_and_settings() {
         } else if (k == "temp_directory") {
             saw_tempdir = true;
             AURRY_EXPECT_EQ(v, engine->temp_directory());
+        } else if (k == "cache_local_files") {
+            saw_cache_local = true;
+            AURRY_EXPECT_EQ(v, std::string("true"));
+        } else if (k == "default_null_order") {
+            saw_null_order = true;
+            AURRY_EXPECT_EQ(v, std::string("NULLS_LAST"));
+        } else if (k == "parquet_metadata_cache") {
+            saw_parquet_cache = true;
+            AURRY_EXPECT_EQ(v, std::string("true"));
         }
     }
     AURRY_EXPECT_TRUE(saw_autoinstall);
     AURRY_EXPECT_TRUE(saw_autoload);
     AURRY_EXPECT_TRUE(saw_progress);
+    AURRY_EXPECT_TRUE(saw_progress_print);
     AURRY_EXPECT_TRUE(saw_preserve);
     AURRY_EXPECT_TRUE(saw_tempdir);
+    AURRY_EXPECT_TRUE(saw_cache_local);
+    AURRY_EXPECT_TRUE(saw_null_order);
+    AURRY_EXPECT_TRUE(saw_parquet_cache);
+
+    // 验证默认 RAM-aware "auto" EngineConfig 正常启动
+    auto auto_engine = create_duckdb_engine();
+    AURRY_EXPECT_TRUE(auto_engine != nullptr);
+    auto ping = auto_engine->execute_sync("SELECT 1 AS ok;");
+    AURRY_EXPECT_TRUE(ping.has_value());
 }
 
 // ============================================================================
@@ -1049,6 +1076,731 @@ void test_one_million_row_benchmark() {
     }
 }
 
+// ============================================================================
+// 10. v5 响应式通信专项测试：cancel_prefix() / 4 泳道并发 / 2 阶段渐进画像 /
+//     全局 min_num/max_num / 单查询 duckdb_columns() 快照 / EXPLAIN 脱敏
+// ============================================================================
+void test_v5_reactive_engine_upgrades(const std::string& tmp_dir) {
+    auto engine = create_duckdb_engine();
+    AURRY_EXPECT_TRUE(engine->open_scratch().has_value());
+    const uint64_t epoch0 = engine->mutation_epoch();
+
+    AURRY_EXPECT_TRUE(engine->execute_ddl(
+        "CREATE TABLE v5_orders ("
+        "  order_no VARCHAR,"
+        "  region VARCHAR,"
+        "  amount DECIMAL(18,2),"
+        "  qty INTEGER,"
+        "  biz_date DATE,"
+        "  ts TIMESTAMP"
+        ");"
+        "INSERT INTO v5_orders VALUES"
+        "  ('000202500000000001', '华东', 1250.50, 3, DATE '2025-01-05', TIMESTAMP '2025-01-05 10:00:00'),"
+        "  ('000202500000000002', '华南', -420.25, 1, DATE '2025-02-10', TIMESTAMP '2025-02-10 11:30:00'),"
+        "  ('000202500000000003', '华东', 9800.00, 9, DATE '2025-03-15', TIMESTAMP '2025-03-15 14:45:12'),"
+        "  ('000202500000000004', NULL,   NULL,    NULL, NULL, NULL);"
+        "CREATE VIEW v5_orders_view AS SELECT order_no, region, amount FROM v5_orders;"
+    ).has_value());
+    AURRY_EXPECT_TRUE(engine->mutation_epoch() > epoch0);
+
+    // 10.1 向量化 DataChunk 提取保真验证（18 位前导零编码 + 负/正 DECIMAL + NULL + 日期时间）
+    {
+        auto res = engine->execute_sync("SELECT * FROM v5_orders ORDER BY order_no;");
+        AURRY_EXPECT_TRUE(res.has_value());
+        if (res.has_value() && res->rows.size() == 4) {
+            AURRY_EXPECT_EQ(res->rows[0][0].text, std::string("000202500000000001"));
+            AURRY_EXPECT_EQ(res->rows[0][2].text, std::string("1250.50"));
+            AURRY_EXPECT_TRUE(res->rows[0][2].numeric_hint.has_value());
+            AURRY_EXPECT_TRUE(approx_eq(*res->rows[0][2].numeric_hint, 1250.50));
+            AURRY_EXPECT_EQ(res->rows[1][2].text, std::string("-420.25"));
+            AURRY_EXPECT_EQ(res->rows[2][2].text, std::string("9800.00"));
+            AURRY_EXPECT_EQ(res->rows[2][4].text, std::string("2025-03-15"));
+            AURRY_EXPECT_EQ(res->rows[2][5].text, std::string("2025-03-15 14:45:12"));
+            AURRY_EXPECT_TRUE(res->rows[3][1].is_null);
+            AURRY_EXPECT_TRUE(res->rows[3][2].is_null);
+            AURRY_EXPECT_TRUE(res->columns[0].is_code_like);
+        }
+    }
+
+    // 10.2 < limit 快速路径（免二次 COUNT(*)）仍精确返回 total_rows
+    {
+        auto pg = engine->fetch_page_sync("SELECT * FROM v5_orders", 0, 256, true);
+        AURRY_EXPECT_TRUE(pg.has_value());
+        if (pg.has_value()) {
+            AURRY_EXPECT_EQ(pg->rows.size(), static_cast<size_t>(4));
+            AURRY_EXPECT_EQ(pg->total_rows, int64_t{4});
+        }
+    }
+
+    // 10.3 cancel_prefix("sheet_42:") 与 cancel_group("sheet_42") 精确中断全部带后缀子查询（P0 修复验证）
+    {
+        const std::string heavy_sql =
+            "SELECT SUM(length(sha256(CAST(a.i * 100000 + b.j AS VARCHAR)))) AS h "
+            "FROM range(30000) a(i) CROSS JOIN range(1000) b(j)";
+
+        std::promise<Result<QueryPage>> p_init;
+        std::promise<Result<QueryPage>> p_page0;
+        std::promise<Result<ExplainNode>> p_exp;
+        auto f_init = p_init.get_future();
+        auto f_page0 = p_page0.get_future();
+        auto f_exp = p_exp.get_future();
+
+        (void)engine->submit_page(
+            QueryLane::Interactive, "sheet_42:init", heavy_sql, 0, 50, false,
+            [&p_init](Result<QueryPage> r) { p_init.set_value(std::move(r)); });
+        (void)engine->submit_page(
+            QueryLane::Interactive, "sheet_42:p0", heavy_sql, 50, 50, false,
+            [&p_page0](Result<QueryPage> r) { p_page0.set_value(std::move(r)); });
+        (void)engine->submit_explain_analyze(
+            "sheet_42:explain", heavy_sql,
+            [&p_exp](Result<ExplainNode> r) { p_exp.set_value(std::move(r)); });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        const auto t_cancel = std::chrono::steady_clock::now();
+        engine->cancel_prefix("sheet_42:");
+
+        AURRY_EXPECT_TRUE(f_init.wait_for(std::chrono::milliseconds(1500)) == std::future_status::ready);
+        AURRY_EXPECT_TRUE(f_page0.wait_for(std::chrono::milliseconds(1500)) == std::future_status::ready);
+        AURRY_EXPECT_TRUE(f_exp.wait_for(std::chrono::milliseconds(1500)) == std::future_status::ready);
+        const double cancel_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cancel)
+                .count();
+        std::cout << "[bench] cancel_prefix 跨泳道 3 并发重查询中断耗时: " << cancel_ms << " ms\n";
+        AURRY_EXPECT_TRUE(cancel_ms < 800.0);
+
+        auto r_init = f_init.get();
+        auto r_page0 = f_page0.get();
+        auto r_exp = f_exp.get();
+        AURRY_EXPECT_FALSE(r_init.has_value());
+        AURRY_EXPECT_FALSE(r_page0.has_value());
+        AURRY_EXPECT_FALSE(r_exp.has_value());
+        if (!r_init.has_value()) AURRY_EXPECT_TRUE(r_init.error().code == ErrorCode::Cancelled);
+        if (!r_page0.has_value()) AURRY_EXPECT_TRUE(r_page0.error().code == ErrorCode::Cancelled);
+        if (!r_exp.has_value()) AURRY_EXPECT_TRUE(r_exp.error().code == ErrorCode::Cancelled);
+    }
+
+    // 10.4 4 泳道并发互不阻塞（Sql 重查询运行期间 Interactive + Profile + CatalogIo 均毫秒返回）
+    {
+        const std::string heavy_sql =
+            "SELECT SUM(length(sha256(CAST(a.i * 100000 + b.j AS VARCHAR)))) AS h "
+            "FROM range(30000) a(i) CROSS JOIN range(1000) b(j)";
+        std::promise<Result<QueryResultTable>> p_sql;
+        auto f_sql = p_sql.get_future();
+        auto h_sql = engine->submit_query(
+            QueryLane::Sql, "sql_heavy_lane", heavy_sql, 10,
+            [&p_sql](Result<QueryResultTable> r) { p_sql.set_value(std::move(r)); });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+
+        std::promise<Result<QueryPage>> p_inter;
+        std::promise<Result<ColumnFullProfile>> p_prof;
+        std::promise<Result<void>> p_ddl;
+        auto f_inter = p_inter.get_future();
+        auto f_prof = p_prof.get_future();
+        auto f_ddl = p_ddl.get_future();
+
+        (void)engine->submit_page(
+            QueryLane::Interactive, "lane_test:grid", "SELECT * FROM v5_orders", 0, 10, true,
+            [&p_inter](Result<QueryPage> r) { p_inter.set_value(std::move(r)); });
+        (void)engine->submit_profile_column_full(
+            "lane_test:prof", "SELECT * FROM v5_orders", "amount", 10,
+            [&p_prof](Result<ColumnFullProfile> r) { p_prof.set_value(std::move(r)); });
+        (void)engine->submit_ddl(
+            "lane_test:ddl", "CREATE TABLE IF NOT EXISTS v5_lane_marker (x INT);",
+            [&p_ddl](Result<void> r) { p_ddl.set_value(std::move(r)); });
+
+        AURRY_EXPECT_TRUE(f_inter.wait_for(std::chrono::milliseconds(800)) == std::future_status::ready);
+        AURRY_EXPECT_TRUE(f_prof.wait_for(std::chrono::milliseconds(800)) == std::future_status::ready);
+        AURRY_EXPECT_TRUE(f_ddl.wait_for(std::chrono::milliseconds(800)) == std::future_status::ready);
+        AURRY_EXPECT_TRUE(f_inter.get().has_value());
+        AURRY_EXPECT_TRUE(f_prof.get().has_value());
+        AURRY_EXPECT_TRUE(f_ddl.get().has_value());
+
+        h_sql.cancel();
+        AURRY_EXPECT_TRUE(f_sql.wait_for(std::chrono::milliseconds(1500)) == std::future_status::ready);
+        (void)f_sql.get();
+    }
+
+    // 10.5 2 阶段渐进画像流 + 全局 min_num/max_num + 子集列画像
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        int batch_calls = 0;
+        bool saw_stage1_bounds = false;
+        bool finished = false;
+        std::vector<ColumnBriefProfile> last_batch;
+
+        (void)engine->submit_profile_columns_brief_stream(
+            "stream_prof_test",
+            "SELECT * FROM v5_orders",
+            {2, 1}, // 优先 amount 与 region
+            16,
+            [&](std::vector<ColumnBriefProfile> batch, bool is_final) {
+                std::lock_guard<std::mutex> lk(mu);
+                ++batch_calls;
+                if (batch_calls == 1) {
+                    // Stage 1 返回全列基础统计 + 全局 min_num/max_num（用于 2.5px 微条校准）
+                    for (const auto& p : batch) {
+                        if (p.column_name == "amount" && p.min_num.has_value() && p.max_num.has_value()) {
+                            if (approx_eq(*p.min_num, -420.25) && approx_eq(*p.max_num, 9800.0)) {
+                                saw_stage1_bounds = true;
+                            }
+                        }
+                    }
+                }
+                last_batch = std::move(batch);
+                if (is_final) {
+                    finished = true;
+                    cv.notify_all();
+                }
+            },
+            [&](Error) {
+                std::lock_guard<std::mutex> lk(mu);
+                finished = true;
+                cv.notify_all();
+            });
+
+        std::unique_lock<std::mutex> lk(mu);
+        AURRY_EXPECT_TRUE(cv.wait_for(lk, std::chrono::seconds(2), [&]() { return finished; }));
+        AURRY_EXPECT_TRUE(batch_calls >= 2);
+        AURRY_EXPECT_TRUE(saw_stage1_bounds);
+
+        // 子集列画像仅返回请求的 2 列
+        auto sub = engine->profile_columns_brief_subset("SELECT * FROM v5_orders", {0, 2}, 16);
+        AURRY_EXPECT_TRUE(sub.has_value());
+        if (sub.has_value()) {
+            AURRY_EXPECT_EQ(sub->size(), static_cast<size_t>(2));
+            AURRY_EXPECT_EQ((*sub)[0].column_name, std::string("order_no"));
+            AURRY_EXPECT_EQ((*sub)[1].column_name, std::string("amount"));
+            AURRY_EXPECT_TRUE((*sub)[1].max_num.has_value());
+            AURRY_EXPECT_TRUE(approx_eq(*(*sub)[1].max_num, 9800.0));
+        }
+    }
+
+    // 10.6 单查询 duckdb_columns() 目录快照验证
+    {
+        std::promise<Result<CatalogSnapshot>> p_cat;
+        auto f_cat = p_cat.get_future();
+        (void)engine->submit_catalog_snapshot(
+            "cat_snap_test",
+            [&p_cat](Result<CatalogSnapshot> r) { p_cat.set_value(std::move(r)); });
+        AURRY_EXPECT_TRUE(f_cat.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        auto snap = f_cat.get();
+        AURRY_EXPECT_TRUE(snap.has_value());
+        if (snap.has_value()) {
+            AURRY_EXPECT_TRUE(snap->relations.size() >= 2);
+            AURRY_EXPECT_TRUE(snap->schemas_by_relation.contains("v5_orders"));
+            AURRY_EXPECT_EQ(snap->schemas_by_relation.at("v5_orders").size(), static_cast<size_t>(6));
+            AURRY_EXPECT_TRUE(snap->schemas_by_relation.at("v5_orders")[0].is_code_like);
+            AURRY_EXPECT_TRUE(snap->schemas_by_relation.at("v5_orders")[2].category ==
+                              LogicalCategory::Decimal);
+            AURRY_EXPECT_TRUE(snap->schemas_by_relation.contains("v5_orders_view"));
+            AURRY_EXPECT_EQ(snap->schemas_by_relation.at("v5_orders_view").size(), static_cast<size_t>(3));
+        }
+    }
+
+    // 10.7 EXPLAIN ANALYZE 持久化长工作区库名脱敏验证（严禁泄露 <long_db>.main.v5_orders）
+    {
+        const std::string long_db =
+            (fs::path(tmp_dir) / "very_long_annual_enterprise_workspace_2025_q4.aurrydb").string();
+        AURRY_EXPECT_TRUE(engine->save_as(long_db).has_value());
+
+        auto exp = engine->explain_analyze(
+            "SELECT region, SUM(amount) FROM v5_orders GROUP BY region;");
+        AURRY_EXPECT_TRUE(exp.has_value());
+        if (exp.has_value()) {
+            bool saw_leak = false;
+            bool saw_clean_table = false;
+            auto walk = [&](auto& self, const ExplainNode& n) -> void {
+                if (n.extra_info.find("very_long_annual_enterprise_workspace_2025_q4") !=
+                        std::string::npos ||
+                    n.extra_info.find(".main.") != std::string::npos ||
+                    n.extra_info.find("memory.main.") != std::string::npos) {
+                    saw_leak = true;
+                }
+                if (n.extra_info.find("v5_orders") != std::string::npos) {
+                    saw_clean_table = true;
+                }
+                for (const auto& ch : n.children) self(self, ch);
+            };
+            walk(walk, *exp);
+            AURRY_EXPECT_FALSE(saw_leak);
+            AURRY_EXPECT_TRUE(saw_clean_table);
+        }
+    }
+}
+
+// ============================================================================
+// 11. Track B — DuckDB 2.0.1 超能力全栈验证（实时进度/内存、BindStatement、
+//     __aurry_memo 跨连接与落盘隔离、>=500K 草图剖析、原生 sql_auto_complete、
+//     结构化 ErrorData 行列定位、O(N) stream_query、ASOF/CUBE 持久化）
+// ============================================================================
+void test_v5_duckdb_superpowers_track_b(const std::string& tmp_dir) {
+    auto engine = create_duckdb_engine();
+    AURRY_EXPECT_TRUE(engine->open_scratch().has_value());
+
+    AURRY_EXPECT_TRUE(engine->execute_ddl(
+        "CREATE TABLE memo_src AS "
+        "SELECT i AS id, 'R_' || (i % 5)::VARCHAR AS region, (i * 1.5)::DOUBLE AS amount "
+        "FROM range(20000) t(i);"
+        "CREATE TABLE zh_tbl (\"金额\" DOUBLE, \"类别\" VARCHAR);"
+        "INSERT INTO zh_tbl VALUES (100.0, 'A'), (200.0, 'B');"
+    ).has_value());
+
+    // 11.1 全泳道会话设置一致性：preserve_insertion_order 锁定 true（无 GLOBAL 竞态），静默进度采集开启
+    {
+        std::promise<Result<QueryResultTable>> p_prof, p_inter;
+        auto f_prof = p_prof.get_future();
+        auto f_inter = p_inter.get_future();
+        const std::string q =
+            "SELECT current_setting('preserve_insertion_order')::VARCHAR, "
+            "current_setting('enable_progress_bar')::VARCHAR, "
+            "current_setting('enable_progress_bar_print')::VARCHAR;";
+        (void)engine->submit_query(
+            QueryLane::Profile, "chk_prof_order", q, 5,
+            [&p_prof](Result<QueryResultTable> r) { p_prof.set_value(std::move(r)); });
+        (void)engine->submit_query(
+            QueryLane::Interactive, "chk_inter_order", q, 5,
+            [&p_inter](Result<QueryResultTable> r) { p_inter.set_value(std::move(r)); });
+        AURRY_EXPECT_TRUE(f_prof.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        AURRY_EXPECT_TRUE(f_inter.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        auto r_prof = f_prof.get();
+        auto r_inter = f_inter.get();
+        AURRY_EXPECT_TRUE(r_prof.has_value());
+        AURRY_EXPECT_TRUE(r_inter.has_value());
+        if (r_prof.has_value() && !r_prof->rows.empty()) {
+            AURRY_EXPECT_EQ(r_prof->rows[0][0].text, std::string("true"));
+            AURRY_EXPECT_EQ(r_prof->rows[0][1].text, std::string("true"));
+            AURRY_EXPECT_EQ(r_prof->rows[0][2].text, std::string("false"));
+        }
+        if (r_inter.has_value() && !r_inter->rows.empty()) {
+            AURRY_EXPECT_EQ(r_inter->rows[0][0].text, std::string("true"));
+            AURRY_EXPECT_EQ(r_inter->rows[0][1].text, std::string("true"));
+            AURRY_EXPECT_EQ(r_inter->rows[0][2].text, std::string("false"));
+        }
+    }
+
+    // 11.2 实时无锁 QueryHandle::progress() 采集 + engine_memory_stats()
+    {
+        auto mem = engine->engine_memory_stats();
+        AURRY_EXPECT_TRUE(mem.has_value());
+        if (mem.has_value()) {
+            AURRY_EXPECT_TRUE(mem->memory_bytes >= 0);
+            AURRY_EXPECT_TRUE(mem->spill_bytes >= 0);
+        }
+
+        std::atomic<bool> done{false};
+        std::promise<Result<QueryResultTable>> p_prog;
+        auto f_prog = p_prog.get_future();
+        auto handle = engine->submit_query(
+            QueryLane::Sql, "live_progress_test",
+            "SELECT SUM(length(md5(CAST(i AS VARCHAR)))) FROM range(3000000) t(i);",
+            10,
+            [&](Result<QueryResultTable> r) {
+                done.store(true, std::memory_order_release);
+                p_prog.set_value(std::move(r));
+            });
+
+        int progress_samples = 0;
+        double max_pct = -1.0;
+        uint64_t max_rows = 0;
+        for (int iter = 0; iter < 400 && !done.load(std::memory_order_acquire); ++iter) {
+            auto snap = handle.progress();
+            if (snap.percentage >= 0.0 || snap.rows_processed > 0) {
+                ++progress_samples;
+                if (snap.percentage > max_pct) max_pct = snap.percentage;
+                if (snap.rows_processed > max_rows) max_rows = snap.rows_processed;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        AURRY_EXPECT_TRUE(f_prog.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        auto res = f_prog.get();
+        AURRY_EXPECT_TRUE(res.has_value());
+        std::cout << "[track-b] live QueryProgress samples=" << progress_samples
+                  << " max_pct=" << max_pct << "% max_rows=" << max_rows << "\n";
+        AURRY_EXPECT_TRUE(progress_samples > 0);
+        AURRY_EXPECT_TRUE(max_pct >= 0.0);
+    }
+
+    // 11.3 BindStatement 零执行模式内省 + PIVOT metadata_deferred 自动回退
+    {
+        auto d1 = engine->describe_sql(
+            "WITH cte AS (SELECT id, amount * 2 AS dbl_amt FROM memo_src) SELECT * FROM cte");
+        AURRY_EXPECT_TRUE(d1.has_value());
+        if (d1.has_value()) {
+            AURRY_EXPECT_EQ(d1->size(), static_cast<size_t>(2));
+            AURRY_EXPECT_EQ((*d1)[0].name, std::string("id"));
+            AURRY_EXPECT_EQ((*d1)[1].name, std::string("dbl_amt"));
+        }
+
+        auto d_piv = engine->describe_sql(
+            "PIVOT memo_src ON region USING SUM(amount)");
+        AURRY_EXPECT_TRUE(d_piv.has_value());
+        if (d_piv.has_value()) {
+            AURRY_EXPECT_TRUE(d_piv->size() >= 5);
+        }
+    }
+
+    // 11.4 __aurry_memo 跨 6 连接共享、用户目录不可见、LRU(6) 驱逐、epoch 自动失效与 save_as 零泄漏
+    {
+        const std::string prefix_sql =
+            "SELECT id, region, amount, SUM(amount) OVER (PARTITION BY region ORDER BY id) AS running_amt "
+            "FROM memo_src WHERE amount >= 100";
+
+        AURRY_EXPECT_FALSE(engine->lookup_prefix_memo(prefix_sql).has_value());
+
+        auto memo_res = engine->ensure_prefix_memo_sync(prefix_sql);
+        AURRY_EXPECT_TRUE(memo_res.has_value());
+        if (!memo_res.has_value()) return;
+        const std::string memo_ref = *memo_res;
+        AURRY_EXPECT_TRUE(memo_ref.find("__aurry_memo") != std::string::npos);
+
+        // O(1) 缓存命中
+        auto hit = engine->lookup_prefix_memo(prefix_sql);
+        AURRY_EXPECT_TRUE(hit.has_value());
+        if (hit.has_value()) {
+            AURRY_EXPECT_EQ(*hit, memo_ref);
+        }
+
+        // 跨 Interactive / Profile / Sql 三个不同泳道连接并发读取同一 __aurry_memo 表
+        std::promise<Result<QueryPage>> p1;
+        std::promise<Result<QueryResultTable>> p2, p3;
+        auto f1 = p1.get_future();
+        auto f2 = p2.get_future();
+        auto f3 = p3.get_future();
+        const std::string q_memo = "SELECT COUNT(*)::BIGINT AS c FROM " + memo_ref;
+        (void)engine->submit_page(
+            QueryLane::Interactive, "memo_read_1", q_memo, 0, 10, false,
+            [&p1](Result<QueryPage> r) { p1.set_value(std::move(r)); });
+        (void)engine->submit_query(
+            QueryLane::Profile, "memo_read_2", q_memo, 10,
+            [&p2](Result<QueryResultTable> r) { p2.set_value(std::move(r)); });
+        (void)engine->submit_query(
+            QueryLane::Sql, "memo_read_3", q_memo, 10,
+            [&p3](Result<QueryResultTable> r) { p3.set_value(std::move(r)); });
+        AURRY_EXPECT_TRUE(f1.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        AURRY_EXPECT_TRUE(f2.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        AURRY_EXPECT_TRUE(f3.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        auto r1 = f1.get();
+        auto r2 = f2.get();
+        auto r3 = f3.get();
+        AURRY_EXPECT_TRUE(r1.has_value());
+        AURRY_EXPECT_TRUE(r2.has_value());
+        AURRY_EXPECT_TRUE(r3.has_value());
+        if (r1.has_value() && r2.has_value() && r3.has_value()) {
+            AURRY_EXPECT_EQ(r1->rows[0][0].text, r2->rows[0][0].text);
+            AURRY_EXPECT_EQ(r2->rows[0][0].text, r3->rows[0][0].text);
+        }
+
+        // 目录与快照完全不暴露 __aurry_memo
+        auto rels = engine->list_relations();
+        AURRY_EXPECT_TRUE(rels.has_value());
+        if (rels.has_value()) {
+            for (const auto& rel : *rels) {
+                AURRY_EXPECT_TRUE(rel.name.find("m_") != 0);
+                AURRY_EXPECT_TRUE(rel.name.find("__aurry_memo") == std::string::npos);
+            }
+        }
+
+        // LRU 6 表上限驱逐验证：再写入 7 个新前缀，最早的 prefix_sql 被自动驱逐
+        for (int i = 0; i < 7; ++i) {
+            auto r = engine->ensure_prefix_memo_sync(
+                "SELECT id FROM memo_src WHERE id < " + std::to_string(100 + i));
+            AURRY_EXPECT_TRUE(r.has_value());
+        }
+        AURRY_EXPECT_FALSE(engine->lookup_prefix_memo(prefix_sql).has_value());
+
+        // 异步 submit_ensure_prefix_memo + save_as 零泄漏验证
+        std::promise<Result<std::string>> p_memo;
+        auto f_memo = p_memo.get_future();
+        (void)engine->submit_ensure_prefix_memo(
+            "memo_async_grp", prefix_sql,
+            [&p_memo](Result<std::string> r) { p_memo.set_value(std::move(r)); });
+        AURRY_EXPECT_TRUE(f_memo.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        auto m_async = f_memo.get();
+        AURRY_EXPECT_TRUE(m_async.has_value());
+        AURRY_EXPECT_TRUE(engine->lookup_prefix_memo(prefix_sql).has_value());
+
+        const std::string saved_path = (fs::path(tmp_dir) / "memo_isolation_check.aurrydb").string();
+        AURRY_EXPECT_TRUE(engine->save_as(saved_path).has_value());
+
+        // 重新在全新引擎打开已保存文件：不含任何 __aurry_memo 表
+        auto verifier = create_duckdb_engine();
+        AURRY_EXPECT_TRUE(verifier->open_file(saved_path).has_value());
+        auto v_rels = verifier->list_relations();
+        AURRY_EXPECT_TRUE(v_rels.has_value());
+        if (v_rels.has_value()) {
+            for (const auto& rel : *v_rels) {
+                AURRY_EXPECT_TRUE(rel.name.find("m_") != 0);
+            }
+        }
+
+        // DDL 递增 mutation_epoch -> O(1) 自动失效
+        auto m_again = engine->ensure_prefix_memo_sync(prefix_sql);
+        AURRY_EXPECT_TRUE(m_again.has_value());
+        AURRY_EXPECT_TRUE(engine->lookup_prefix_memo(prefix_sql).has_value());
+        AURRY_EXPECT_TRUE(engine->execute_ddl("CREATE TABLE memo_epoch_bump (x INT);").has_value());
+        AURRY_EXPECT_FALSE(engine->lookup_prefix_memo(prefix_sql).has_value());
+    }
+
+    // 11.5 >=500K 行自适应草图剖析（HLL + T-Digest 数组分位 + 单扫 HISTOGRAM + APPROX_TOP_K）
+    {
+        AURRY_EXPECT_TRUE(engine->execute_ddl(
+            "CREATE TABLE big_sketch_t AS "
+            "SELECT "
+            "  i::BIGINT AS id, "
+            "  'CAT_' || (i % 10)::VARCHAR AS low_cat, "
+            "  'SKU_' || (i % 30000)::VARCHAR AS high_cat, "
+            "  ((i % 10000) * 0.5)::DOUBLE AS val "
+            "FROM range(600000) t(i);"
+        ).has_value());
+
+        const auto t0 = std::chrono::steady_clock::now();
+        auto brief = engine->profile_columns_brief("SELECT * FROM big_sketch_t", 16);
+        const double brief_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                .count();
+        AURRY_EXPECT_TRUE(brief.has_value());
+        if (brief.has_value()) {
+            AURRY_EXPECT_EQ(brief->size(), static_cast<size_t>(4));
+            AURRY_EXPECT_TRUE((*brief)[0].is_approximate);
+            AURRY_EXPECT_EQ((*brief)[0].total_count, int64_t{600000});
+            AURRY_EXPECT_EQ((*brief)[1].distinct_count, int64_t{10});
+            // 高基数分类列 (>10K) 经 APPROX_TOP_K 返回非空 Top-6
+            AURRY_EXPECT_TRUE(!(*brief)[2].bins.empty());
+            AURRY_EXPECT_TRUE((*brief)[2].is_approximate);
+            // 数值列单扫 HISTOGRAM 16 分箱精确合计 600,000
+            AURRY_EXPECT_EQ((*brief)[3].bins.size(), static_cast<size_t>(16));
+            int64_t hsum = 0;
+            for (const auto& b : (*brief)[3].bins) hsum += b.count;
+            AURRY_EXPECT_EQ(hsum, int64_t{600000});
+            std::cout << "[track-b] 600K 行自适应草图 Brief 画像: " << brief_ms << " ms\n";
+        }
+
+        const auto t1 = std::chrono::steady_clock::now();
+        auto full = engine->profile_column_full("SELECT * FROM big_sketch_t", "val", 10);
+        const double full_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1)
+                .count();
+        AURRY_EXPECT_TRUE(full.has_value());
+        if (full.has_value()) {
+            AURRY_EXPECT_TRUE(full->is_approximate);
+            AURRY_EXPECT_TRUE(full->p05.has_value() && full->p25.has_value() &&
+                              full->median.has_value() && full->p75.has_value() &&
+                              full->p95.has_value());
+            AURRY_EXPECT_TRUE(*full->p05 < *full->p25 && *full->p25 < *full->median &&
+                              *full->median < *full->p75 && *full->p75 < *full->p95);
+            AURRY_EXPECT_EQ(full->histogram.size(), static_cast<size_t>(20));
+            int64_t fsum = 0;
+            for (const auto& b : full->histogram) fsum += b.count;
+            AURRY_EXPECT_EQ(fsum, int64_t{600000});
+            std::cout << "[track-b] 600K 行自适应草图 Full 画像 (APPROX_QUANTILE+HISTOGRAM): "
+                      << full_ms << " ms\n";
+        }
+
+        // 小表 (<500K) 保持 100% 精确模式（is_approximate == false）
+        auto small_full = engine->profile_column_full("SELECT * FROM memo_src", "amount", 10);
+        AURRY_EXPECT_TRUE(small_full.has_value());
+        if (small_full.has_value()) {
+            AURRY_EXPECT_FALSE(small_full->is_approximate);
+            AURRY_EXPECT_TRUE(small_full->median.has_value());
+        }
+    }
+
+    // 11.6 原生 sql_auto_complete($1::VARCHAR) + 动态词法表（duckdb_keywords / duckdb_functions）
+    {
+        auto ac = engine->sql_auto_complete("SEL", 20);
+        AURRY_EXPECT_TRUE(ac.has_value());
+        if (ac.has_value()) {
+            AURRY_EXPECT_FALSE(ac->empty());
+            bool saw_select = false;
+            for (const auto& item : *ac) {
+                if (item.suggestion == "SELECT") {
+                    saw_select = true;
+                    AURRY_EXPECT_EQ(item.suggestion_start, int32_t{0});
+                    AURRY_EXPECT_EQ(item.suggestion_type, std::string("keyword"));
+                    AURRY_EXPECT_EQ(item.extra_char, std::string(" "));
+                }
+            }
+            AURRY_EXPECT_TRUE(saw_select);
+        }
+
+        // 确认内部 _aurry_* 与 __aurry_memo 绝不泄露到 SQL 补全列表中
+        auto ac_internal = engine->sql_auto_complete("SELECT * FROM _aurry", 40);
+        AURRY_EXPECT_TRUE(ac_internal.has_value());
+        if (ac_internal.has_value()) {
+            for (const auto& item : *ac_internal) {
+                AURRY_EXPECT_FALSE(item.suggestion.starts_with("_aurry_"));
+                AURRY_EXPECT_FALSE(item.suggestion.starts_with("__aurry_"));
+            }
+        }
+
+        // 异步补全表列名
+        std::promise<Result<std::vector<SqlCompletionItem>>> p_ac;
+        auto f_ac = p_ac.get_future();
+        (void)engine->submit_sql_autocomplete(
+            "ac_grp", "SELECT * FROM memo_src WHERE amo",
+            [&p_ac](Result<std::vector<SqlCompletionItem>> r) { p_ac.set_value(std::move(r)); },
+            20);
+        AURRY_EXPECT_TRUE(f_ac.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        auto ac_cols = f_ac.get();
+        AURRY_EXPECT_TRUE(ac_cols.has_value());
+        if (ac_cols.has_value()) {
+            bool saw_amount = false;
+            for (const auto& item : *ac_cols) {
+                if (item.suggestion == "amount") saw_amount = true;
+            }
+            AURRY_EXPECT_TRUE(saw_amount);
+        }
+
+        auto vocab = engine->fetch_sql_vocabulary();
+        AURRY_EXPECT_TRUE(vocab.has_value());
+        if (vocab.has_value()) {
+            AURRY_EXPECT_TRUE(vocab->keywords.size() >= 400);
+            AURRY_EXPECT_TRUE(vocab->functions.size() >= 800);
+            AURRY_EXPECT_TRUE(std::find(vocab->keywords.begin(), vocab->keywords.end(), "ASOF") !=
+                              vocab->keywords.end());
+            AURRY_EXPECT_TRUE(std::find(vocab->functions.begin(), vocab->functions.end(),
+                                        "APPROX_QUANTILE") != vocab->functions.end());
+            AURRY_EXPECT_TRUE(std::find(vocab->functions.begin(), vocab->functions.end(),
+                                        "HISTOGRAM") != vocab->functions.end());
+        }
+    }
+
+    // 11.7 结构化 Error::sql_location 精准行列定位（ASCII + 多字节中文列名 + Did-You-Mean 候选）
+    {
+        auto err_ascii = engine->execute_sync("SELECT id,\n  amout\nFROM memo_src");
+        AURRY_EXPECT_FALSE(err_ascii.has_value());
+        if (!err_ascii.has_value()) {
+            AURRY_EXPECT_TRUE(err_ascii.error().sql_location.has_value());
+            if (err_ascii.error().sql_location.has_value()) {
+                const auto& loc = *err_ascii.error().sql_location;
+                AURRY_EXPECT_EQ(loc.line, int32_t{2});
+                AURRY_EXPECT_EQ(loc.column, int32_t{3});
+                AURRY_EXPECT_EQ(loc.length, int32_t{5});
+                AURRY_EXPECT_EQ(loc.subtype, std::string("COLUMN_NOT_FOUND"));
+                AURRY_EXPECT_EQ(loc.offending, std::string("amout"));
+                AURRY_EXPECT_TRUE(loc.candidates.find("amount") != std::string::npos);
+            }
+        }
+
+        auto err_zh = engine->execute_sync("SELECT 1,\n  金额_错\nFROM zh_tbl");
+        AURRY_EXPECT_FALSE(err_zh.has_value());
+        if (!err_zh.has_value()) {
+            AURRY_EXPECT_TRUE(err_zh.error().sql_location.has_value());
+            if (err_zh.error().sql_location.has_value()) {
+                const auto& loc = *err_zh.error().sql_location;
+                AURRY_EXPECT_EQ(loc.line, int32_t{2});
+                AURRY_EXPECT_EQ(loc.column, int32_t{3});
+                AURRY_EXPECT_EQ(loc.length, int32_t{4}); // 精确 4 个 Unicode 字符（金 额 _ 错）
+                AURRY_EXPECT_TRUE(loc.candidates.find("金额") != std::string::npos);
+            }
+        }
+    }
+
+    // 11.8 O(N) 单遍流式游标 stream_query + 回调早停透传
+    {
+        int schema_calls = 0;
+        int chunk_calls = 0;
+        int64_t total_streamed = 0;
+        auto sr = engine->stream_query(
+            "SELECT id, region, amount FROM memo_src ORDER BY id",
+            [&](const std::vector<ColumnSchema>& cols) -> Result<void> {
+                ++schema_calls;
+                AURRY_EXPECT_EQ(cols.size(), static_cast<size_t>(3));
+                return Result<void>::ok();
+            },
+            [&](const std::vector<std::vector<CellValue>>& rows) -> Result<void> {
+                ++chunk_calls;
+                total_streamed += static_cast<int64_t>(rows.size());
+                return Result<void>::ok();
+            });
+        AURRY_EXPECT_TRUE(sr.has_value());
+        AURRY_EXPECT_EQ(schema_calls, 1);
+        AURRY_EXPECT_TRUE(chunk_calls >= 2);
+        AURRY_EXPECT_EQ(total_streamed, int64_t{20000});
+        if (sr.has_value()) {
+            AURRY_EXPECT_EQ(*sr, int64_t{20000});
+        }
+
+        // 回调返回错误时必须立即中止并透传错误
+        auto aborted = engine->stream_query(
+            "SELECT id FROM memo_src",
+            nullptr,
+            [](const std::vector<std::vector<CellValue>>&) -> Result<void> {
+                return Error::make(ErrorCode::IoError, "模拟写入中断");
+            });
+        AURRY_EXPECT_FALSE(aborted.has_value());
+        if (!aborted.has_value()) {
+            AURRY_EXPECT_TRUE(aborted.error().code == ErrorCode::IoError);
+        }
+    }
+
+    // 11.9 ASOF 关联预检零扇出预警 + ASOF / CUBE / GROUPING SETS 工作区状态持久化往返
+    {
+        auto asof_rep = engine->analyze_join(
+            "SELECT id, region, amount FROM memo_src", "memo_src",
+            {JoinKeyPair{"region", "region", false, JoinOp::Eq},
+             JoinKeyPair{"id", "id", false, JoinOp::Gte}});
+        AURRY_EXPECT_TRUE(asof_rep.has_value());
+        if (asof_rep.has_value()) {
+            AURRY_EXPECT_FALSE(asof_rep->has_fanout_warning);
+            AURRY_EXPECT_TRUE(approx_eq(asof_rep->fanout_ratio, 1.0));
+            AURRY_EXPECT_EQ(asof_rep->estimated_output_rows, int64_t{20000});
+        }
+
+        WorkspaceState ws;
+        ws.workspace_name = "TrackB_RoundTrip";
+        SheetDef sh;
+        sh.id = "sh_b1";
+        sh.name = "ASOF与CUBE";
+        sh.pipeline.source_relation = "memo_src";
+
+        PipelineStep s_asof;
+        s_asof.id = "st_asof";
+        s_asof.kind = StepKind::JoinSetOp;
+        JoinSetOpSpec js;
+        js.mode = JoinSetMode::Join;
+        js.right_source = "memo_src";
+        js.join_type = JoinType::AsofLeft;
+        js.keys = {JoinKeyPair{"region", "region", false, JoinOp::Eq},
+                   JoinKeyPair{"id", "id", false, JoinOp::Gte}};
+        s_asof.spec = js;
+        sh.pipeline.steps.push_back(s_asof);
+
+        PipelineStep s_cube;
+        s_cube.id = "st_cube";
+        s_cube.kind = StepKind::AggregatePivot;
+        AggregatePivotSpec ap;
+        ap.mode = AggregateMode::GroupBy;
+        ap.group_by = {"region"};
+        ap.grouping_mode = GroupingMode::Cube;
+        ap.grouping_sets = {{"region"}, {}};
+        s_cube.spec = ap;
+        sh.pipeline.steps.push_back(s_cube);
+
+        ws.sheets.push_back(sh);
+        AURRY_EXPECT_TRUE(engine->save_workspace_state(ws).has_value());
+        auto loaded = engine->load_workspace_state();
+        AURRY_EXPECT_TRUE(loaded.has_value());
+        if (loaded.has_value() && loaded->sheets.size() == 1 &&
+            loaded->sheets[0].pipeline.steps.size() == 2) {
+            const auto* ljs = std::get_if<JoinSetOpSpec>(&loaded->sheets[0].pipeline.steps[0].spec);
+            AURRY_EXPECT_TRUE(ljs != nullptr);
+            if (ljs) {
+                AURRY_EXPECT_TRUE(ljs->join_type == JoinType::AsofLeft);
+            }
+            const auto* lap =
+                std::get_if<AggregatePivotSpec>(&loaded->sheets[0].pipeline.steps[1].spec);
+            AURRY_EXPECT_TRUE(lap != nullptr);
+            if (lap) {
+                AURRY_EXPECT_TRUE(lap->grouping_mode == GroupingMode::Cube);
+                AURRY_EXPECT_EQ(lap->grouping_sets.size(), static_cast<size_t>(2));
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1063,6 +1815,8 @@ int main() {
     test_explain_analyze();
     test_row_appender();
     test_one_million_row_benchmark();
+    test_v5_reactive_engine_upgrades(tmp_dir);
+    test_v5_duckdb_superpowers_track_b(tmp_dir);
 
     std::error_code ec;
     fs::remove_all(tmp_dir, ec);

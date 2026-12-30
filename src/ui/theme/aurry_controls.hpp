@@ -34,27 +34,34 @@ class QShowEvent;
 
 namespace aurry::ui {
 
-// Heavy-stock floating sheet: calibrated neutral 4-pass shadow + matte bg_popover + 1px border_strong
-// + whisper chamfer specular_top. radialTopGlow is strictly forced OFF (Anti-AI-Slop Veto Law).
-void paintFloatingSheet(QPainter& p, const QRectF& cardRect, qreal radius = 10.0,
+// Heavy-stock floating sheet: calibrated neutral 5-pass shadow + matte bg_popover + 1px border_strong
+// + whisper chamfer specular_top (default 12.0px concentric floating radius).
+// radialTopGlow is strictly forced OFF (Anti-AI-Slop Veto Law).
+void paintFloatingSheet(QPainter& p, const QRectF& cardRect, qreal radius = 12.0,
                         bool drawBorder = true, bool radialTopGlow = false);
 
-// Subtle matte overhead physical surface falloff (4% light falloff, zero candy gloss / neon glow)
+// Subtle matte overhead physical surface falloff (2% light falloff, zero candy gloss / neon glow)
 void paintSculptedSurface(QPainter& p, const QRectF& rect, qreal radius,
                           const QColor& topCol, const QColor& botCol,
                           const QColor& borderCol, const QColor& topSpecular,
                           bool drawShadow = false, const QColor& shadowCol = QColor());
 
-// Calm 6px architectural folio plane (bg_surface + 1px border_hairline + automatic corner-mask overlay).
+// Calm 10px concentric architectural folio plane (bg_surface + 1px border_hairline + corner-mask overlay).
 // Reserves (1, 1, 1, 1) contentsMargins for its 1px rim so internal children sit edge-to-edge with 0px notch.
+// Supports subtle 1.5px top-seam async loading shimmer (>120ms execution only, zero static stripes).
 class AurryWorkspaceCard : public QWidget {
     Q_OBJECT
 
 public:
     explicit AurryWorkspaceCard(QWidget* parent = nullptr);
 
-    void setCornerRadius(qreal radius);           // default 6.0px architectural folio
+    void setCornerRadius(qreal radius);           // default 10.0px concentric folio
     void setAmbientGlowEnabled(bool enabled);     // API-compatible no-op (zero neon glow)
+    void setLoadingShimmer(bool active);          // >120ms subtle 1.5px top-seam indeterminate shimmer
+    // D12 deterministic real progress (0.0..1.0); <0.0 reverts to indeterminate shimmer when active
+    void setLoadingProgress(qreal progress);
+    [[nodiscard]] bool isLoadingShimmerActive() const noexcept { return shimmerActive_; }
+    [[nodiscard]] qreal loadingProgress() const noexcept { return loadingProgress_; }
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -65,13 +72,15 @@ protected:
 private:
     void syncFrameOverlay();
 
-    qreal radius_ = 6.0;
+    qreal radius_ = 10.0;
+    bool shimmerActive_ = false;
+    qreal loadingProgress_ = -1.0;
     QWidget* frameOverlay_ = nullptr;
 };
 
 // 1px visual Swiss plane seam + 7px (±3px) invisible magnetic grab overlay (Hairline),
 // or 6px quiet bg_chrome moat between Catalog & Folio (ChromeGutter).
-// Hover/drag reveals ONLY a crisp 1.5px matte Prussian guide line (zero glow / thick bar).
+// Hover/drag reveals ONLY a crisp 1.5px neutral border_strong guide line (zero colored stripe!).
 class AurryHairlineSplitter : public QSplitter {
     Q_OBJECT
 
@@ -230,14 +239,15 @@ private:
     QPropertyAnimation* anim_ = nullptr;
 };
 
-// Sleek custom tab bar (Underline variant for Inspector/SQL bottom/Import; DocumentChrome for SQL top)
+// Sleek custom tab bar (Elevated Tonal Pill for Inspector/SQL bottom/Import — enum name `Underline`
+// preserved for 100% API compatibility; DocumentChrome for SQL top)
 class AurryTabBar : public QWidget {
     Q_OBJECT
     Q_PROPERTY(qreal indicatorX READ indicatorX WRITE setIndicatorX)
     Q_PROPERTY(qreal indicatorW READ indicatorW WRITE setIndicatorW)
 
 public:
-    enum class Variant { Underline, DocumentChrome };
+    enum class Variant { Underline, DocumentChrome, Pill = Underline };
 
     struct TabItem {
         QString label;

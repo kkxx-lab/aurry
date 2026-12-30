@@ -1,6 +1,9 @@
 #include "ui/charts/exploratory_chart_widget.hpp"
 
 #include "core/sql_utils.hpp"
+#include "ui/common/fast_format.hpp"
+#include "ui/common/hidpi_paint.hpp"
+#include "ui/common/ui_channel_scope.hpp"
 #include "ui/theme/aurry_controls.hpp"
 #include "ui/theme/aurry_icons.hpp"
 #include "ui/theme/theme_manager.hpp"
@@ -14,14 +17,14 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineF>
 #include <QLinearGradient>
+#include <QList>
 #include <QMenu>
-#include <QMetaObject>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
-#include <QPointer>
 #include <QPushButton>
 #include <QShowEvent>
 #include <QUrl>
@@ -30,16 +33,20 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdlib>
+#include <cstdint>
+#include <functional>
 #include <limits>
-#include <unordered_map>
-#include <xlocale.h>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
 
 namespace aurry::ui {
 
 namespace {
 
 constexpr const char* kCountRowsSentinel = "__aurry_count_rows__";
+constexpr int64_t kScatterReservoirCap = 2000;
 
 enum class ChartAgg : int {
     Sum = 0,
@@ -49,30 +56,12 @@ enum class ChartAgg : int {
     Min = 4,
 };
 
-std::optional<double> parseDoubleC(const CellValue& cell) {
+std::optional<double> parseCellDouble(const CellValue& cell) noexcept {
     if (cell.is_null) return std::nullopt;
     if (cell.numeric_hint.has_value()) {
         return std::isfinite(*cell.numeric_hint) ? cell.numeric_hint : std::nullopt;
     }
-    if (cell.text.empty()) return std::nullopt;
-    static locale_t cLoc = newlocale(LC_NUMERIC_MASK, "C", nullptr);
-    char* endPtr = nullptr;
-    const double v = strtod_l(cell.text.c_str(), &endPtr, cLoc);
-    if (endPtr == cell.text.c_str()) return std::nullopt;
-    while (*endPtr == ' ' || *endPtr == '\t') ++endPtr;
-    if (*endPtr != '\0' || !std::isfinite(v)) return std::nullopt;
-    return v;
-}
-
-std::optional<double> parseDoubleStrC(const std::string& raw) {
-    if (raw.empty()) return std::nullopt;
-    static locale_t cLoc = newlocale(LC_NUMERIC_MASK, "C", nullptr);
-    char* endPtr = nullptr;
-    const double v = strtod_l(raw.c_str(), &endPtr, cLoc);
-    if (endPtr == raw.c_str()) return std::nullopt;
-    while (*endPtr == ' ' || *endPtr == '\t') ++endPtr;
-    if (*endPtr != '\0' || !std::isfinite(v)) return std::nullopt;
-    return v;
+    return parse_double_ascii(cell.text, true);
 }
 
 QString stripTrailingSemicolons(QString sql) {
@@ -112,13 +101,43 @@ QString formatTooltipNumber(double v) {
     if (std::abs(v) >= 1e12) return QString::number(v, 'g', 6);
     QString s = QString::number(v, 'f', 2);
     if (s.endsWith(QStringLiteral(".00"))) s.chop(3);
-    return QString::fromStdString(format_number_grouped(s.toStdString(), true));
+    return formatNumericTextGroupedQ(s.toStdString(), true);
 }
 
 QPen makeDashedPen(const QColor& color, qreal width, const QList<qreal>& pattern) {
     QPen pen(color, width, Qt::CustomDashLine, Qt::FlatCap, Qt::MiterJoin);
     pen.setDashPattern(pattern);
     return pen;
+}
+
+QColor lerpColorRgb(const QColor& a, const QColor& b, double t) {
+    const double k = std::clamp(t, 0.0, 1.0);
+    return QColor(static_cast<int>(std::lround(a.red() + (b.red() - a.red()) * k)),
+                  static_cast<int>(std::lround(a.green() + (b.green() - a.green()) * k)),
+                  static_cast<int>(std::lround(a.blue() + (b.blue() - a.blue()) * k)));
+}
+
+// D7 Continuous Cobalt-Iris Bar Color Modulation (eliminates sudden navy-to-dead-gray mean cliff!)
+QColor computeCobaltBarColor(int idx, int rank1Idx, int n, double val, double maxPositive,
+                             bool isHover, bool anyHovered, bool isDark,
+                             const ThemePalette& p) {
+    QColor col;
+    if (val < 0.0) {
+        col = p.semantic_removed;
+    } else if (isHover) {
+        col = p.accent_hover;
+    } else if (idx == rank1Idx && n > 1) {
+        col = isDark ? QColor("#8AB0FF") : QColor("#2452C5");
+    } else {
+        const double t = (maxPositive > 1e-12) ? std::clamp(val / maxPositive, 0.0, 1.0) : 1.0;
+        const double eased = std::pow(t, 0.72);
+        col = isDark ? lerpColorRgb(QColor("#2D4575"), QColor("#729EFD"), eased)
+                     : lerpColorRgb(QColor("#9CB6F2"), QColor("#2E60DA"), eased);
+    }
+    if (anyHovered && !isHover) {
+        col.setAlphaF(0.24);
+    }
+    return col;
 }
 
 struct NiceScale {
@@ -168,30 +187,6 @@ NiceScale computeNiceScale(double dataMin, double dataMax, int targetTicks = 4,
         out.ticks.push_back(std::abs(t) < out.step * 1e-9 ? 0.0 : t);
     }
     return out;
-}
-
-// Economist Focus + Context ramp: Rank #1 Prussian Focus -> Above-Mean Slate -> Below-Mean Stone
-QColor computeEconomistBarColor(int idx, int rank1Idx, int n, double val, double meanVal,
-                                double maxPositive, bool isHover, bool anyHovered,
-                                const ThemePalette& p) {
-    QColor col;
-    if (val < 0.0) {
-        col = p.semantic_removed;
-    } else if (isHover) {
-        col = p.accent;
-    } else if (idx == rank1Idx || n <= 1) {
-        col = p.chart_ramp[0];
-    } else if (val >= meanVal) {
-        const double aboveSpan = maxPositive - meanVal;
-        const double t = (aboveSpan > 1e-12) ? ((val - meanVal) / aboveSpan) : 0.5;
-        col = (t >= 0.45) ? p.chart_ramp[1] : p.chart_ramp[2];
-    } else {
-        col = (meanVal > 1e-12 && val < meanVal * 0.55) ? p.chart_ramp[4] : p.chart_ramp[3];
-    }
-    if (anyHovered && !isHover) {
-        col.setAlphaF(0.24);
-    }
-    return col;
 }
 
 // Fritsch-Carlson (1980) monotone cubic Hermite spline (zero artificial extrema overshoot)
@@ -251,7 +246,6 @@ QPainterPath buildMonotoneCubicSpline(const std::vector<QPointF>& pts) {
     return path;
 }
 
-// Liang-Barsky segment clip against a rectangle so OLS trendlines never poke outside plot bounds
 std::optional<std::pair<QPointF, QPointF>> clipSegmentToRect(const QPointF& p0, const QPointF& p1,
                                                              const QRectF& r) {
     double t0 = 0.0;
@@ -284,13 +278,13 @@ std::optional<std::pair<QPointF, QPointF>> clipSegmentToRect(const QPointF& p0, 
 }
 
 // ============================================================================
-// EditorialLinkToken — Inline clickable underlined Prussian prose token
-// (14px SemiBold Prussian + 1px bottom rule + micro-chevron, hover accent_subtle wash)
+// FieldPillToken — Modern 26px Interactive Field Selector Pill (D7: ZERO blue underlines!)
+// (bg_subtle + 1px border_hairline + R=6px + 13px SemiBold text_primary + muted chevron)
 // ============================================================================
 
-class EditorialLinkToken final : public QWidget {
+class FieldPillToken final : public QWidget {
 public:
-    explicit EditorialLinkToken(int maxTextWidth = 220, QWidget* parent = nullptr)
+    explicit FieldPillToken(int maxTextWidth = 220, QWidget* parent = nullptr)
         : QWidget(parent), maxTextWidth_(maxTextWidth) {
         setCursor(Qt::PointingHandCursor);
         setFocusPolicy(Qt::NoFocus);
@@ -323,12 +317,11 @@ public:
     }
 
     [[nodiscard]] QSize sizeHint() const override {
-        const QFont f = ThemeManager::instance().uiFont(14, QFont::DemiBold);
+        const QFont f = ThemeManager::instance().uiFont(13, QFont::DemiBold);
         const QFontMetrics fm(f);
-        // 加 4px 余量吸收字形抗锯齿/Hinting 差异，避免短英文或中英混排误触发省略号
         const int textW = std::min(maxTextWidth_, fm.horizontalAdvance(text_) + 4);
-        // left pad 5 + text + gap 4 + chevron 7 + right pad 6
-        return QSize(textW + 22, 26);
+        // left pad 9 + text + gap 5 + chevron 7 + right pad 8
+        return QSize(textW + 29, 26);
     }
 
     [[nodiscard]] QSize minimumSizeHint() const override { return sizeHint(); }
@@ -381,54 +374,44 @@ protected:
     void paintEvent(QPaintEvent*) override {
         const auto& tm = ThemeManager::instance();
         const auto& p = tm.palette();
-        const bool isDark = (tm.mode() == ThemeMode::Dark);
-        // Quiet hairline wash ONLY when hovered/pressed; NEVER auto-highlight without real cursor!
-        const bool active = pressed_ || (hovered_ && rect().contains(mapFromGlobal(QCursor::pos())));
+        const bool isHover = hovered_ && rect().contains(mapFromGlobal(QCursor::pos()));
+        const bool active = pressed_ || isHover;
 
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing, true);
         painter.setRenderHint(QPainter::TextAntialiasing, true);
 
-        const QRectF r = QRectF(rect()).adjusted(0.0, 1.0, 0.0, -1.0);
-        if (active) {
-            painter.setPen(Qt::NoPen);
-            painter.setBrush(pressed_ ? p.bg_selection : p.accent_subtle);
-            painter.drawRoundedRect(r, 4.0, 4.0);
-        }
+        const QRectF r = snapStrokeRect(QRectF(rect()), painterDpr(painter), 1.0);
+        const QColor bg = pressed_ ? p.bg_pressed : (isHover ? p.bg_hover : p.bg_subtle);
+        const QColor rim = active ? p.border_strong : p.border_hairline;
+        painter.setPen(QPen(rim, 1.0));
+        painter.setBrush(bg);
+        painter.drawRoundedRect(r, 6.0, 6.0);
 
-        const QFont f = tm.uiFont(14, QFont::DemiBold);
+        const QFont f = tm.uiFont(13, QFont::DemiBold);
         painter.setFont(f);
         const QFontMetrics fm(f);
 
-        const QColor ink = active ? p.accent_hover : p.accent;
-        const int availTextW = std::max(16, width() - 21);
+        const int availTextW = std::max(16, width() - 28);
         const QString disp = (fm.horizontalAdvance(text_) <= availTextW)
                                  ? text_
                                  : fm.elidedText(text_, Qt::ElideRight, availTextW);
         const int drawnW = fm.horizontalAdvance(disp);
 
-        const qreal textX = 5.0;
+        const qreal textX = 9.0;
         const qreal baselineY = (height() + fm.ascent() - fm.descent()) * 0.5;
-        painter.setPen(ink);
+        painter.setPen(p.text_primary);
         painter.drawText(QPointF(textX, baselineY), disp);
 
-        // Crisp 1px editorial bottom rule beneath token + chevron
-        QColor ruleCol = ink;
-        ruleCol.setAlpha(active ? 225 : (isDark ? 128 : 102));
-        const qreal ruleY = std::min(static_cast<qreal>(height()) - 2.5, baselineY + 3.0);
-        painter.setPen(QPen(ruleCol, 1.0));
-        painter.drawLine(QPointF(textX, ruleY), QPointF(textX + drawnW + 11.0, ruleY));
-
-        // Tiny optical chevron immediately right of label
-        const qreal cx = textX + drawnW + 7.5;
+        // Quiet optical chevron right of field name
+        const qreal cx = std::min(static_cast<qreal>(width()) - 11.0, textX + drawnW + 8.5);
         const qreal cy = height() * 0.5 + 0.5;
-        QColor chevCol = ink;
-        chevCol.setAlpha(active ? 245 : 195);
         QPainterPath chev;
         chev.moveTo(cx - 3.0, cy - 1.4);
         chev.lineTo(cx, cy + 1.8);
         chev.lineTo(cx + 3.0, cy - 1.4);
-        painter.setPen(QPen(chevCol, 1.35, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter.setPen(QPen(active ? p.text_secondary : p.text_muted, 1.35, Qt::SolidLine,
+                            Qt::RoundCap, Qt::RoundJoin));
         painter.setBrush(Qt::NoBrush);
         painter.drawPath(chev);
     }
@@ -513,6 +496,17 @@ struct ScatterPoint {
     QPointF screenPos;
 };
 
+struct CachedScatterStats {
+    double minX = 0.0;
+    double maxX = 1.0;
+    double minY = 0.0;
+    double maxY = 1.0;
+    bool hasOls = false;
+    double slope = 0.0;
+    double intercept = 0.0;
+    double r2 = 0.0;
+};
+
 struct BoxplotItem {
     QString label;
     bool isNull = false;
@@ -531,7 +525,7 @@ struct BoxplotItem {
 };
 
 // ============================================================================
-// ChartCanvas — Economist × FT × NYT Graphics × Tufte Native QPainter Canvas
+// ChartCanvas — Contemporary Open-Canvas Precision Data-Art QPainter Engine
 // ============================================================================
 
 class ChartCanvas final : public QWidget {
@@ -575,6 +569,7 @@ public:
         bars_.clear();
         scatters_.clear();
         boxes_.clear();
+        invalidateLineCache();
         clearHover();
         update();
     }
@@ -586,6 +581,7 @@ public:
         bars_.clear();
         scatters_.clear();
         boxes_.clear();
+        invalidateLineCache();
         clearHover();
         update();
     }
@@ -598,6 +594,7 @@ public:
         bars_ = std::move(pts);
         scatters_.clear();
         boxes_.clear();
+        invalidateLineCache();
         loading_ = false;
         error_msg_.clear();
         clearHover();
@@ -612,6 +609,8 @@ public:
         scatters_ = std::move(pts);
         bars_.clear();
         boxes_.clear();
+        invalidateLineCache();
+        precomputeScatterStats();
         loading_ = false;
         error_msg_.clear();
         clearHover();
@@ -626,6 +625,7 @@ public:
         boxes_ = std::move(items);
         bars_.clear();
         scatters_.clear();
+        invalidateLineCache();
         loading_ = false;
         error_msg_.clear();
         clearHover();
@@ -665,19 +665,21 @@ public:
             painter->setFont(tf);
             painter->setPen(p.text_primary);
             const QFontMetrics tfm(tf);
-            const double titleW = std::min(targetRect.width() - 32.0,
-                                           static_cast<double>(tfm.horizontalAdvance(exportTitle)) + 8.0);
+            const double titleW = std::min(
+                targetRect.width() - 32.0,
+                static_cast<double>(tfm.horizontalAdvance(exportTitle)) + 8.0);
             painter->drawText(QRectF(targetRect.left() + 16.0, targetRect.top() + 10.0,
                                      titleW, 22.0),
                               Qt::AlignLeft | Qt::AlignVCenter, exportTitle);
-            if (!exportSummary.isEmpty() && targetRect.left() + 16.0 + titleW + 8.0 < targetRect.right() - 16.0) {
+            if (!exportSummary.isEmpty() &&
+                targetRect.left() + 16.0 + titleW + 8.0 < targetRect.right() - 16.0) {
                 painter->setFont(tm.captionFont(12, false));
                 painter->setPen(p.text_muted);
-                painter->drawText(QRectF(targetRect.left() + 16.0 + titleW + 4.0,
-                                         targetRect.top() + 11.0,
-                                         targetRect.right() - 16.0 - (targetRect.left() + 16.0 + titleW + 4.0),
-                                         20.0),
-                                  Qt::AlignLeft | Qt::AlignVCenter, exportSummary);
+                painter->drawText(
+                    QRectF(targetRect.left() + 16.0 + titleW + 4.0, targetRect.top() + 11.0,
+                           targetRect.right() - 16.0 - (targetRect.left() + 16.0 + titleW + 4.0),
+                           20.0),
+                    Qt::AlignLeft | Qt::AlignVCenter, exportSummary);
             }
             topOffset = 34.0;
         }
@@ -757,8 +759,8 @@ public:
         }
 
         if (hovered_idx_ >= 0) {
-            paintFloatingTooltip(painter, targetRect.adjusted(12.0, contentTop + 6.0, -12.0, -12.0),
-                                 tm);
+            paintFloatingTooltip(painter,
+                                 targetRect.adjusted(12.0, contentTop + 6.0, -12.0, -12.0), tm);
         }
 
         painter->restore();
@@ -833,6 +835,60 @@ protected:
     }
 
 private:
+    void invalidateLineCache() noexcept {
+        cached_spline_ = QPainterPath();
+        cached_area_ = QPainterPath();
+        cached_spline_plot_ = QRectF();
+    }
+
+    void precomputeScatterStats() {
+        scatter_stats_ = CachedScatterStats{};
+        if (scatters_.empty()) return;
+
+        double minX = std::numeric_limits<double>::infinity();
+        double maxX = -std::numeric_limits<double>::infinity();
+        double minY = std::numeric_limits<double>::infinity();
+        double maxY = -std::numeric_limits<double>::infinity();
+        double sumX = 0.0;
+        double sumY = 0.0;
+
+        for (const auto& pt : scatters_) {
+            minX = std::min(minX, pt.x);
+            maxX = std::max(maxX, pt.x);
+            minY = std::min(minY, pt.y);
+            maxY = std::max(maxY, pt.y);
+            sumX += pt.x;
+            sumY += pt.y;
+        }
+        scatter_stats_.minX = minX;
+        scatter_stats_.maxX = maxX;
+        scatter_stats_.minY = minY;
+        scatter_stats_.maxY = maxY;
+
+        if (scatters_.size() >= 3) {
+            const double nD = static_cast<double>(scatters_.size());
+            const double meanX = sumX / nD;
+            const double meanY = sumY / nD;
+            double sxx = 0.0;
+            double syy = 0.0;
+            double sxy = 0.0;
+            for (const auto& pt : scatters_) {
+                const double dx = pt.x - meanX;
+                const double dy = pt.y - meanY;
+                sxx += dx * dx;
+                syy += dy * dy;
+                sxy += dx * dy;
+            }
+            if (sxx > 1e-12) {
+                scatter_stats_.hasOls = true;
+                scatter_stats_.slope = sxy / sxx;
+                scatter_stats_.intercept = meanY - scatter_stats_.slope * meanX;
+                scatter_stats_.r2 =
+                    (syy > 1e-12) ? std::clamp((sxy * sxy) / (sxx * syy), 0.0, 1.0) : 0.0;
+            }
+        }
+    }
+
     void clearHover() {
         if (hovered_idx_ != -1) {
             hovered_idx_ = -1;
@@ -873,7 +929,6 @@ private:
         painter->drawText(rect, align, text);
     }
 
-    // Quiet top-right vector inline legend (◆ 均值   ━ 中位数   ▭ Q1–Q3, 12px — zero Unicode box glyphs)
     void paintBoxplotLegend(QPainter* painter, const QRectF& area, const ThemePalette& p,
                             const ThemeManager& tm) const {
         const QFont f = tm.captionFont(12, false);
@@ -887,7 +942,6 @@ private:
         double curX = area.right();
         const double cy = area.center().y();
 
-        // Vector-painted matte Prussian IQR rectangle
         const int wBox = fm.horizontalAdvance(lblBox);
         curX -= wBox;
         painter->setPen(p.text_secondary);
@@ -895,12 +949,11 @@ private:
                           Qt::AlignLeft | Qt::AlignVCenter, lblBox);
         curX -= 16.0;
         QColor bFill = p.accent;
-        bFill.setAlpha(51); // 20% matte Prussian fill
+        bFill.setAlpha(51);
         painter->setPen(QPen(p.accent, 1.25));
         painter->setBrush(bFill);
         painter->drawRoundedRect(QRectF(curX, cy - 4.5, 11.0, 9.0), 1.5, 1.5);
 
-        // Vector-painted 2.2px Prussian median bar
         curX -= 18.0;
         const int wMed = fm.horizontalAdvance(lblMed);
         curX -= wMed;
@@ -911,7 +964,6 @@ private:
         painter->setPen(QPen(p.accent, 2.2, Qt::SolidLine, Qt::RoundCap));
         painter->drawLine(QPointF(curX, cy), QPointF(curX + 11.0, cy));
 
-        // Vector-painted 4.5px Editorial Vermilion mean diamond
         curX -= 18.0;
         const int wMean = fm.horizontalAdvance(lblMean);
         curX -= wMean;
@@ -935,6 +987,9 @@ private:
     void drawOpenGridAndYAxis(QPainter* painter, const QRectF& plot, const NiceScale& yScale,
                               const ThemePalette& p, const ThemeManager& tm, bool isDark) const {
         const double span = std::max(1e-12, yScale.maxVal - yScale.minVal);
+        QList<QLineF> dashedLines;
+        std::optional<double> zeroY;
+
         painter->setFont(tm.monoFont(12.0));
         double lastLabelY = std::numeric_limits<double>::infinity();
         for (double t : yScale.ticks) {
@@ -944,13 +999,10 @@ private:
 
             const bool isZero = (std::abs(t) < yScale.step * 1e-6);
             if (isZero) {
-                painter->setPen(QPen(p.border_strong, 1.0));
+                zeroY = y;
             } else {
-                QColor gridColor = p.border_hairline;
-                gridColor.setAlpha(isDark ? 105 : 145);
-                painter->setPen(makeDashedPen(gridColor, 1.0, {2.0, 3.0}));
+                dashedLines.append(QLineF(plot.left(), y, plot.right(), y));
             }
-            painter->drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y));
 
             if (std::abs(lastLabelY - y) >= 20.0) {
                 painter->setPen(p.text_muted);
@@ -959,8 +1011,18 @@ private:
                 lastLabelY = y;
             }
         }
-        painter->setPen(QPen(p.border_strong, 1.0));
-        painter->drawLine(plot.bottomLeft(), plot.bottomRight());
+        if (!dashedLines.isEmpty()) {
+            QColor gridColor = p.border_hairline;
+            gridColor.setAlpha(isDark ? 105 : 145);
+            painter->setPen(makeDashedPen(gridColor, 1.0, {2.0, 3.0}));
+            painter->drawLines(dashedLines);
+        }
+        if (zeroY.has_value()) {
+            drawSnappedHorizontalRule(*painter, plot.left(), plot.right(), *zeroY, p.border_strong,
+                                      1.0);
+        }
+        drawSnappedHorizontalRule(*painter, plot.left(), plot.right(), plot.bottom(), p.border_strong,
+                                  1.0);
     }
 
     void drawCategoryXLabels(QPainter* painter, const QRectF& plot,
@@ -988,7 +1050,7 @@ private:
         }
     }
 
-    // 1. Economist Horizontal Ranked Bar Chart
+    // 1. Contemporary Open-Canvas Ranked Horizontal Bar Chart (Continuous Cobalt-Iris, ZERO gray rails!)
     void paintHorizontalBarChart(QPainter* painter, const QRectF& targetRect, double contentTop,
                                  const ThemePalette& p, const ThemeManager& tm, bool isDark) const {
         const int n = static_cast<int>(bars_.size());
@@ -1025,8 +1087,8 @@ private:
         const double labelGutter = std::clamp(static_cast<double>(maxLblW) + 26.0, 82.0, 148.0);
         const double rightAnnotMargin = 138.0;
 
-        // Clean 24px headroom above bars for Editorial Vermilion mean label
-        const double topPad = (show_mean_line_ && n >= 2) ? 24.0 : 10.0;
+        // Clean 26px headroom for neutral dashed mean rule label
+        const double topPad = (show_mean_line_ && n >= 2) ? 26.0 : 10.0;
         const QRectF plot(targetRect.left() + labelGutter, contentTop + topPad,
                           std::max(80.0, targetRect.width() - labelGutter - rightAnnotMargin),
                           std::max(50.0, targetRect.bottom() - (contentTop + topPad) - 30.0));
@@ -1038,22 +1100,17 @@ private:
         };
         const double zeroX = xOf(0.0);
 
-        // Whisper vertical gridlines + 12px mono bottom ticks (collision-guarded)
+        // Batched whisper vertical gridlines + 12px mono bottom ticks
+        QList<QLineF> dashedGrid;
         painter->setFont(tm.monoFont(12.0));
         double lastTickX = -1e9;
         for (double t : xScale.ticks) {
             const double gx = xOf(t);
             if (gx < plot.left() - 1.0 || gx > plot.right() + 1.0) continue;
             const bool isZero = (std::abs(t) < xScale.step * 1e-6);
-            if (isZero) {
-                painter->setPen(QPen(p.border_strong, 1.0));
-            } else {
-                QColor gCol = p.border_hairline;
-                gCol.setAlpha(isDark ? 85 : 120);
-                painter->setPen(makeDashedPen(gCol, 1.0, {2.0, 3.0}));
+            if (!isZero) {
+                dashedGrid.append(QLineF(gx, plot.top(), gx, plot.bottom()));
             }
-            painter->drawLine(QPointF(gx, plot.top()), QPointF(gx, plot.bottom()));
-
             if (gx - lastTickX >= 58.0) {
                 painter->setPen(p.text_muted);
                 painter->drawText(QRectF(gx - 34.0, plot.bottom() + 6.0, 68.0, 18.0),
@@ -1061,11 +1118,16 @@ private:
                 lastTickX = gx;
             }
         }
+        if (!dashedGrid.isEmpty()) {
+            QColor gCol = p.border_hairline;
+            gCol.setAlpha(isDark ? 85 : 120);
+            painter->setPen(makeDashedPen(gCol, 1.0, {2.0, 3.0}));
+            painter->drawLines(dashedGrid);
+        }
 
         const double slotH = plot.height() / static_cast<double>(n);
-        const double barH = std::clamp(slotH * 0.56, 8.0, 22.0);
+        const double barH = std::clamp(slotH * 0.54, 8.0, 22.0);
         const bool anyHovered = (hovered_idx_ >= 0);
-        const QColor railCol = isDark ? QColor(255, 255, 255, 10) : QColor(24, 23, 21, 8);
 
         struct TipLabelJob {
             QString text;
@@ -1086,7 +1148,6 @@ private:
             const double leftX = std::min(zeroX, valX);
             const double barW = std::max(2.0, std::abs(valX - zeroX));
 
-            // Full-row Fitts's Law hit target
             pt.hitRect = QRectF(targetRect.left() + 12.0, rowTop,
                                 targetRect.width() - 24.0, slotH);
             pt.anchor = QPointF(valX, cy);
@@ -1095,38 +1156,31 @@ private:
             const bool isRank1 = (i == rank1Idx);
             if (isHover) {
                 QColor rowWash = p.bg_hover;
-                rowWash.setAlphaF(isDark ? 0.40 : 0.58);
+                rowWash.setAlphaF(isDark ? 0.45 : 0.65);
                 painter->setPen(Qt::NoPen);
                 painter->setBrush(rowWash);
-                painter->drawRoundedRect(pt.hitRect.adjusted(0.0, 1.0, 0.0, -1.0), 4.0, 4.0);
+                painter->drawRoundedRect(pt.hitRect.adjusted(0.0, 1.0, 0.0, -1.0), 6.0, 6.0);
             }
 
-            // Right-aligned >= 12px category label on left
+            // Right-aligned category label on left
             const QString lbl = pt.isNull ? QStringLiteral("NULL") : pt.label;
             const QFont lf = tm.captionFont(12, isHover || (isRank1 && !anyHovered));
             painter->setFont(lf);
             QColor lblCol = (isHover || (isRank1 && !anyHovered)) ? p.text_primary : p.text_secondary;
             if (anyHovered && !isHover) lblCol.setAlphaF(0.42);
             painter->setPen(lblCol);
-            painter->drawText(QRectF(targetRect.left() + 14.0, rowTop,
-                                     labelGutter - 26.0, slotH),
+            painter->drawText(QRectF(targetRect.left() + 14.0, rowTop, labelGutter - 26.0, slotH),
                               Qt::AlignRight | Qt::AlignVCenter,
                               QFontMetrics(lf).elidedText(lbl, Qt::ElideRight,
                                                           static_cast<int>(labelGutter - 26.0)));
 
-            // Whisper 3% neutral track rail (alpha 8 Light / alpha 10 Dark)
-            painter->setPen(Qt::NoPen);
-            painter->setBrush(railCol);
-            painter->drawRoundedRect(QRectF(plot.left(), cy - barH * 0.5, plot.width(), barH),
-                                     2.0, 2.0);
-
-            // Economist Focus + Context matte pigment
-            const QColor barCol = computeEconomistBarColor(i, rank1Idx, n, pt.value, meanVal,
-                                                           maxPositive, isHover, anyHovered, p);
+            // Continuous Cobalt-Iris bar on clean open canvas (ZERO gray background rail!)
+            const QColor barCol = computeCobaltBarColor(i, rank1Idx, n, pt.value, maxPositive,
+                                                        isHover, anyHovered, isDark, p);
 
             const QRectF barRect(leftX, cy - barH * 0.5, barW, barH);
             const double rad =
-                std::min(2.0, std::min(barRect.width() * 0.4, barRect.height() * 0.4));
+                std::min(3.0, std::min(barRect.width() * 0.42, barRect.height() * 0.42));
             QPainterPath path;
             if (pt.value >= 0.0) {
                 path.moveTo(barRect.topLeft());
@@ -1151,7 +1205,6 @@ private:
             painter->setBrush(barCol);
             painter->drawPath(path);
 
-            // Queue inline value (+ share on hover) to paint cleanly ABOVE Vermilion mean rule
             QString valStr = formatAxisNumber(pt.value);
             if (isHover && pt.value >= 0.0 && sumPositive > 1e-9) {
                 const double pct = 100.0 * pt.value / sumPositive;
@@ -1177,40 +1230,38 @@ private:
             });
         }
 
-        // Crisp 1px vertical zero-spine
-        painter->setPen(QPen(p.border_strong, 1.0));
-        painter->drawLine(QPointF(zeroX, plot.top()), QPointF(zeroX, plot.bottom()));
+        // Crisp HiDPI-snapped 1px vertical zero-spine
+        drawSnappedVerticalRule(*painter, zeroX, plot.top(), plot.bottom(), p.border_strong, 1.0);
 
-        // Razor-thin dashed Editorial Vermilion Mean Rule (plain Vermilion captionFont(12, true), NO pill)
+        // D7 Refined Neutral Dashed Mean Rule (replaces jarring red alarm line!)
         if (show_mean_line_ && n >= 2 && std::isfinite(meanVal)) {
             const double mx = xOf(meanVal);
             if (mx >= plot.left() && mx <= plot.right()) {
-                QColor meanLine = p.semantic_removed;
-                meanLine.setAlpha(215);
+                QColor meanLine = p.border_strong;
+                meanLine.setAlpha(isDark ? 205 : 225);
                 painter->setPen(makeDashedPen(meanLine, 1.0, {4.0, 3.0}));
                 painter->drawLine(QPointF(mx, plot.top() - 2.0), QPointF(mx, plot.bottom()));
 
                 const QString mLbl = QStringLiteral("均值 %1").arg(formatAxisNumber(meanVal));
                 const QFont mf = tm.captionFont(12, true);
                 const QFontMetrics mfm(mf);
-                const double mw = static_cast<double>(mfm.horizontalAdvance(mLbl)) + 6.0;
+                const double mw = static_cast<double>(mfm.horizontalAdvance(mLbl)) + 8.0;
                 const double lx = std::clamp(mx - mw * 0.5, plot.left(),
                                              std::max(plot.left(), targetRect.right() - mw - 12.0));
                 painter->setFont(mf);
-                painter->setPen(p.semantic_removed);
-                painter->drawText(QRectF(lx, plot.top() - 21.0, mw, 18.0), Qt::AlignCenter, mLbl);
+                painter->setPen(p.text_secondary);
+                painter->drawText(QRectF(lx, plot.top() - 22.0, mw, 18.0), Qt::AlignCenter, mLbl);
             }
         }
 
-        // Paint bar tip values with tight 2px halo so mean hairline never slices digits
-        const QColor hoverHalo = isDark ? QColor("#242421") : QColor("#F3F2EE");
+        // Paint bar tip values cleanly above mean rule with subtle surface halo
         for (const auto& job : tipLabels) {
             drawTextWithHalo(painter, job.rect, job.align, job.text, job.font, job.color,
-                             job.isHover ? hoverHalo : p.bg_surface);
+                             job.isHover ? p.bg_hover : p.bg_surface);
         }
     }
 
-    // 2. Vertical Ranked Bar Chart
+    // 2. Vertical Ranked Bar Chart (Continuous Cobalt-Iris, ZERO gray rails!)
     void paintVerticalBarChart(QPainter* painter, const QRectF& plot, const ThemePalette& p,
                                const ThemeManager& tm, bool isDark) const {
         const int n = static_cast<int>(bars_.size());
@@ -1248,7 +1299,6 @@ private:
         const double slotW = plot.width() / static_cast<double>(n);
         const double barW = std::clamp(slotW * 0.44, 10.0, 38.0);
         const bool anyHovered = (hovered_idx_ >= 0);
-        const QColor railCol = isDark ? QColor(255, 255, 255, 10) : QColor(24, 23, 21, 8);
 
         std::vector<QString> labels;
         labels.reserve(bars_.size());
@@ -1276,18 +1326,13 @@ private:
             const bool isHover = (i == hovered_idx_);
             const bool isRank1 = (i == rank1Idx);
 
-            // Whisper 3% neutral track rail
-            painter->setPen(Qt::NoPen);
-            painter->setBrush(railCol);
-            painter->drawRoundedRect(QRectF(cx - barW * 0.5, plot.top(), barW, plot.height()),
-                                     2.0, 2.0);
-
-            const QColor barCol = computeEconomistBarColor(i, rank1Idx, n, pt.value, meanVal,
-                                                           maxPositive, isHover, anyHovered, p);
+            // Continuous Cobalt-Iris pigment (ZERO gray background rail!)
+            const QColor barCol = computeCobaltBarColor(i, rank1Idx, n, pt.value, maxPositive,
+                                                        isHover, anyHovered, isDark, p);
 
             const QRectF barRect(cx - barW * 0.5, topY, barW, h);
             const double rad =
-                std::min(2.0, std::min(barRect.width() * 0.4, barRect.height() * 0.4));
+                std::min(3.0, std::min(barRect.width() * 0.42, barRect.height() * 0.42));
             QPainterPath barPath;
             if (pt.value >= 0.0) {
                 barPath.moveTo(barRect.bottomLeft());
@@ -1334,12 +1379,12 @@ private:
             }
         }
 
-        // Razor-thin dashed Editorial Vermilion Mean Rule
+        // Neutral dashed Mean Rule
         if (show_mean_line_ && n >= 2 && std::isfinite(meanVal)) {
             const double my = plot.bottom() - ((meanVal - yScale.minVal) / span) * plot.height();
             if (my >= plot.top() && my <= plot.bottom()) {
-                QColor meanLine = p.semantic_removed;
-                meanLine.setAlpha(215);
+                QColor meanLine = p.border_strong;
+                meanLine.setAlpha(isDark ? 205 : 225);
                 painter->setPen(makeDashedPen(meanLine, 1.0, {4.0, 3.0}));
                 painter->drawLine(QPointF(plot.left(), my), QPointF(plot.right(), my));
 
@@ -1348,7 +1393,7 @@ private:
                 const QFontMetrics mfm(mf);
                 const double mw = static_cast<double>(mfm.horizontalAdvance(mLbl)) + 4.0;
                 drawTextWithHalo(painter, QRectF(plot.right() - mw, my - 20.0, mw, 18.0),
-                                 Qt::AlignRight | Qt::AlignVCenter, mLbl, mf, p.semantic_removed,
+                                 Qt::AlignRight | Qt::AlignVCenter, mLbl, mf, p.text_secondary,
                                  p.bg_surface);
             }
         }
@@ -1361,7 +1406,7 @@ private:
         drawCategoryXLabels(painter, plot, labels, p, tm);
     }
 
-    // 3. Editorial Area-Line (Fritsch-Carlson Monotone Cubic Spline + 10%->0% Fade + Min/Max)
+    // 3. Cached Monotone Area-Line (Fritsch-Carlson Spline cached by plot rect)
     void paintLineChart(QPainter* painter, const QRectF& plot, const ThemePalette& p,
                         const ThemeManager& tm, bool isDark) const {
         const int n = static_cast<int>(bars_.size());
@@ -1407,14 +1452,14 @@ private:
             pt.anchor = QPointF(cx, cy);
         }
 
-        // Optional Editorial Vermilion Mean Rule behind spline
+        // Optional neutral dashed Mean Rule behind spline
         double meanLabelY = -1.0;
         QRectF meanLabelRect;
         if (show_mean_line_ && n >= 2 && std::isfinite(meanVal)) {
             const double my = plot.bottom() - ((meanVal - yScale.minVal) / span) * plot.height();
             if (my >= plot.top() && my <= plot.bottom()) {
-                QColor meanLine = p.semantic_removed;
-                meanLine.setAlpha(205);
+                QColor meanLine = p.border_strong;
+                meanLine.setAlpha(isDark ? 195 : 215);
                 painter->setPen(makeDashedPen(meanLine, 1.0, {4.0, 3.0}));
                 painter->drawLine(QPointF(plot.left(), my), QPointF(plot.right(), my));
 
@@ -1425,41 +1470,41 @@ private:
                 meanLabelY = my - 20.0;
                 meanLabelRect = QRectF(plot.right() - mw, meanLabelY, mw, 18.0);
                 drawTextWithHalo(painter, meanLabelRect, Qt::AlignRight | Qt::AlignVCenter, mLbl,
-                                 mf, p.semantic_removed, p.bg_surface);
+                                 mf, p.text_secondary, p.bg_surface);
             }
         }
 
         if (screenPts.size() >= 2) {
-            const QPainterPath splinePath = buildMonotoneCubicSpline(screenPts);
-
-            // Subtle 10% -> 0% vertical flat-fade wash in Prussian Ink
-            QPainterPath areaPath = splinePath;
-            areaPath.lineTo(screenPts.back().x(), plot.bottom());
-            areaPath.lineTo(screenPts.front().x(), plot.bottom());
-            areaPath.closeSubpath();
+            if (cached_spline_plot_ != plot || cached_spline_.isEmpty()) {
+                cached_spline_ = buildMonotoneCubicSpline(screenPts);
+                cached_area_ = cached_spline_;
+                cached_area_.lineTo(screenPts.back().x(), plot.bottom());
+                cached_area_.lineTo(screenPts.front().x(), plot.bottom());
+                cached_area_.closeSubpath();
+                cached_spline_plot_ = plot;
+            }
 
             QLinearGradient washGrad(plot.left(), plot.top(), plot.left(), plot.bottom());
             QColor topCol = p.accent;
-            topCol.setAlphaF(0.10);
+            topCol.setAlphaF(isDark ? 0.14 : 0.10);
             QColor botCol = p.accent;
             botCol.setAlphaF(0.0);
             washGrad.setColorAt(0.0, topCol);
             washGrad.setColorAt(1.0, botCol);
             painter->setPen(Qt::NoPen);
             painter->setBrush(washGrad);
-            painter->drawPath(areaPath);
+            painter->drawPath(cached_area_);
 
-            // Crisp 2px Prussian Ink monotone cubic spline
             painter->setPen(QPen(p.accent, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
             painter->setBrush(Qt::NoBrush);
-            painter->drawPath(splinePath);
+            painter->drawPath(cached_spline_);
         } else {
             painter->setPen(QPen(p.bg_surface, 1.5));
             painter->setBrush(p.accent);
             painter->drawEllipse(screenPts[0], 4.0, 4.0);
         }
 
-        // Crisp Min / Max direct annotations (12px mono, cleanly offset from spline & baseline)
+        // Direct Min / Max annotations
         if (n >= 2 && maxV > minV) {
             const QFont extFont = tm.monoFont(12.0, true);
             const QFontMetrics extFm(extFont);
@@ -1480,7 +1525,6 @@ private:
                 } else if (pt.y() + 24.0 <= plot.bottom() - 2.0) {
                     ly = pt.y() + 6.0;
                 } else {
-                    // Near bottom baseline: place cleanly to left of the point if on right half
                     ly = std::max(plot.top() + 2.0, pt.y() - 20.0);
                     if (idx == n - 1 && pt.x() - w - 10.0 >= plot.left() + 2.0) {
                         lx = pt.x() - w - 10.0;
@@ -1499,7 +1543,6 @@ private:
             }
         }
 
-        // Single-ring focus dot & vertical hairline on hover
         if (hovered_idx_ >= 0 && hovered_idx_ < n) {
             const QPointF hp = screenPts[static_cast<size_t>(hovered_idx_)];
             QColor guide = p.accent;
@@ -1507,7 +1550,6 @@ private:
             painter->setPen(makeDashedPen(guide, 1.0, {3.0, 3.0}));
             painter->drawLine(QPointF(hp.x(), plot.top()), QPointF(hp.x(), plot.bottom()));
 
-            // Outer paper collar + crisp single Prussian ring
             painter->setPen(Qt::NoPen);
             painter->setBrush(p.bg_surface);
             painter->drawEllipse(hp, 6.8, 6.8);
@@ -1519,26 +1561,13 @@ private:
         drawCategoryXLabels(painter, plot, labels, p, tm);
     }
 
-    // 4. Ringed Scatter + Optional Thin Dashed Graphite OLS Trendline + R^2
+    // 4. Ringed Scatter + Cached OLS Trendline + R²
     void paintScatterChart(QPainter* painter, const QRectF& plot, double contentTop,
                            const ThemePalette& p, const ThemeManager& tm, bool isDark) const {
-        double minX = std::numeric_limits<double>::infinity();
-        double maxX = -std::numeric_limits<double>::infinity();
-        double minY = std::numeric_limits<double>::infinity();
-        double maxY = -std::numeric_limits<double>::infinity();
-        double sumX = 0.0;
-        double sumY = 0.0;
-
-        for (const auto& pt : scatters_) {
-            minX = std::min(minX, pt.x);
-            maxX = std::max(maxX, pt.x);
-            minY = std::min(minY, pt.y);
-            maxY = std::max(maxY, pt.y);
-            sumX += pt.x;
-            sumY += pt.y;
-        }
-        const NiceScale xScale = computeNiceScale(minX, maxX, 5, false);
-        const NiceScale yScale = computeNiceScale(minY, maxY, 4, false);
+        const NiceScale xScale =
+            computeNiceScale(scatter_stats_.minX, scatter_stats_.maxX, 5, false);
+        const NiceScale yScale =
+            computeNiceScale(scatter_stats_.minY, scatter_stats_.maxY, 4, false);
         drawOpenGridAndYAxis(painter, plot, yScale, p, tm, isDark);
 
         const double xSpan = std::max(1e-12, xScale.maxVal - xScale.minVal);
@@ -1550,16 +1579,13 @@ private:
             return plot.bottom() - ((v - yScale.minVal) / ySpan) * plot.height();
         };
 
+        QList<QLineF> vGridLines;
         painter->setFont(tm.monoFont(12.0));
         double lastTickX = -1e9;
         for (double tx : xScale.ticks) {
             const double x = xOf(tx);
             if (x < plot.left() - 1.0 || x > plot.right() + 1.0) continue;
-            QColor gx = p.border_hairline;
-            gx.setAlpha(isDark ? 90 : 130);
-            painter->setPen(makeDashedPen(gx, 1.0, {2.0, 3.0}));
-            painter->drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()));
-
+            vGridLines.append(QLineF(x, plot.top(), x, plot.bottom()));
             if (x - lastTickX >= 60.0) {
                 painter->setPen(p.text_muted);
                 painter->drawText(QRectF(x - 34.0, plot.bottom() + 6.0, 68.0, 18.0),
@@ -1567,9 +1593,14 @@ private:
                 lastTickX = x;
             }
         }
+        if (!vGridLines.isEmpty()) {
+            QColor gx = p.border_hairline;
+            gx.setAlpha(isDark ? 90 : 130);
+            painter->setPen(makeDashedPen(gx, 1.0, {2.0, 3.0}));
+            painter->drawLines(vGridLines);
+        }
 
-        // Translucent ringed mineral dots (32% fill + 1.4px crisp stroke)
-        std::unordered_map<std::string, int> groupColorIdx;
+        StringMap<int> groupColorIdx;
         std::vector<std::pair<QString, int>> groupLegendOrder;
         const bool anyHovered = (hovered_idx_ >= 0);
 
@@ -1603,54 +1634,36 @@ private:
             painter->drawEllipse(pt.screenPos, rad, rad);
         }
 
-        // Optional thin dashed graphite OLS linear trendline + quiet R² = 0.xx annotation
-        if (show_trend_line_ && scatters_.size() >= 3) {
-            const double nD = static_cast<double>(scatters_.size());
-            const double meanX = sumX / nD;
-            const double meanY = sumY / nD;
-            double sxx = 0.0;
-            double syy = 0.0;
-            double sxy = 0.0;
-            for (const auto& pt : scatters_) {
-                const double dx = pt.x - meanX;
-                const double dy = pt.y - meanY;
-                sxx += dx * dx;
-                syy += dy * dy;
-                sxy += dx * dy;
-            }
-            if (sxx > 1e-12) {
-                const double slope = sxy / sxx;
-                const double intercept = meanY - slope * meanX;
-                const double r2 =
-                    (syy > 1e-12) ? std::clamp((sxy * sxy) / (sxx * syy), 0.0, 1.0) : 0.0;
+        if (show_trend_line_ && scatter_stats_.hasOls) {
+            const QPointF pStart(
+                xOf(scatter_stats_.minX),
+                yOf(scatter_stats_.slope * scatter_stats_.minX + scatter_stats_.intercept));
+            const QPointF pEnd(
+                xOf(scatter_stats_.maxX),
+                yOf(scatter_stats_.slope * scatter_stats_.maxX + scatter_stats_.intercept));
+            if (const auto clipped = clipSegmentToRect(pStart, pEnd, plot)) {
+                QColor trendCol = p.text_secondary;
+                trendCol.setAlpha(isDark ? 195 : 175);
+                painter->setPen(makeDashedPen(trendCol, 1.25, {5.0, 4.0}));
+                painter->drawLine(clipped->first, clipped->second);
 
-                const QPointF pStart(xOf(minX), yOf(slope * minX + intercept));
-                const QPointF pEnd(xOf(maxX), yOf(slope * maxX + intercept));
-                if (const auto clipped = clipSegmentToRect(pStart, pEnd, plot)) {
-                    QColor trendCol = p.text_secondary;
-                    trendCol.setAlpha(isDark ? 195 : 175);
-                    painter->setPen(makeDashedPen(trendCol, 1.25, {5.0, 4.0}));
-                    painter->drawLine(clipped->first, clipped->second);
-
-                    const QString r2Text =
-                        QStringLiteral("R² = %1").arg(QString::number(r2, 'f', 2));
-                    const QFont rf = tm.monoFont(12.0, false);
-                    const QFontMetrics rfm(rf);
-                    const double rw = static_cast<double>(rfm.horizontalAdvance(r2Text)) + 6.0;
-                    const QPointF anchor =
-                        (clipped->second.x() >= clipped->first.x()) ? clipped->second : clipped->first;
-                    const double rx = std::clamp(anchor.x() - rw - 10.0, plot.left() + 6.0,
-                                                 std::max(plot.left() + 6.0, plot.right() - rw - 6.0));
-                    const double ry = std::clamp(anchor.y() - 26.0, plot.top() + 2.0,
-                                                 std::max(plot.top() + 2.0, plot.bottom() - 22.0));
-                    drawTextWithHalo(painter, QRectF(rx, ry, rw, 18.0),
-                                     Qt::AlignRight | Qt::AlignVCenter, r2Text, rf,
-                                     p.text_secondary, p.bg_surface);
-                }
+                const QString r2Text =
+                    QStringLiteral("R² = %1").arg(QString::number(scatter_stats_.r2, 'f', 2));
+                const QFont rf = tm.monoFont(12.0, false);
+                const QFontMetrics rfm(rf);
+                const double rw = static_cast<double>(rfm.horizontalAdvance(r2Text)) + 6.0;
+                const QPointF anchor =
+                    (clipped->second.x() >= clipped->first.x()) ? clipped->second : clipped->first;
+                const double rx = std::clamp(anchor.x() - rw - 10.0, plot.left() + 6.0,
+                                             std::max(plot.left() + 6.0, plot.right() - rw - 6.0));
+                const double ry = std::clamp(anchor.y() - 26.0, plot.top() + 2.0,
+                                             std::max(plot.top() + 2.0, plot.bottom() - 22.0));
+                drawTextWithHalo(painter, QRectF(rx, ry, rw, 18.0),
+                                 Qt::AlignRight | Qt::AlignVCenter, r2Text, rf,
+                                 p.text_secondary, p.bg_surface);
             }
         }
 
-        // Hover crosshair hairlines
         if (hovered_idx_ >= 0 && hovered_idx_ < static_cast<int>(scatters_.size())) {
             const QPointF sp = scatters_[static_cast<size_t>(hovered_idx_)].screenPos;
             QColor cross = p.accent;
@@ -1660,7 +1673,6 @@ private:
             painter->drawLine(QPointF(plot.left(), sp.y()), QPointF(plot.right(), sp.y()));
         }
 
-        // Top-right ringed mineral group legend (12px)
         if (!groupLegendOrder.empty()) {
             const QFont legFont = tm.captionFont(12, false);
             painter->setFont(legFont);
@@ -1689,7 +1701,7 @@ private:
         }
     }
 
-    // 5. Tufte Boxplot (20% Prussian IQR + 2.2px Median + 4.5px Vermilion Diamond + Hollow Outliers)
+    // 5. Tufte Boxplot (20% Cobalt-Iris IQR + 2.2px Median + Coral-Crimson Diamond + Hollow Outliers)
     void paintBoxplotChart(QPainter* painter, const QRectF& plot, const ThemePalette& p,
                            const ThemeManager& tm, bool isDark) const {
         double minV = std::numeric_limits<double>::infinity();
@@ -1737,7 +1749,6 @@ private:
             const bool isHover = (i == hovered_idx_);
             const qreal dim = (anyHovered && !isHover) ? 0.24 : 1.0;
 
-            // Fine whiskers + horizontal caps
             QColor whiskerCol = isHover ? p.accent : p.text_secondary;
             whiskerCol.setAlphaF(whiskerCol.alphaF() * dim);
             painter->setPen(QPen(whiskerCol, 1.25, Qt::SolidLine, Qt::RoundCap));
@@ -1746,19 +1757,16 @@ private:
             painter->drawLine(QPointF(cx - capW * 0.5, yWHi), QPointF(cx + capW * 0.5, yWHi));
             painter->drawLine(QPointF(cx - capW * 0.5, yWLo), QPointF(cx + capW * 0.5, yWLo));
 
-            // Hollow outlier circles outside Tukey fences
             if (!b.outliers.empty()) {
                 QColor outStroke = isHover ? p.accent : p.text_secondary;
                 outStroke.setAlphaF(0.85 * dim);
                 painter->setPen(QPen(outStroke, 1.25));
                 painter->setBrush(p.bg_surface);
                 for (double ov : b.outliers) {
-                    const double oy = yOf(ov);
-                    painter->drawEllipse(QPointF(cx, oy), 3.1, 3.1);
+                    painter->drawEllipse(QPointF(cx, yOf(ov)), 3.1, 3.1);
                 }
             }
 
-            // Matte Prussian IQR box (20% fill + 1.25px stroke, 2px architectural corners)
             const double boxTop = std::min(yQ3, yQ1);
             const double boxH = std::max(3.0, std::abs(yQ1 - yQ3));
             QColor boxFill = p.accent;
@@ -1767,14 +1775,12 @@ private:
             boxStroke.setAlphaF(dim);
             painter->setPen(QPen(boxStroke, 1.25));
             painter->setBrush(boxFill);
-            painter->drawRoundedRect(QRectF(cx - boxW * 0.5, boxTop, boxW, boxH), 2.0, 2.0);
+            painter->drawRoundedRect(QRectF(cx - boxW * 0.5, boxTop, boxW, boxH), 2.5, 2.5);
 
-            // Crisp 2.2px Median bar
             painter->setPen(QPen(boxStroke, 2.2, Qt::SolidLine, Qt::RoundCap));
             painter->drawLine(QPointF(cx - boxW * 0.5 + 1.5, yMed),
                               QPointF(cx + boxW * 0.5 - 1.5, yMed));
 
-            // 4.5px Editorial Vermilion Mean diamond (◆)
             QPainterPath diamond;
             const double dr = isHover ? 5.2 : 4.5;
             diamond.moveTo(cx, yMean - dr);
@@ -1792,7 +1798,6 @@ private:
         drawCategoryXLabels(painter, plot, labels, p, tm);
     }
 
-    // Matte Heavy-Stock Floating Tooltip Card (paintFloatingSheet, exact value + share + % vs 均值)
     void paintFloatingTooltip(QPainter* painter, const QRectF& bounds,
                               const ThemeManager& tm) const {
         const auto& pal = tm.palette();
@@ -1843,8 +1848,8 @@ private:
                    hovered_idx_ < static_cast<int>(boxes_.size())) {
             const auto& b = boxes_[static_cast<size_t>(hovered_idx_)];
             header = QStringLiteral("%1 · 共 %2 条")
-                         .arg(b.isNull ? QStringLiteral("NULL") : b.label)
-                         .arg(b.count);
+                         .arg(b.isNull ? QStringLiteral("NULL") : b.label,
+                              formatIntGroupedQ(b.count));
             lines << QStringLiteral("中位数 %1 · 均值 %2")
                          .arg(formatAxisNumber(b.median), formatAxisNumber(b.mean));
             lines << QStringLiteral("Q1 %1 – Q3 %2")
@@ -1885,7 +1890,7 @@ private:
                                     std::max(bounds.top() + 10.0, bounds.bottom() - cardH - 10.0));
 
         const QRectF cardRect(x, y, cardW, cardH);
-        paintFloatingSheet(*painter, cardRect, 8.0, true, false);
+        paintFloatingSheet(*painter, cardRect, 10.0, true, false);
 
         painter->setFont(headF);
         painter->setPen(pal.text_primary);
@@ -1893,7 +1898,8 @@ private:
                           Qt::AlignLeft | Qt::AlignVCenter, header);
 
         for (int i = 0; i < lines.size(); ++i) {
-            const bool isHint = (i == lines.size() - 1 && lines[i].startsWith(QStringLiteral("点击")));
+            const bool isHint =
+                (i == lines.size() - 1 && lines[i].startsWith(QStringLiteral("点击")));
             painter->setFont(isHint ? hintF : bodyF);
             painter->setPen(isHint ? pal.text_muted
                                    : (i == 0 ? pal.text_primary : pal.text_secondary));
@@ -1917,6 +1923,10 @@ private:
     mutable std::vector<BarPoint> bars_;
     mutable std::vector<ScatterPoint> scatters_;
     mutable std::vector<BoxplotItem> boxes_;
+    CachedScatterStats scatter_stats_;
+    mutable QPainterPath cached_spline_;
+    mutable QPainterPath cached_area_;
+    mutable QRectF cached_spline_plot_;
     int hovered_idx_ = -1;
 };
 
@@ -1929,6 +1939,7 @@ private:
 struct ExploratoryChartWidget::Impl {
     ExploratoryChartWidget* q = nullptr;
     IQueryEngine* engine = nullptr;
+    std::unique_ptr<UiChannelScope> scope;
 
     QString sourceSql;
     std::vector<ColumnSchema> columns;
@@ -1939,17 +1950,15 @@ struct ExploratoryChartWidget::Impl {
     bool showTrendLine = true;
     int topN = 20;
 
-    uint64_t generation = 0;
-    QueryHandle activeHandle;
     bool syncingUi = false;
     bool pendingRefresh = false;
 
-    // 42px Natural-Language Editorial Header (ZERO X:/Y: grey buttons & ZERO second subtitle row!)
+    // 42px Modern Editorial Header with 26px Tactile Field Pills (ZERO blue underlines!)
     QFrame* headerBar = nullptr;
     QLabel* prefixLbl = nullptr;
-    EditorialLinkToken* xToken = nullptr;
+    FieldPillToken* xToken = nullptr;
     QLabel* midLbl = nullptr;
-    EditorialLinkToken* yToken = nullptr;
+    FieldPillToken* yToken = nullptr;
     QLabel* suffixLbl = nullptr;
     ElidingCaptionLabel* summaryLbl = nullptr;
     QPushButton* filterBadgeBtn = nullptr;
@@ -1958,7 +1967,9 @@ struct ExploratoryChartWidget::Impl {
     QPushButton* closeBtn = nullptr;
     ChartCanvas* canvas = nullptr;
 
-    ~Impl() { activeHandle.cancel(); }
+    ~Impl() {
+        if (scope) scope->cancelAll();
+    }
 
     QString aggFuncSql() const {
         switch (agg) {
@@ -1984,14 +1995,12 @@ struct ExploratoryChartWidget::Impl {
 
     QString exportHeadlineText() const {
         if (!spec.title.empty()) {
-            return QString::fromStdString(spec.title);
+            return utf8ToQString(spec.title);
         }
-        const QString xDisp = spec.x_column.empty()
-                                  ? QStringLiteral("选择维度")
-                                  : QString::fromStdString(spec.x_column);
+        const QString xDisp = spec.x_column.empty() ? QStringLiteral("选择维度")
+                                                    : utf8ToQString(spec.x_column);
         const bool isCount = spec.y_column.empty() || spec.y_column == kCountRowsSentinel;
-        const QString yDisp = isCount ? QStringLiteral("记录数")
-                                      : QString::fromStdString(spec.y_column);
+        const QString yDisp = isCount ? QStringLiteral("记录数") : utf8ToQString(spec.y_column);
         if (spec.type == ChartType::Scatter) {
             return QStringLiteral("探索 %1 与 %2 相关性").arg(xDisp, yDisp);
         }
@@ -2004,12 +2013,10 @@ struct ExploratoryChartWidget::Impl {
     }
 
     void updateEditorialHeadline() {
-        const QString xDisp = spec.x_column.empty()
-                                  ? QStringLiteral("选择维度")
-                                  : QString::fromStdString(spec.x_column);
+        const QString xDisp = spec.x_column.empty() ? QStringLiteral("选择维度")
+                                                    : utf8ToQString(spec.x_column);
         const bool isCount = spec.y_column.empty() || spec.y_column == kCountRowsSentinel;
-        const QString yDisp = isCount ? QStringLiteral("记录数")
-                                      : QString::fromStdString(spec.y_column);
+        const QString yDisp = isCount ? QStringLiteral("记录数") : utf8ToQString(spec.y_column);
 
         if (spec.type == ChartType::Scatter) {
             prefixLbl->setText(QStringLiteral("探索"));
@@ -2018,16 +2025,12 @@ struct ExploratoryChartWidget::Impl {
             suffixLbl->show();
             xToken->setTokenText(xDisp);
             yToken->setTokenText(yDisp);
-            xToken->clearHoverState();
-            yToken->clearHoverState();
         } else if (spec.type == ChartType::Boxplot) {
             prefixLbl->setText(QStringLiteral("按"));
             midLbl->setText(QStringLiteral("分布"));
             suffixLbl->hide();
             xToken->setTokenText(xDisp);
             yToken->setTokenText(yDisp);
-            xToken->clearHoverState();
-            yToken->clearHoverState();
         } else {
             prefixLbl->setText(QStringLiteral("按"));
             midLbl->setText(QStringLiteral("统计"));
@@ -2035,9 +2038,9 @@ struct ExploratoryChartWidget::Impl {
             xToken->setTokenText(xDisp);
             yToken->setTokenText(
                 isCount ? yDisp : QStringLiteral("%1 · %2").arg(yDisp, aggLabelZh()));
-            xToken->clearHoverState();
-            yToken->clearHoverState();
         }
+        xToken->clearHoverState();
+        yToken->clearHoverState();
 
         syncingUi = true;
         typeSegment->setCurrentIndex(std::clamp(static_cast<int>(spec.type), 0, 3), false);
@@ -2047,7 +2050,7 @@ struct ExploratoryChartWidget::Impl {
     void applyTheme() {
         const auto& tm = ThemeManager::instance();
         const auto& p = tm.palette();
-        const QFont proseFont = tm.uiFont(15, QFont::DemiBold);
+        const QFont proseFont = tm.uiFont(14, QFont::Medium);
 
         if (headerBar) {
             const QString borderAcc =
@@ -2061,7 +2064,7 @@ struct ExploratoryChartWidget::Impl {
                     "QFrame#chartEditorialHeader { background-color: %1; border: none; }"
                     "QPushButton[filterTag=\"true\"] {"
                     "  background-color: %2; color: %3; border: 1px solid %4;"
-                    "  border-radius: 4px; padding: 2px 8px; font-size: 12px; font-weight: 500;"
+                    "  border-radius: 6px; padding: 2px 8px; font-size: 12px; font-weight: 500;"
                     "  min-height: 20px; max-height: 24px; }"
                     "QPushButton[filterTag=\"true\"]:hover {"
                     "  background-color: %5; color: %6; border-color: %3; }")
@@ -2069,7 +2072,7 @@ struct ExploratoryChartWidget::Impl {
                          p.bg_selection.name(), p.accent_hover.name()));
         }
         const QString proseCss =
-            QStringLiteral("color: %1; background: transparent;").arg(p.text_primary.name());
+            QStringLiteral("color: %1; background: transparent;").arg(p.text_secondary.name());
         for (QLabel* lbl : {prefixLbl, midLbl, suffixLbl}) {
             if (!lbl) continue;
             lbl->setFont(proseFont);
@@ -2136,7 +2139,7 @@ struct ExploratoryChartWidget::Impl {
     void showXColumnMenu() {
         QMenu menu(q);
         for (const auto& col : columns) {
-            const QString name = QString::fromStdString(col.name);
+            const QString name = utf8ToQString(col.name);
             auto* act = menu.addAction(name);
             act->setCheckable(true);
             act->setChecked(col.name == spec.x_column);
@@ -2173,7 +2176,7 @@ struct ExploratoryChartWidget::Impl {
         for (const auto& col : columns) {
             if (!is_numeric_category(col.category) || col.is_code_like) continue;
             addedNumeric = true;
-            const QString name = QString::fromStdString(col.name);
+            const QString name = utf8ToQString(col.name);
             auto* act = menu.addAction(name);
             act->setCheckable(true);
             act->setChecked(col.name == spec.y_column);
@@ -2186,7 +2189,7 @@ struct ExploratoryChartWidget::Impl {
         }
         if (!addedNumeric) {
             for (const auto& col : columns) {
-                const QString name = QString::fromStdString(col.name);
+                const QString name = utf8ToQString(col.name);
                 auto* act = menu.addAction(name);
                 act->setCheckable(true);
                 act->setChecked(col.name == spec.y_column);
@@ -2199,7 +2202,6 @@ struct ExploratoryChartWidget::Impl {
             }
         }
 
-        // Hide aggregation menu completely on Scatter & Boxplot
         if (supportsAgg && spec.y_column != kCountRowsSentinel && !spec.y_column.empty()) {
             menu.addSeparator();
             auto* aggMenu = menu.addMenu(QStringLiteral("聚合方式 (%1)").arg(aggLabelZh()));
@@ -2298,11 +2300,10 @@ struct ExploratoryChartWidget::Impl {
     }
 
     void fetchChartData() {
-        activeHandle.cancel();
-        ++generation;
+        if (scope) scope->cancelSub("fetch");
 
         const QString cleanSrc = stripTrailingSemicolons(sourceSql);
-        if (!engine || cleanSrc.isEmpty() || spec.x_column.empty()) {
+        if (!engine || !scope || cleanSrc.isEmpty() || spec.x_column.empty()) {
             summaryLbl->setSummaryText({});
             canvas->setEmpty(QStringLiteral("请选择数据源与坐标轴列以生成图表"));
             return;
@@ -2315,7 +2316,7 @@ struct ExploratoryChartWidget::Impl {
         QString chartSql;
         int64_t maxRows = topN;
         QString yTitle;
-        const QString xTitle = QString::fromStdString(spec.x_column);
+        const QString xTitle = utf8ToQString(spec.x_column);
 
         if (spec.type == ChartType::Bar || spec.type == ChartType::Line) {
             std::string aggExpr;
@@ -2324,8 +2325,7 @@ struct ExploratoryChartWidget::Impl {
                 yTitle = QStringLiteral("记录数");
             } else {
                 aggExpr = aggFuncSql().toStdString() + "(CAST(" + qy + " AS DOUBLE))";
-                yTitle = QStringLiteral("%1 (%2)").arg(QString::fromStdString(spec.y_column),
-                                                       aggLabelZh());
+                yTitle = QStringLiteral("%1 (%2)").arg(utf8ToQString(spec.y_column), aggLabelZh());
             }
 
             if (spec.type == ChartType::Bar) {
@@ -2333,8 +2333,7 @@ struct ExploratoryChartWidget::Impl {
                                "WITH _chart_src AS (%1) "
                                "SELECT CAST(%2 AS VARCHAR) AS _x, %3 AS _y, (%2 IS NULL) AS _is_null "
                                "FROM _chart_src GROUP BY 1, 3 ORDER BY _y DESC NULLS LAST LIMIT %4")
-                               .arg(cleanSrc, QString::fromStdString(qx),
-                                    QString::fromStdString(aggExpr))
+                               .arg(cleanSrc, utf8ToQString(qx), utf8ToQString(aggExpr))
                                .arg(topN);
             } else {
                 chartSql = QStringLiteral(
@@ -2342,8 +2341,7 @@ struct ExploratoryChartWidget::Impl {
                                "SELECT CAST(%2 AS VARCHAR) AS _x, %3 AS _y, (%2 IS NULL) AS _is_null "
                                "FROM _chart_src WHERE %2 IS NOT NULL "
                                "GROUP BY 1, 3 ORDER BY 1 ASC LIMIT %4")
-                               .arg(cleanSrc, QString::fromStdString(qx),
-                                    QString::fromStdString(aggExpr))
+                               .arg(cleanSrc, utf8ToQString(qx), utf8ToQString(aggExpr))
                                .arg(topN);
             }
         } else if (spec.type == ChartType::Scatter) {
@@ -2352,20 +2350,21 @@ struct ExploratoryChartWidget::Impl {
                 canvas->setEmpty(QStringLiteral("散点图需要选择数值类型的 Y 轴列"));
                 return;
             }
-            yTitle = QString::fromStdString(spec.y_column);
-            maxRows = std::clamp(topN * 40, 200, 2000);
+            yTitle = utf8ToQString(spec.y_column);
+            maxRows = kScatterReservoirCap;
             const QString grpExpr =
                 spec.group_column.empty()
                     ? QStringLiteral("'' AS _grp")
                     : QStringLiteral("CAST(%1 AS VARCHAR) AS _grp")
-                          .arg(QString::fromStdString(quote_ident(spec.group_column)));
+                          .arg(utf8ToQString(quote_ident(spec.group_column)));
+            // DuckDB 2.0.1 unbiased reservoir sampling (replaces biased LIMIT!)
             chartSql = QStringLiteral(
                            "WITH _chart_src AS (%1) "
                            "SELECT CAST(%2 AS DOUBLE) AS _x, CAST(%3 AS DOUBLE) AS _y, "
                            "CAST(%2 AS VARCHAR) AS _x_raw, %4 "
-                           "FROM _chart_src WHERE %2 IS NOT NULL AND %3 IS NOT NULL LIMIT %5")
-                           .arg(cleanSrc, QString::fromStdString(qx), QString::fromStdString(qy),
-                                grpExpr)
+                           "FROM _chart_src WHERE %2 IS NOT NULL AND %3 IS NOT NULL "
+                           "USING SAMPLE reservoir(%5 ROWS) REPEATABLE (42)")
+                           .arg(cleanSrc, utf8ToQString(qx), utf8ToQString(qy), grpExpr)
                            .arg(maxRows);
         } else if (spec.type == ChartType::Boxplot) {
             if (isCountRows) {
@@ -2373,24 +2372,29 @@ struct ExploratoryChartWidget::Impl {
                 canvas->setEmpty(QStringLiteral("箱线图需要选择数值类型的 Y 轴列"));
                 return;
             }
-            yTitle = QString::fromStdString(spec.y_column);
+            yTitle = utf8ToQString(spec.y_column);
+            // DuckDB 2.0.1 MATERIALIZED CTE + single-pass array QUANTILE_CONT([0.25, 0.50, 0.75])
             chartSql = QStringLiteral(
                            "WITH _chart_src AS (%1), "
-                           "_box_raw AS ("
+                           "_box_raw AS MATERIALIZED ("
                            "  SELECT CAST(%2 AS VARCHAR) AS _x, CAST(%3 AS DOUBLE) AS _v, "
                            "         (%2 IS NULL) AS _is_null "
                            "  FROM _chart_src WHERE %3 IS NOT NULL"
                            "), "
-                           "_box_stats AS ("
+                           "_box_q AS ("
                            "  SELECT _x, _is_null, "
                            "         MIN(_v) AS _min, "
-                           "         QUANTILE_CONT(_v, 0.25) AS _q1, "
-                           "         MEDIAN(_v) AS _med, "
-                           "         QUANTILE_CONT(_v, 0.75) AS _q3, "
+                           "         QUANTILE_CONT(_v, [0.25, 0.50, 0.75]) AS _qs, "
                            "         MAX(_v) AS _max, "
                            "         AVG(_v) AS _mean, "
                            "         COUNT(_v) AS _cnt "
                            "  FROM _box_raw GROUP BY 1, 2 ORDER BY _cnt DESC LIMIT %4"
+                           "), "
+                           "_box_stats AS ("
+                           "  SELECT _x, _is_null, _min, "
+                           "         _qs[1] AS _q1, _qs[2] AS _med, _qs[3] AS _q3, "
+                           "         _max, _mean, _cnt "
+                           "  FROM _box_q"
                            ") "
                            "SELECT s._x, s._min, s._q1, s._med, s._q3, s._max, s._mean, s._cnt, "
                            "       s._is_null, "
@@ -2410,46 +2414,35 @@ struct ExploratoryChartWidget::Impl {
                            "GROUP BY s._x, s._min, s._q1, s._med, s._q3, s._max, s._mean, s._cnt, "
                            "         s._is_null "
                            "ORDER BY s._cnt DESC")
-                           .arg(cleanSrc, QString::fromStdString(qx), QString::fromStdString(qy))
+                           .arg(cleanSrc, utf8ToQString(qx), utf8ToQString(qy))
                            .arg(topN);
         }
 
         const ChartType chartType = spec.type;
-        const uint64_t gen = generation;
-        const std::string grpKey =
-            "chart_" + std::to_string(reinterpret_cast<uintptr_t>(this));
+        const uint64_t fetchGen = scope->nextGen("fetch");
 
         canvas->setLoading(true);
-        QPointer<ExploratoryChartWidget> self(q);
-
-        activeHandle = engine->submit_query(
+        engine->submit_query(
             QueryLane::Profile,
-            grpKey,
+            scope->channel("fetch"),
             chartSql.toStdString(),
             maxRows,
-            [self, gen, chartType, xTitle, yTitle](Result<QueryResultTable> res) {
-                if (!self) return;
-                auto sharedRes = std::make_shared<Result<QueryResultTable>>(std::move(res));
-                QMetaObject::invokeMethod(
-                    self,
-                    [self, gen, chartType, xTitle, yTitle, sharedRes]() {
-                        if (!self || self->d_->generation != gen) return;
-                        if (!sharedRes->has_value()) {
-                            const auto& err = sharedRes->error();
-                            if (err.code == ErrorCode::Cancelled) return;
-                            self->d_->summaryLbl->setSummaryText({});
-                            self->d_->canvas->setError(
-                                QString::fromStdString(err.full_message()));
-                            return;
-                        }
-                        self->d_->applyQueryResult(chartType, xTitle, yTitle, sharedRes->value());
-                    },
-                    Qt::QueuedConnection);
-            });
+            scope->bind<Result<QueryResultTable>>(
+                "fetch", fetchGen,
+                [this, chartType, xTitle, yTitle, maxRows](Result<QueryResultTable>&& res) {
+                    if (!res.has_value()) {
+                        const auto& err = res.error();
+                        if (err.code == ErrorCode::Cancelled) return;
+                        summaryLbl->setSummaryText({});
+                        canvas->setError(utf8ToQString(err.full_message()));
+                        return;
+                    }
+                    applyQueryResult(chartType, xTitle, yTitle, maxRows, res.value());
+                }));
     }
 
     void applyQueryResult(ChartType chartType, const QString& xTitle, const QString& yTitle,
-                          const QueryResultTable& table) {
+                          int64_t maxRows, const QueryResultTable& table) {
         if (table.rows.empty()) {
             summaryLbl->setSummaryText({});
             canvas->setEmpty(QStringLiteral("当前条件下无可视化数据"));
@@ -2465,8 +2458,8 @@ struct ExploratoryChartWidget::Impl {
                 BarPoint pt;
                 pt.isNull = row[0].is_null ||
                             (row.size() >= 3 && (row[2].text == "true" || row[2].text == "1"));
-                pt.label = pt.isNull ? QString() : QString::fromStdString(row[0].text);
-                auto val = parseDoubleC(row[1]);
+                pt.label = pt.isNull ? QString() : utf8ToQString(row[0].text);
+                auto val = parseCellDouble(row[1]);
                 if (!val.has_value()) continue;
                 pt.value = *val;
                 sum += pt.value;
@@ -2492,17 +2485,16 @@ struct ExploratoryChartWidget::Impl {
             pts.reserve(table.rows.size());
             for (const auto& row : table.rows) {
                 if (row.size() < 2) continue;
-                auto xv = parseDoubleC(row[0]);
-                auto yv = parseDoubleC(row[1]);
+                auto xv = parseCellDouble(row[0]);
+                auto yv = parseCellDouble(row[1]);
                 if (!xv.has_value() || !yv.has_value()) continue;
                 ScatterPoint pt;
                 pt.x = *xv;
                 pt.y = *yv;
-                pt.xRaw = (row.size() >= 3 && !row[2].is_null)
-                              ? QString::fromStdString(row[2].text)
-                              : QString::fromStdString(row[0].text);
+                pt.xRaw = (row.size() >= 3 && !row[2].is_null) ? utf8ToQString(row[2].text)
+                                                               : utf8ToQString(row[0].text);
                 if (row.size() >= 4 && !row[3].is_null) {
-                    pt.group = QString::fromStdString(row[3].text);
+                    pt.group = utf8ToQString(row[3].text);
                 }
                 pts.push_back(std::move(pt));
             }
@@ -2511,25 +2503,30 @@ struct ExploratoryChartWidget::Impl {
                 canvas->setEmpty(QStringLiteral("当前条件下无有效散点数据"));
                 return;
             }
-            summaryLbl->setSummaryText(QStringLiteral("· 共 %1 点").arg(pts.size()));
+            const bool sampled = static_cast<int64_t>(pts.size()) >= maxRows;
+            summaryLbl->setSummaryText(
+                sampled ? QStringLiteral("· 抽样 %1 点")
+                              .arg(formatIntGroupedQ(static_cast<int64_t>(pts.size())))
+                        : QStringLiteral("· 共 %1 点")
+                              .arg(formatIntGroupedQ(static_cast<int64_t>(pts.size()))));
             canvas->setScatterData(xTitle, yTitle, std::move(pts));
         } else if (chartType == ChartType::Boxplot) {
             std::vector<BoxplotItem> items;
             items.reserve(table.rows.size());
             for (const auto& row : table.rows) {
                 if (row.size() < 8) continue;
-                auto mn = parseDoubleC(row[1]);
-                auto q1 = parseDoubleC(row[2]);
-                auto md = parseDoubleC(row[3]);
-                auto q3 = parseDoubleC(row[4]);
-                auto mx = parseDoubleC(row[5]);
-                auto av = parseDoubleC(row[6]);
-                auto ct = parseDoubleC(row[7]);
+                auto mn = parseCellDouble(row[1]);
+                auto q1 = parseCellDouble(row[2]);
+                auto md = parseCellDouble(row[3]);
+                auto q3 = parseCellDouble(row[4]);
+                auto mx = parseCellDouble(row[5]);
+                auto av = parseCellDouble(row[6]);
+                auto ct = parseCellDouble(row[7]);
                 if (!mn || !q1 || !md || !q3 || !mx) continue;
                 BoxplotItem b;
                 b.isNull = row[0].is_null ||
                            (row.size() >= 9 && (row[8].text == "true" || row[8].text == "1"));
-                b.label = b.isNull ? QString() : QString::fromStdString(row[0].text);
+                b.label = b.isNull ? QString() : utf8ToQString(row[0].text);
                 b.minV = *mn;
                 b.q1 = *q1;
                 b.median = *md;
@@ -2543,8 +2540,8 @@ struct ExploratoryChartWidget::Impl {
                 const double hiFence = b.q3 + 1.5 * iqr;
 
                 if (row.size() >= 11) {
-                    b.whiskerLo = parseDoubleC(row[9]).value_or(b.minV);
-                    b.whiskerHi = parseDoubleC(row[10]).value_or(b.maxV);
+                    b.whiskerLo = parseCellDouble(row[9]).value_or(b.minV);
+                    b.whiskerHi = parseCellDouble(row[10]).value_or(b.maxV);
                 } else {
                     b.whiskerLo = std::max(b.minV, loFence);
                     b.whiskerHi = std::min(b.maxV, hiFence);
@@ -2557,7 +2554,8 @@ struct ExploratoryChartWidget::Impl {
                         const size_t comma = csv.find(',', start);
                         const size_t end = (comma == std::string::npos) ? csv.size() : comma;
                         if (end > start) {
-                            if (auto ov = parseDoubleStrC(csv.substr(start, end - start))) {
+                            if (auto ov = parse_double_ascii(
+                                    std::string_view(csv).substr(start, end - start), true)) {
                                 b.outliers.push_back(*ov);
                             }
                         }
@@ -2590,23 +2588,25 @@ ExploratoryChartWidget::ExploratoryChartWidget(IQueryEngine* engine, QWidget* pa
     : QWidget(parent), d_(std::make_unique<Impl>()) {
     d_->q = this;
     d_->engine = engine;
+    d_->scope = std::make_unique<UiChannelScope>(
+        this, engine, "chart_" + std::to_string(reinterpret_cast<uintptr_t>(this)));
 
     auto* rootLayout = new QVBoxLayout(this);
     rootLayout->setContentsMargins(0, 0, 0, 0);
     rootLayout->setSpacing(0);
 
-    // 42px Natural-Language Editorial Headline (ZERO X:/Y: grey buttons & ZERO redundant subtitle row)
+    // 42px Modern Editorial Headline with 26px Tactile Field Pills
     d_->headerBar = new QFrame(this);
     d_->headerBar->setObjectName(QStringLiteral("chartEditorialHeader"));
     d_->headerBar->setFixedHeight(42);
     auto* hdrLay = new QHBoxLayout(d_->headerBar);
     hdrLay->setContentsMargins(16, 8, 12, 6);
-    hdrLay->setSpacing(5);
+    hdrLay->setSpacing(6);
 
     d_->prefixLbl = new QLabel(QStringLiteral("按"), d_->headerBar);
     hdrLay->addWidget(d_->prefixLbl, 0, Qt::AlignVCenter);
 
-    d_->xToken = new EditorialLinkToken(220, d_->headerBar);
+    d_->xToken = new FieldPillToken(220, d_->headerBar);
     d_->xToken->setTokenText(QStringLiteral("选择维度"));
     d_->xToken->setToolTip(QStringLiteral("点击切换 X 轴维度列"));
     d_->xToken->onClicked = [this]() { d_->showXColumnMenu(); };
@@ -2615,7 +2615,7 @@ ExploratoryChartWidget::ExploratoryChartWidget(IQueryEngine* engine, QWidget* pa
     d_->midLbl = new QLabel(QStringLiteral("统计"), d_->headerBar);
     hdrLay->addWidget(d_->midLbl, 0, Qt::AlignVCenter);
 
-    d_->yToken = new EditorialLinkToken(260, d_->headerBar);
+    d_->yToken = new FieldPillToken(260, d_->headerBar);
     d_->yToken->setTokenText(QStringLiteral("记录数"));
     d_->yToken->setToolTip(QStringLiteral("点击切换 Y 轴度量列与聚合方式"));
     d_->yToken->onClicked = [this]() { d_->showYColumnMenu(); };
@@ -2641,7 +2641,6 @@ ExploratoryChartWidget::ExploratoryChartWidget(IQueryEngine* engine, QWidget* pa
 
     hdrLay->addStretch(1);
 
-    // Compact AurrySegmentedControl (26px: 柱状 | 折线 | 散点 | 箱线)
     d_->typeSegment = new AurrySegmentedControl(d_->headerBar);
     d_->typeSegment->setCompact(true);
     d_->typeSegment->setSegments({
@@ -2659,7 +2658,6 @@ ExploratoryChartWidget::ExploratoryChartWidget(IQueryEngine* engine, QWidget* pa
     });
     hdrLay->addWidget(d_->typeSegment, 0, Qt::AlignVCenter);
 
-    // 26x26 ⋯ overflow popover menu
     d_->moreBtn = new QPushButton(d_->headerBar);
     d_->moreBtn->setProperty("variant", QStringLiteral("ghost"));
     d_->moreBtn->setIconSize(QSize(14, 14));
@@ -2670,7 +2668,6 @@ ExploratoryChartWidget::ExploratoryChartWidget(IQueryEngine* engine, QWidget* pa
     connect(d_->moreBtn, &QPushButton::clicked, this, [this]() { d_->showMorePopoverMenu(); });
     hdrLay->addWidget(d_->moreBtn, 0, Qt::AlignVCenter);
 
-    // Optional × close button (shown when docked inside Analysis sheet)
     d_->closeBtn = new QPushButton(d_->headerBar);
     d_->closeBtn->setProperty("variant", QStringLiteral("ghost"));
     d_->closeBtn->setIconSize(QSize(13, 13));
@@ -2683,11 +2680,10 @@ ExploratoryChartWidget::ExploratoryChartWidget(IQueryEngine* engine, QWidget* pa
 
     rootLayout->addWidget(d_->headerBar);
 
-    // Native QPainter Publication Canvas (direct child with empty objectName for test compatibility)
     d_->canvas = new ChartCanvas(this);
     d_->canvas->onElementClicked = [this](const QString& rawVal, bool isNull) {
         if (d_->spec.x_column.empty()) return;
-        const QString col = QString::fromStdString(d_->spec.x_column);
+        const QString col = utf8ToQString(d_->spec.x_column);
         if (isNull) {
             emit drillFilterRequested(col, FilterOp::IsNull, {});
         } else {
@@ -2698,7 +2694,7 @@ ExploratoryChartWidget::ExploratoryChartWidget(IQueryEngine* engine, QWidget* pa
         if (!active || d_->spec.x_column.empty()) {
             emit hoverElementChanged(QString(), QString(), false);
         } else {
-            emit hoverElementChanged(QString::fromStdString(d_->spec.x_column), rawVal, isNull);
+            emit hoverElementChanged(utf8ToQString(d_->spec.x_column), rawVal, isNull);
         }
     };
     rootLayout->addWidget(d_->canvas, 1);
@@ -2737,8 +2733,7 @@ void ExploratoryChartWidget::setSourceAndSpec(const QString& sql,
         d_->pendingRefresh = false;
         refresh();
     } else {
-        d_->activeHandle.cancel();
-        ++d_->generation;
+        if (d_->scope) d_->scope->cancelSub("fetch");
         d_->pendingRefresh = true;
     }
 }

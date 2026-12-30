@@ -1,6 +1,9 @@
 #include "engine/workspace_store.hpp"
 
 #include "core/json.hpp"
+#include "core/sql_utils.hpp"
+#include "engine/column_profiler.hpp"
+#include "engine/query_executor.hpp"
 #include "engine/type_formatter.hpp"
 
 #include <algorithm>
@@ -244,6 +247,23 @@ AggFunc agg_func_from_str(std::string_view s) {
     return AggFunc::CountAll;
 }
 
+std::string grouping_mode_to_str(GroupingMode m) {
+    switch (m) {
+        case GroupingMode::Standard: return "standard";
+        case GroupingMode::Rollup: return "rollup";
+        case GroupingMode::Cube: return "cube";
+        case GroupingMode::GroupingSets: return "grouping_sets";
+    }
+    return "standard";
+}
+
+GroupingMode grouping_mode_from_str(std::string_view s) {
+    if (s == "rollup") return GroupingMode::Rollup;
+    if (s == "cube") return GroupingMode::Cube;
+    if (s == "grouping_sets") return GroupingMode::GroupingSets;
+    return GroupingMode::Standard;
+}
+
 std::string join_type_to_str(JoinType t) {
     switch (t) {
         case JoinType::Inner: return "inner";
@@ -252,6 +272,8 @@ std::string join_type_to_str(JoinType t) {
         case JoinType::Full: return "full";
         case JoinType::Semi: return "semi";
         case JoinType::Anti: return "anti";
+        case JoinType::AsofLeft: return "asof_left";
+        case JoinType::AsofInner: return "asof_inner";
     }
     return "left";
 }
@@ -262,6 +284,8 @@ JoinType join_type_from_str(std::string_view s) {
     if (s == "full") return JoinType::Full;
     if (s == "semi") return JoinType::Semi;
     if (s == "anti") return JoinType::Anti;
+    if (s == "asof_left") return JoinType::AsofLeft;
+    if (s == "asof_inner") return JoinType::AsofInner;
     return JoinType::Left;
 }
 
@@ -500,7 +524,17 @@ Json pipeline_to_json_internal(const PipelineDef& p) {
         } else if (const auto* ap = std::get_if<AggregatePivotSpec>(&st.spec)) {
             spec.set("mode", agg_mode_to_str(ap->mode));
             spec.set("group_by", str_vec_to_json(ap->group_by));
-            spec.set("rollup", ap->rollup);
+            const GroupingMode eff_gm =
+                (ap->grouping_mode == GroupingMode::Standard && ap->rollup)
+                    ? GroupingMode::Rollup
+                    : ap->grouping_mode;
+            spec.set("rollup", ap->rollup || eff_gm == GroupingMode::Rollup);
+            spec.set("grouping_mode", grouping_mode_to_str(eff_gm));
+            Json gsets = Json::array();
+            for (const auto& gs : ap->grouping_sets) {
+                gsets.push_back(str_vec_to_json(gs));
+            }
+            spec.set("grouping_sets", std::move(gsets));
             Json aggs = Json::array();
             for (const auto& ag : ap->aggregations) {
                 Json ao = Json::object();
@@ -695,6 +729,21 @@ PipelineDef pipeline_from_json_internal(const Json& j) {
                 ap.mode = agg_mode_from_str(sp.at_or_null("mode").as_string("group_by"));
                 ap.group_by = str_vec_from_json(sp.at_or_null("group_by"));
                 ap.rollup = sp.at_or_null("rollup").as_bool(false);
+                if (sp.contains("grouping_mode")) {
+                    ap.grouping_mode =
+                        grouping_mode_from_str(sp.at_or_null("grouping_mode").as_string("standard"));
+                } else if (ap.rollup) {
+                    ap.grouping_mode = GroupingMode::Rollup;
+                }
+                if (ap.grouping_mode == GroupingMode::Rollup) {
+                    ap.rollup = true;
+                }
+                const auto& gsets = sp.at_or_null("grouping_sets");
+                if (gsets.is_array()) {
+                    for (const auto& gs : gsets.as_array()) {
+                        ap.grouping_sets.push_back(str_vec_from_json(gs));
+                    }
+                }
                 const auto& aggs = sp.at_or_null("aggregations");
                 if (aggs.is_array()) {
                     for (const auto& ao : aggs.as_array()) {
@@ -997,6 +1046,72 @@ bool sql_looks_like_external_view(std::string_view sql) {
            low.find("read_json") != std::string::npos ||
            low.find("parquet_scan") != std::string::npos ||
            low.find("csv_scan") != std::string::npos;
+}
+
+LogicalCategory classify_duckdb_type_name(std::string_view raw) noexcept {
+    std::string up;
+    up.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (c == '(') break;
+        if (!std::isspace(c)) up.push_back(static_cast<char>(std::toupper(c)));
+    }
+    if (up == "VARCHAR" || up == "TEXT" || up == "STRING" || up == "CHAR" ||
+        up == "UUID" || up == "ENUM") {
+        return LogicalCategory::Text;
+    }
+    if (up == "TINYINT" || up == "SMALLINT" || up == "INTEGER" || up == "INT" ||
+        up == "BIGINT" || up == "UTINYINT" || up == "USMALLINT" || up == "UINTEGER" ||
+        up == "UBIGINT" || up == "HUGEINT" || up == "UHUGEINT" || up == "BIGNUM") {
+        return LogicalCategory::Integer;
+    }
+    if (up == "DECIMAL" || up == "NUMERIC") {
+        return LogicalCategory::Decimal;
+    }
+    if (up == "FLOAT" || up == "DOUBLE" || up == "REAL") {
+        return LogicalCategory::Float;
+    }
+    if (up == "BOOLEAN" || up == "BOOL") {
+        return LogicalCategory::Boolean;
+    }
+    if (up == "DATE") {
+        return LogicalCategory::Date;
+    }
+    if (up.rfind("TIMESTAMP", 0) == 0 || up.rfind("TIME", 0) == 0) {
+        return LogicalCategory::Timestamp;
+    }
+    if (up == "BLOB" || up == "BYTEA" || up == "BIT") {
+        return LogicalCategory::Blob;
+    }
+    return LogicalCategory::Other;
+}
+
+std::string sanitize_explain_text(std::string text, const std::string& current_db) {
+    auto erase_all = [](std::string& s, const std::string& needle) {
+        if (needle.empty()) return;
+        size_t pos = 0;
+        while ((pos = s.find(needle, pos)) != std::string::npos) {
+            s.erase(pos, needle.size());
+        }
+    };
+    if (!current_db.empty()) {
+        erase_all(text, "\"" + current_db + "\".\"main\".");
+        erase_all(text, "\"" + current_db + "\".main.");
+        erase_all(text, current_db + ".main.");
+    }
+    erase_all(text, "\"memory\".\"main\".");
+    erase_all(text, "\"memory\".main.");
+    erase_all(text, "memory.main.");
+    erase_all(text, "main.");
+    return text;
+}
+
+void sanitize_explain_tree(ExplainNode& node, const std::string& current_db) {
+    if (!node.extra_info.empty()) {
+        node.extra_info = sanitize_explain_text(std::move(node.extra_info), current_db);
+    }
+    for (auto& child : node.children) {
+        sanitize_explain_tree(child, current_db);
+    }
 }
 
 std::string format_extra_info(const Json& extra) {
@@ -1557,15 +1672,121 @@ Result<std::vector<RelationInfo>> list_relations_on_connection(duckdb::Connectio
     }
 }
 
-Result<ExplainNode> explain_analyze_on_connection(duckdb::Connection& conn, std::string_view sql) {
+Result<CatalogSnapshot> fetch_catalog_snapshot_on_connection(
+    duckdb::Connection& conn,
+    uint64_t mutation_epoch,
+    const std::shared_ptr<CancelSlot>& cancel_slot) {
+    ConnectionCancelGuard guard(cancel_slot, &conn);
+    if (!guard.armed()) {
+        return Error::make(ErrorCode::Cancelled, "目录快照查询已被取消");
+    }
+    auto is_cancelled = [&cancel_slot]() noexcept {
+        return cancel_slot && cancel_slot->is_cancelled();
+    };
+
+    AURRY_TRY(rels, list_relations_on_connection(conn));
+    if (is_cancelled()) {
+        return Error::make(ErrorCode::Cancelled, "目录快照查询已被取消");
+    }
+
+    CatalogSnapshot snap;
+    snap.mutation_epoch = mutation_epoch;
+    snap.relations = std::move(rels);
+
+    try {
+        // 单次系统表查询拉取全部表与视图列结构，彻底消除 UI N+1 describe_sql 阻塞
+        auto col_res = conn.Query(
+            "SELECT table_name, column_name, data_type, is_nullable "
+            "FROM duckdb_columns() "
+            "WHERE database_name = current_database() AND NOT internal AND NOT temporary "
+            "AND table_name NOT LIKE '\\_aurry\\_%' ESCAPE '\\' "
+            "ORDER BY table_name ASC, column_index ASC;");
+        if (is_cancelled()) {
+            return Error::make(ErrorCode::Cancelled, "目录快照查询已被取消");
+        }
+        if (col_res && !col_res->HasError()) {
+            while (auto chunk = col_res->Fetch()) {
+                if (is_cancelled()) {
+                    return Error::make(ErrorCode::Cancelled, "目录快照查询已被取消");
+                }
+                for (duckdb::idx_t r = 0; r < chunk->size(); ++r) {
+                    const std::string tbl = chunk->GetValue(0, r).ToString();
+                    const std::string col = chunk->GetValue(1, r).ToString();
+                    const std::string dtype = chunk->GetValue(2, r).ToString();
+                    const auto nv = chunk->GetValue(3, r);
+                    const bool nullable = nv.IsNull() ? true : nv.GetValue<bool>();
+
+                    ColumnSchema schema;
+                    schema.name = col;
+                    schema.duckdb_type = dtype;
+                    schema.category = classify_duckdb_type_name(dtype);
+                    schema.nullable = nullable;
+                    schema.is_code_like =
+                        (schema.category == LogicalCategory::Text ||
+                         schema.category == LogicalCategory::Integer) &&
+                        is_code_like_column_name(col);
+                    snap.schemas_by_relation[tbl].push_back(std::move(schema));
+                }
+            }
+        }
+
+        // 兜底：若存在动态外部视图未出现在 duckdb_columns() 中，仅对缺失项回退 describe_sql
+        for (const auto& rel : snap.relations) {
+            if (is_cancelled()) {
+                return Error::make(ErrorCode::Cancelled, "目录快照查询已被取消");
+            }
+            if (snap.schemas_by_relation.contains(rel.name)) {
+                continue;
+            }
+            auto desc = describe_sql_on_connection(
+                conn, "SELECT * FROM " + quote_ident(rel.name) + " LIMIT 0", cancel_slot);
+            if (desc.has_value()) {
+                snap.schemas_by_relation[rel.name] = std::move(desc.value());
+            }
+        }
+
+        return snap;
+    } catch (const std::exception& ex) {
+        if (is_cancelled()) {
+            return Error::make(ErrorCode::Cancelled, "目录快照查询已被取消");
+        }
+        return translate_duckdb_error(ex.what());
+    }
+}
+
+Result<ExplainNode> explain_analyze_on_connection(
+    duckdb::Connection& conn,
+    std::string_view sql,
+    const std::shared_ptr<CancelSlot>& cancel_slot) {
     const std::string clean_sql = strip_trailing_semicolons(sql);
     if (clean_sql.empty()) {
         return Error::make(ErrorCode::InvalidArgument, "执行计划分析失败：SQL 语句不能为空");
     }
 
+    ConnectionCancelGuard guard(cancel_slot, &conn);
+    if (!guard.armed()) {
+        return Error::make(ErrorCode::Cancelled, "执行计划分析已被取消");
+    }
+    auto is_cancelled = [&cancel_slot]() noexcept {
+        return cancel_slot && cancel_slot->is_cancelled();
+    };
+
     try {
+        std::string current_db;
+        if (auto db_res = conn.Query("SELECT current_database();"); db_res && !db_res->HasError()) {
+            if (auto ch = db_res->Fetch(); ch && ch->size() > 0 && !ch->GetValue(0, 0).IsNull()) {
+                current_db = ch->GetValue(0, 0).ToString();
+            }
+        }
+        if (is_cancelled()) {
+            return Error::make(ErrorCode::Cancelled, "执行计划分析已被取消");
+        }
+
         const std::string explain_sql = "EXPLAIN (ANALYZE, FORMAT JSON) " + clean_sql;
         auto res = conn.Query(explain_sql);
+        if (is_cancelled()) {
+            return Error::make(ErrorCode::Cancelled, "执行计划分析已被取消");
+        }
         if (!res) {
             return Error::make(ErrorCode::InternalError, "执行计划查询未返回结果");
         }
@@ -1575,6 +1796,9 @@ Result<ExplainNode> explain_analyze_on_connection(duckdb::Connection& conn, std:
 
         std::string json_text;
         while (auto chunk = res->Fetch()) {
+            if (is_cancelled()) {
+                return Error::make(ErrorCode::Cancelled, "执行计划分析已被取消");
+            }
             for (duckdb::idx_t r = 0; r < chunk->size(); ++r) {
                 for (duckdb::idx_t c = chunk->ColumnCount(); c > 0; --c) {
                     auto v = chunk->GetValue(c - 1, r);
@@ -1601,33 +1825,40 @@ Result<ExplainNode> explain_analyze_on_connection(duckdb::Connection& conn, std:
             return Error::make(ErrorCode::ParseError, "执行计划 JSON 根节点格式无效");
         }
 
+        ExplainNode result_node;
         // DuckDB 2.0.1 格式：顶层 "operator" 数组
         if (const auto* ops = root_json.find("operator"); ops && ops->is_array() && !ops->as_array().empty()) {
             if (ops->as_array().size() == 1) {
-                ExplainNode node = parse_explain_operator(ops->as_array()[0]);
+                result_node = parse_explain_operator(ops->as_array()[0]);
                 // 剥离最外层 RESULT_COLLECTOR / EXPLAIN_ANALYZE 包装壳，突出真实物理执行计划树
-                while ((node.op_name == "RESULT_COLLECTOR" || node.op_name == "EXPLAIN_ANALYZE") &&
-                       node.children.size() == 1) {
-                    ExplainNode next = std::move(node.children[0]);
-                    node = std::move(next);
+                while ((result_node.op_name == "RESULT_COLLECTOR" ||
+                        result_node.op_name == "EXPLAIN_ANALYZE") &&
+                       result_node.children.size() == 1) {
+                    ExplainNode next = std::move(result_node.children[0]);
+                    result_node = std::move(next);
                 }
-                return node;
+            } else {
+                result_node.op_name = "QUERY";
+                if (const auto* q = root_json.find("query"); q && q->is_object()) {
+                    result_node.timing_ms = q->at_or_null("total_time").as_double(0.0) * 1000.0;
+                    result_node.cardinality = q->at_or_null("total_intermediate_rows").as_int(0);
+                }
+                for (const auto& op : ops->as_array()) {
+                    result_node.children.push_back(parse_explain_operator(op));
+                }
             }
-            ExplainNode wrapper;
-            wrapper.op_name = "QUERY";
-            if (const auto* q = root_json.find("query"); q && q->is_object()) {
-                wrapper.timing_ms = q->at_or_null("total_time").as_double(0.0) * 1000.0;
-                wrapper.cardinality = q->at_or_null("total_intermediate_rows").as_int(0);
-            }
-            for (const auto& op : ops->as_array()) {
-                wrapper.children.push_back(parse_explain_operator(op));
-            }
-            return wrapper;
+        } else {
+            // 兼容回退格式：顶层直接为算子节点
+            result_node = parse_explain_operator(root_json);
         }
 
-        // 兼容回退格式：顶层直接为算子节点
-        return parse_explain_operator(root_json);
+        // 脱敏 <attached_db>.main.<table> 与 memory.main.<table> 前缀
+        sanitize_explain_tree(result_node, current_db);
+        return result_node;
     } catch (const std::exception& ex) {
+        if (is_cancelled()) {
+            return Error::make(ErrorCode::Cancelled, "执行计划分析已被取消");
+        }
         return translate_duckdb_error(ex.what());
     }
 }

@@ -3,11 +3,15 @@
 #include "core/interfaces.hpp"
 #include "core/pipeline_types.hpp"
 #include "core/types.hpp"
+#include "ui/common/ui_channel_scope.hpp"
 
 #include <QPointer>
 #include <QString>
 #include <QWidget>
 
+#include <cstdint>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 class QCheckBox;
@@ -23,7 +27,7 @@ class AurrySegmentedControl;
 class AurryToggleSwitch;
 class DataGridView;
 
-// 通用全宽表对比视图（单层 40px 统一命令条 + [⚙ 选项] 浮层 + 50px 瑞士金融账簿连续 KPI 条 + 4px 构成条 + 100% 铺满差异网格）
+// 通用全宽表对比视图（单层 40px 统一命令条 + [⚙ 选项] 浮层 + 48px 抬升胶囊 KPI 托盘 + 34px 紧凑差异网格，全异步无阻塞）
 class TableDiffView : public QWidget {
     Q_OBJECT
 
@@ -32,6 +36,7 @@ public:
                   IPipelineCompiler* compiler,
                   IIngestService* ingest,
                   QWidget* parent = nullptr);
+    ~TableDiffView() override;
 
     void refreshRelations();
     void setThousandSeparatorEnabled(bool enabled);
@@ -40,6 +45,7 @@ public:
     [[nodiscard]] TableDiffSummary lastSummary() const { return lastSummary_; }
 
     void runDiff();
+    void cancelDiff();
     void setStatusFilter(const QString& status); // "" | "新增" | "删除" | "变更" | "一致"
     void showFindBar();
     void exportDiffResult();
@@ -59,9 +65,12 @@ signals:
 private:
     class OptionsTriggerButton;
     class LedgerKpiStrip;
-    class CompositionBar;
 
+    void applyCatalogSnapshot(CatalogSnapshot&& snap, bool preserveCurrentSpec);
+    void reloadCommonColumnsFromCache();
     void reloadCommonColumns();
+    void parseSummaryResult(const QueryResultTable& table);
+    void emitIdleIfFinished();
     void showColumnPickerPopover(bool isKeyPicker);
     void updatePickerButtonTexts();
     void updateOptionsIndicator();
@@ -73,6 +82,7 @@ private:
     IQueryEngine* engine_ = nullptr;
     IPipelineCompiler* compiler_ = nullptr;
     IIngestService* ingest_ = nullptr;
+    UiChannelScope scope_;
 
     QWidget* commandBar_ = nullptr;
     QComboBox* leftCombo_ = nullptr;
@@ -97,7 +107,6 @@ private:
     QPushButton* runBtn_ = nullptr;
 
     LedgerKpiStrip* ledgerStrip_ = nullptr;
-    CompositionBar* compositionBar_ = nullptr;
 
     QWidget* infoBanner_ = nullptr;
     QLabel* infoLabel_ = nullptr;
@@ -105,12 +114,19 @@ private:
 
     DataGridView* diffGrid_ = nullptr;
 
+    CatalogSnapshot cachedCatalog_;
+    bool hasCatalogSnapshot_ = false;
+    bool catalogExplicitSpecLocked_ = false;
+    bool pendingRunAfterCatalog_ = false;
+
     std::vector<std::string> commonColumns_;
     std::vector<std::string> selectedKeys_;
     std::vector<std::string> selectedCompareCols_;
     QString activeStatusFilter_;
     QString lastDiffSql_;
     TableDiffSummary lastSummary_;
+    bool summaryRunning_ = false;
+    bool gridRunning_ = false;
     bool mergedMode_ = true;
     bool onlyChangedCols_ = false;
     bool reloadingCombos_ = false;

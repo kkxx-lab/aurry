@@ -23,6 +23,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QShortcut>
+#include <QThread>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -113,7 +114,7 @@ ExportDialog::ExportDialog(IIngestService* ingest,
     form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
 
     formatCombo_ = new QComboBox(body);
-    formatCombo_->setFixedHeight(30);
+    formatCombo_->setFixedHeight(28);
     formatCombo_->addItem(QStringLiteral("CSV — UTF-8 BOM (兼容 Excel 中文与通用分析工具)"),
                           static_cast<int>(FormatChoice::CsvUtf8Bom));
     formatCombo_->addItem(QStringLiteral("CSV — GB18030 / GBK (简体中文传统编码)"),
@@ -133,13 +134,13 @@ ExportDialog::ExportDialog(IIngestService* ingest,
     auto* pathRow = new QHBoxLayout();
     pathRow->setSpacing(8);
     pathEdit_ = new QLineEdit(body);
-    pathEdit_->setFixedHeight(30);
+    pathEdit_->setFixedHeight(28);
     const QString safeBase =
         defaultName_.trimmed().isEmpty() ? QStringLiteral("export_result") : defaultName_.trimmed();
     pathEdit_->setText(QDir::homePath() + QLatin1Char('/') + safeBase + QStringLiteral(".csv"));
     browseBtn_ = new QPushButton(QStringLiteral("浏览…"), body);
     studio::applyButtonVariant(browseBtn_, "outline");
-    browseBtn_->setFixedHeight(30);
+    browseBtn_->setFixedHeight(28);
     pathRow->addWidget(pathEdit_, 1);
     pathRow->addWidget(browseBtn_);
     form->addRow(makeFieldLbl(QStringLiteral("保存路径"), body), pathRow);
@@ -168,7 +169,7 @@ ExportDialog::ExportDialog(IIngestService* ingest,
     xlsxLay->setSpacing(10);
     xlsxLay->addWidget(makeFieldLbl(QStringLiteral("工作表名称"), xlsxRow_));
     sheetNameEdit_ = new QLineEdit(QStringLiteral("数据结果"), xlsxRow_);
-    sheetNameEdit_->setFixedHeight(30);
+    sheetNameEdit_->setFixedHeight(28);
     xlsxLay->addWidget(sheetNameEdit_, 1);
     bodyLay->addWidget(xlsxRow_);
 
@@ -181,7 +182,7 @@ ExportDialog::ExportDialog(IIngestService* ingest,
     sqlTitleRow->setSpacing(10);
     sqlTitleRow->addWidget(makeFieldLbl(QStringLiteral("脚本标题注释"), sqlRow_));
     sqlTitleEdit_ = new QLineEdit(safeBase, sqlRow_);
-    sqlTitleEdit_->setFixedHeight(30);
+    sqlTitleEdit_->setFixedHeight(28);
     sqlTitleRow->addWidget(sqlTitleEdit_, 1);
     sqlLay->addLayout(sqlTitleRow);
 
@@ -264,8 +265,12 @@ void ExportDialog::keyPressEvent(QKeyEvent* event) {
 }
 
 void ExportDialog::finishWorkerThread() {
-    if (worker_.joinable()) {
-        worker_.join();
+    if (worker_) {
+        if (worker_->isRunning()) {
+            worker_->wait();
+        }
+        delete worker_;
+        worker_.clear();
     }
 }
 
@@ -383,7 +388,7 @@ void ExportDialog::startExport() {
     const ExportRequest req = buildRequest();
     const FormatChoice choice = formatChoice();
 
-    worker_ = std::thread([this, req, choice]() {
+    worker_ = QThread::create([this, req, choice]() {
         Result<ExportResult> res = Result<ExportResult>::err(ErrorCode::InternalError, "未执行");
         if (choice == FormatChoice::SqlScript) {
             auto r = ingest_->export_sql_script(req.output_path, req.title, req.sql);
@@ -453,6 +458,7 @@ void ExportDialog::startExport() {
             },
             Qt::QueuedConnection);
     });
+    worker_->start();
 }
 
 void ExportDialog::applyTheme() {
@@ -469,8 +475,8 @@ QFrame#exportHairline { background: %BORDER_HAIRLINE%; border: none; }
     if (sqlPreview_) {
         sqlPreview_->setStyleSheet(
             QStringLiteral("background: %1; color: %2; border: 1px solid %3; "
-                           "border-radius: 6px; padding: 6px 8px;")
-                .arg(p.bg_subtle.name(), p.text_primary.name(), p.border_hairline.name()));
+                           "border-radius: 8px; padding: 6px 10px;")
+                .arg(p.bg_recessed.name(), p.text_primary.name(), p.border_hairline.name()));
     }
     update();
 }

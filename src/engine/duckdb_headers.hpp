@@ -15,6 +15,10 @@
 #endif
 
 #include "duckdb.hpp"
+#include "duckdb/common/error_data.hpp"
+#include "duckdb/common/types/decimal.hpp"
+#include "duckdb/common/types/hugeint.hpp"
+#include "duckdb/common/types/uhugeint.hpp"
 #include "duckdb/main/appender.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/query_result_stream.hpp"
@@ -28,9 +32,11 @@
 namespace aurry::engine_internal {
 
 inline void configure_session_connection(duckdb::Connection& conn) {
-    // 禁用 CLI 进度条并保持插入顺序，确保分页确定性且零多余输出
-    (void)conn.Query("SET enable_progress_bar = false;");
-    (void)conn.Query("SET preserve_insertion_order = true;");
+    // 仅设置 LOCAL 会话级选项：启用静默原子进度采集（供 QueryHandle::progress() 实时读取 0–100%，零 stdout/stderr 输出）
+    // 注：preserve_insertion_order 在 DuckDB 2.0.1 中为 GLOBAL 选项，已于 DBConfig 统一锁定为 true，杜绝泳道间竞态
+    (void)conn.Query("SET enable_progress_bar = true;");
+    (void)conn.Query("SET enable_progress_bar_print = false;");
+    (void)conn.Query("SET progress_bar_time = 0;");
 }
 
 } // namespace aurry::engine_internal

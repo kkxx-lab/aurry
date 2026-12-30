@@ -86,7 +86,7 @@ const std::unordered_set<std::string>& sql_keywords() {
         // 核心子句与查询关键字
         "SELECT", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "ASC", "DESC",
         "NULLS", "FIRST", "LAST", "LIMIT", "OFFSET", "FETCH", "NEXT", "ONLY",
-        "WITH", "RECURSIVE", "AS", "DISTINCT", "ALL", "ON", "USING",
+        "WITH", "RECURSIVE", "MATERIALIZED", "AS", "DISTINCT", "ALL", "ON", "USING",
         "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "SEMI", "ANTI",
         "NATURAL", "LATERAL", "POSITIONAL", "ASOF",
         "UNION", "INTERSECT", "EXCEPT", "NAME",
@@ -108,16 +108,20 @@ const std::unordered_set<std::string>& sql_keywords() {
         "EXPLAIN", "ANALYZE", "DESCRIBE", "SHOW", "SUMMARIZE", "COPY", "FORMAT",
         "PRAGMA", "ATTACH", "DETACH", "USE", "CHECKPOINT", "VACUUM",
         "BEGIN", "COMMIT", "ROLLBACK", "TRANSACTION", "COLLATE",
-        // 常用内置函数与类型转换
+        // 常用内置函数与类型转换（含 DuckDB 2.0.1 原生统计草图/分箱/多文件函数）
         "CAST", "TRY_CAST", "COALESCE", "NULLIF", "IFNULL",
         "COUNT", "SUM", "AVG", "MIN", "MAX", "MEDIAN", "STDDEV", "STDDEV_SAMP", "STDDEV_POP",
-        "QUANTILE_CONT", "QUANTILE_DISC", "STRING_AGG", "GROUP_CONCAT", "GROUPING_ID",
+        "QUANTILE_CONT", "QUANTILE_DISC", "APPROX_COUNT_DISTINCT", "APPROX_QUANTILE",
+        "APPROX_TOP_K", "HISTOGRAM", "HISTOGRAM_EXACT", "EQUI_WIDTH_BINS",
+        "ARG_MAX", "ARG_MIN", "STRING_AGG", "GROUP_CONCAT", "GROUPING_ID", "LIST_AGG",
         "ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE", "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE",
         "TRIM", "LTRIM", "RTRIM", "UPPER", "LOWER", "LENGTH", "SUBSTR", "SUBSTRING",
         "CONCAT", "CONCAT_WS", "SPLIT_PART", "REGEXP_MATCHES", "REGEXP_REPLACE", "REGEXP_EXTRACT",
-        "STRFTIME", "STRPTIME", "QUARTER", "YEAR", "MONTH", "DAY", "DATE_TRUNC", "DATE_PART",
+        "STRFTIME", "STRPTIME", "TRY_STRPTIME", "QUARTER", "YEAR", "MONTH", "DAY", "DATE_TRUNC", "DATE_PART",
         "ABS", "CEIL", "FLOOR", "ROUND", "GREATEST", "LEAST", "HASH",
-        "LIST_FILTER", "ARRAY_TO_STRING",
+        "LIST_FILTER", "LIST_SLICE", "ARRAY_TO_STRING", "PARSE_FILENAME",
+        "READ_CSV", "READ_PARQUET", "READ_JSON", "READ_JSON_AUTO", "SNIFF_CSV",
+        "PARQUET_METADATA", "PARQUET_FILE_METADATA",
         // 常用数据类型关键字
         "VARCHAR", "TEXT", "INTEGER", "INT", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT",
         "DOUBLE", "FLOAT", "REAL", "DECIMAL", "NUMERIC", "BOOLEAN", "BOOL",
@@ -132,7 +136,8 @@ const std::unordered_set<std::string>& sql_keywords() {
 
 [[nodiscard]] bool is_join_modifier(std::string_view w) noexcept {
     return w == "INNER" || w == "LEFT" || w == "RIGHT" || w == "FULL" ||
-           w == "CROSS" || w == "SEMI" || w == "ANTI" || w == "NATURAL";
+           w == "CROSS" || w == "SEMI" || w == "ANTI" || w == "NATURAL" ||
+           w == "ASOF" || w == "POSITIONAL";
 }
 
 [[nodiscard]] bool is_clause_starter(std::string_view w) noexcept {
@@ -480,7 +485,7 @@ std::string format_single_statement(const std::vector<SqlToken>& raw_tokens,
                                      (i + 1 < toks.size() && toks[i + 1].kind == SqlTokenKind::Identifier &&
                                       toks[i + 1].upper == "BY");
 
-            // JOIN 及其修饰词（INNER/LEFT/RIGHT/FULL/CROSS/SEMI/ANTI/NATURAL JOIN）
+            // JOIN 及其修饰词（INNER/LEFT/RIGHT/FULL/CROSS/SEMI/ANTI/NATURAL/ASOF/POSITIONAL JOIN）
             bool starts_join = false;
             if (kw == "JOIN") {
                 // 如果前一个词不是 JOIN 修饰词或 OUTER，则由 JOIN 自己起新行
@@ -489,10 +494,21 @@ std::string format_single_statement(const std::vector<SqlToken>& raw_tokens,
                     starts_join = true;
                 }
             } else if (is_join_modifier(kw)) {
-                // 向后看 1~2 个词是否跟 JOIN（如 LEFT OUTER JOIN / LEFT JOIN）
-                if ((i + 1 < toks.size() && toks[i + 1].upper == "JOIN") ||
-                    (i + 2 < toks.size() && toks[i + 1].upper == "OUTER" && toks[i + 2].upper == "JOIN")) {
-                    starts_join = true;
+                // 若前一个词已是 ASOF（如 ASOF LEFT JOIN / ASOF INNER JOIN），由 ASOF 起新行，LEFT/INNER 不再重复换行
+                const bool preceded_by_asof =
+                    (prev_kind == SqlTokenKind::Identifier && prev_upper == "ASOF");
+                if (!preceded_by_asof) {
+                    // 向后看 1~3 个词是否跟 JOIN（如 LEFT JOIN / LEFT OUTER JOIN / ASOF LEFT JOIN / ASOF LEFT OUTER JOIN）
+                    if ((i + 1 < toks.size() && toks[i + 1].upper == "JOIN") ||
+                        (i + 2 < toks.size() &&
+                         (toks[i + 1].upper == "OUTER" ||
+                          (kw == "ASOF" && is_join_modifier(toks[i + 1].upper))) &&
+                         toks[i + 2].upper == "JOIN") ||
+                        (i + 3 < toks.size() && kw == "ASOF" &&
+                         is_join_modifier(toks[i + 1].upper) && toks[i + 2].upper == "OUTER" &&
+                         toks[i + 3].upper == "JOIN")) {
+                        starts_join = true;
+                    }
                 }
             }
 

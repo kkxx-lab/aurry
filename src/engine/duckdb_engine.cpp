@@ -6,16 +6,280 @@
 #include "engine/type_formatter.hpp"
 #include "engine/workspace_store.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <exception>
 #include <filesystem>
+#include <format>
 #include <sstream>
 #include <string>
+#include <thread>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace aurry {
 namespace {
 
 namespace fs = std::filesystem;
+
+constexpr size_t kMaxPrefixMemoEntries = 6;
+constexpr int64_t kGiB = 1024LL * 1024LL * 1024LL;
+constexpr int64_t kMiB = 1024LL * 1024LL;
+
+uint64_t fnv1a_64(std::string_view sv) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : sv) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+int64_t detect_host_ram_bytes() noexcept {
+#if defined(__APPLE__)
+    uint64_t mem = 0;
+    size_t len = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0 && mem > 0) {
+        return static_cast<int64_t>(mem);
+    }
+#elif defined(__linux__)
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_sz = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page_sz > 0) {
+        return static_cast<int64_t>(pages) * static_cast<int64_t>(page_sz);
+    }
+#elif defined(_WIN32)
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st) && st.ullTotalPhys > 0) {
+        return static_cast<int64_t>(st.ullTotalPhys);
+    }
+#endif
+    return 8LL * kGiB;
+}
+
+int64_t parse_memory_spec_bytes(std::string_view spec, int64_t fallback_bytes) noexcept {
+    if (spec.empty()) return fallback_bytes;
+    size_t p = 0;
+    while (p < spec.size() && std::isspace(static_cast<unsigned char>(spec[p]))) ++p;
+    double val = 0.0;
+    size_t num_start = p;
+    while (p < spec.size() && (std::isdigit(static_cast<unsigned char>(spec[p])) || spec[p] == '.')) {
+        ++p;
+    }
+    if (p == num_start) return fallback_bytes;
+    auto parsed = engine_internal::parse_double_c_locale(spec.substr(num_start, p - num_start));
+    if (!parsed.has_value() || *parsed <= 0.0) return fallback_bytes;
+    val = *parsed;
+    while (p < spec.size() && std::isspace(static_cast<unsigned char>(spec[p]))) ++p;
+    std::string unit;
+    while (p < spec.size() && std::isalpha(static_cast<unsigned char>(spec[p]))) {
+        unit.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(spec[p]))));
+        ++p;
+    }
+    if (unit == "GB" || unit == "GIB" || unit == "G") {
+        return static_cast<int64_t>(val * static_cast<double>(kGiB));
+    }
+    if (unit == "MB" || unit == "MIB" || unit == "M") {
+        return static_cast<int64_t>(val * static_cast<double>(kMiB));
+    }
+    if (unit == "KB" || unit == "KIB" || unit == "K") {
+        return static_cast<int64_t>(val * 1024.0);
+    }
+    if (unit == "TB" || unit == "TIB" || unit == "T") {
+        return static_cast<int64_t>(val * 1024.0 * static_cast<double>(kGiB));
+    }
+    return static_cast<int64_t>(val);
+}
+
+bool is_auto_keyword(std::string_view s) noexcept {
+    if (s.size() != 4) return false;
+    return std::tolower(static_cast<unsigned char>(s[0])) == 'a' &&
+           std::tolower(static_cast<unsigned char>(s[1])) == 'u' &&
+           std::tolower(static_cast<unsigned char>(s[2])) == 't' &&
+           std::tolower(static_cast<unsigned char>(s[3])) == 'o';
+}
+
+Result<EngineMemoryStats> query_memory_stats_on_connection(duckdb::Connection& conn) {
+    try {
+        auto res = conn.Query(
+            "SELECT "
+            "COALESCE(SUM(memory_usage_bytes), 0)::BIGINT AS memory_bytes, "
+            "COALESCE(SUM(temporary_storage_bytes), 0)::BIGINT AS spill_bytes "
+            "FROM duckdb_memory();");
+        if (!res) {
+            return Error::make(ErrorCode::InternalError, "内存遥测查询未返回结果");
+        }
+        if (res->HasError()) {
+            return engine_internal::translate_duckdb_error(res->GetErrorObject());
+        }
+        EngineMemoryStats stats;
+        if (auto chunk = res->Fetch(); chunk && chunk->size() > 0) {
+            auto m = chunk->GetValue(0, 0);
+            auto s = chunk->GetValue(1, 0);
+            stats.memory_bytes = m.IsNull() ? 0 : m.GetValue<int64_t>();
+            stats.spill_bytes = s.IsNull() ? 0 : s.GetValue<int64_t>();
+        }
+        return stats;
+    } catch (const std::exception& ex) {
+        return engine_internal::translate_duckdb_error(ex.what());
+    }
+}
+
+Result<std::vector<SqlCompletionItem>> sql_autocomplete_on_connection(
+    duckdb::Connection& conn,
+    std::string_view sql_prefix,
+    int32_t limit,
+    const std::shared_ptr<CancelSlot>& slot = nullptr) {
+    const int32_t eff_limit = std::clamp(limit, 1, 200);
+    engine_internal::ConnectionCancelGuard guard(slot, &conn);
+    if (!guard.armed()) {
+        return Error::make(ErrorCode::Cancelled, "补全查询已被取消");
+    }
+    try {
+        // DuckDB 2.0.1 C++ 必须通过 Prepare + $1::VARCHAR 传参，避免 std::string 绑定为 BLOB
+        auto prep = conn.Prepare(
+            "SELECT suggestion, suggestion_start, suggestion_type, suggestion_score, extra_char "
+            "FROM sql_auto_complete($1::VARCHAR) LIMIT " + std::to_string(eff_limit));
+        if (slot && slot->is_cancelled()) {
+            return Error::make(ErrorCode::Cancelled, "补全查询已被取消");
+        }
+        if (!prep) {
+            return Error::make(ErrorCode::InternalError, "SQL 自动补全预编译失败");
+        }
+        if (prep->HasError()) {
+            return engine_internal::translate_duckdb_error(prep->GetErrorObject());
+        }
+        duckdb::vector<duckdb::Value> args;
+        args.push_back(duckdb::Value(std::string(sql_prefix)));
+        auto res = prep->Execute(args);
+        if (slot && slot->is_cancelled()) {
+            return Error::make(ErrorCode::Cancelled, "补全查询已被取消");
+        }
+        if (!res) {
+            return Error::make(ErrorCode::InternalError, "SQL 自动补全未返回结果");
+        }
+        if (res->HasError()) {
+            return engine_internal::translate_duckdb_error(res->GetErrorObject());
+        }
+        std::vector<SqlCompletionItem> items;
+        while (auto chunk = res->Fetch()) {
+            if (slot && slot->is_cancelled()) {
+                return Error::make(ErrorCode::Cancelled, "补全查询已被取消");
+            }
+            for (duckdb::idx_t r = 0; r < chunk->size(); ++r) {
+                auto v_sug = chunk->GetValue(0, r);
+                if (v_sug.IsNull()) continue;
+                SqlCompletionItem item;
+                item.suggestion = v_sug.ToString();
+                auto v_start = chunk->GetValue(1, r);
+                if (!v_start.IsNull()) {
+                    item.suggestion_start = v_start.GetValue<int32_t>();
+                }
+                auto v_type = chunk->GetValue(2, r);
+                if (!v_type.IsNull()) {
+                    item.suggestion_type = v_type.ToString();
+                }
+                auto v_score = chunk->GetValue(3, r);
+                if (!v_score.IsNull()) {
+                    item.suggestion_score = v_score.GetValue<uint64_t>();
+                }
+                auto v_extra = chunk->GetValue(4, r);
+                if (!v_extra.IsNull()) {
+                    item.extra_char = v_extra.ToString();
+                }
+                // DuckDB sql_auto_complete 会将 extra_char（如空格/点号）拼在 suggestion 末尾，拆离以保证展示词干净
+                if (!item.extra_char.empty() && item.suggestion.size() > item.extra_char.size() &&
+                    item.suggestion.ends_with(item.extra_char)) {
+                    item.suggestion.resize(item.suggestion.size() - item.extra_char.size());
+                }
+                // 过滤内部元数据表与共享记忆化目录，避免污染用户 SQL 补全列表
+                if (item.suggestion.starts_with("_aurry_") ||
+                    item.suggestion.starts_with("__aurry_") ||
+                    item.suggestion.starts_with("\"_aurry_") ||
+                    item.suggestion.starts_with("\"__aurry_")) {
+                    continue;
+                }
+                items.push_back(std::move(item));
+            }
+        }
+        return items;
+    } catch (const std::exception& ex) {
+        if (slot && slot->is_cancelled()) {
+            return Error::make(ErrorCode::Cancelled, "补全查询已被取消");
+        }
+        return engine_internal::translate_duckdb_error(ex.what());
+    }
+}
+
+Result<SqlVocabulary> fetch_sql_vocabulary_on_connection(
+    duckdb::Connection& conn,
+    const std::shared_ptr<CancelSlot>& slot = nullptr) {
+    engine_internal::ConnectionCancelGuard guard(slot, &conn);
+    if (!guard.armed()) {
+        return Error::make(ErrorCode::Cancelled, "词法表查询已被取消");
+    }
+    try {
+        SqlVocabulary vocab;
+        {
+            auto kr = conn.Query(
+                "SELECT DISTINCT upper(keyword_name) FROM duckdb_keywords() "
+                "WHERE keyword_name IS NOT NULL ORDER BY 1;");
+            if (slot && slot->is_cancelled()) {
+                return Error::make(ErrorCode::Cancelled, "词法表查询已被取消");
+            }
+            if (!kr) {
+                return Error::make(ErrorCode::InternalError, "关键字词表查询未返回结果");
+            }
+            if (kr->HasError()) {
+                return engine_internal::translate_duckdb_error(kr->GetErrorObject());
+            }
+            while (auto chunk = kr->Fetch()) {
+                for (duckdb::idx_t r = 0; r < chunk->size(); ++r) {
+                    auto v = chunk->GetValue(0, r);
+                    if (!v.IsNull()) {
+                        vocab.keywords.push_back(v.ToString());
+                    }
+                }
+            }
+        }
+        {
+            auto fr = conn.Query(
+                "SELECT DISTINCT upper(function_name) FROM duckdb_functions() "
+                "WHERE function_name IS NOT NULL "
+                "AND function_type IN ('scalar', 'aggregate', 'table', 'macro', 'table_macro') "
+                "ORDER BY 1;");
+            if (slot && slot->is_cancelled()) {
+                return Error::make(ErrorCode::Cancelled, "词法表查询已被取消");
+            }
+            if (!fr) {
+                return Error::make(ErrorCode::InternalError, "函数词表查询未返回结果");
+            }
+            if (fr->HasError()) {
+                return engine_internal::translate_duckdb_error(fr->GetErrorObject());
+            }
+            while (auto chunk = fr->Fetch()) {
+                for (duckdb::idx_t r = 0; r < chunk->size(); ++r) {
+                    auto v = chunk->GetValue(0, r);
+                    if (!v.IsNull()) {
+                        vocab.functions.push_back(v.ToString());
+                    }
+                }
+            }
+        }
+        return vocab;
+    } catch (const std::exception& ex) {
+        if (slot && slot->is_cancelled()) {
+            return Error::make(ErrorCode::Cancelled, "词法表查询已被取消");
+        }
+        return engine_internal::translate_duckdb_error(ex.what());
+    }
+}
 
 bool looks_read_only_sql(std::string_view sql) {
     size_t i = 0;
@@ -223,6 +487,31 @@ private:
 } // namespace
 
 DuckDbEngine::DuckDbEngine(EngineConfig config) : config_(std::move(config)) {
+    // 宿主机内存感知自适应默认内存上限：clamp(host_ram * 65%, 2GB, 16GB)
+    const int64_t host_ram = detect_host_ram_bytes();
+    const int64_t auto_bytes = std::clamp((host_ram * 65) / 100, 2LL * kGiB, 16LL * kGiB);
+    if (config_.memory_limit.empty() || is_auto_keyword(config_.memory_limit)) {
+        effective_memory_limit_bytes_ = auto_bytes;
+        const int64_t mb = std::max<int64_t>(512, auto_bytes / kMiB);
+        resolved_memory_limit_ = std::to_string(mb) + "MB";
+    } else {
+        resolved_memory_limit_ = config_.memory_limit;
+        effective_memory_limit_bytes_ = parse_memory_spec_bytes(config_.memory_limit, auto_bytes);
+    }
+
+    if (config_.threads > 0) {
+        resolved_threads_ = config_.threads;
+    } else {
+        const unsigned hw = std::thread::hardware_concurrency();
+        if (hw >= 8) {
+            resolved_threads_ = static_cast<int32_t>(hw - 1);
+        } else if (hw > 0) {
+            resolved_threads_ = static_cast<int32_t>(hw);
+        } else {
+            resolved_threads_ = 4;
+        }
+    }
+
     std::error_code ec;
     if (!config_.temp_dir_override.empty()) {
         temp_dir_ = config_.temp_dir_override;
@@ -261,24 +550,48 @@ void DuckDbEngine::populate_db_config(duckdb::DBConfig& cfg) const {
     cfg.SetOptionByName("autoload_known_extensions", duckdb::Value::BOOLEAN(false));
     if (!temp_dir_.empty()) {
         cfg.SetOptionByName("temp_directory", duckdb::Value(temp_dir_));
+        // DuckDB 2.0.1 默认自动启用可用磁盘空间 90% 的动态溢写上限（不可传 '%' 单位字符串）
     }
-    if (!config_.memory_limit.empty()) {
-        cfg.SetOptionByName("memory_limit", duckdb::Value(config_.memory_limit));
+    if (!resolved_memory_limit_.empty()) {
+        cfg.SetOptionByName("memory_limit", duckdb::Value(resolved_memory_limit_));
     }
-    if (config_.threads > 0) {
-        cfg.SetOptionByName("threads", duckdb::Value::BIGINT(config_.threads));
+    if (resolved_threads_ > 0) {
+        cfg.SetOptionByName("threads", duckdb::Value::BIGINT(resolved_threads_));
     }
+    // DuckDB 2.0.1 实机验真高频分析优化项（preserve_insertion_order 为 GLOBAL 选项，启动时锁定 true 保确定性分页）
+    cfg.SetOptionByName("preserve_insertion_order", duckdb::Value::BOOLEAN(true));
+    cfg.SetOptionByName("default_null_order", duckdb::Value("NULLS_LAST"));
+    cfg.SetOptionByName("cache_local_files", duckdb::Value::BOOLEAN(true));
+    cfg.SetOptionByName("allocator_background_threads", duckdb::Value::BOOLEAN(true));
+    cfg.SetOptionByName("checkpoint_threshold", duckdb::Value("32MB"));
+}
+
+void DuckDbEngine::initialize_database_globals(duckdb::Connection& conn) const {
+    // parquet_metadata_cache 属于 parquet 扩展后置选项，必须在 DuckDB 实例打开后通过 SQL 设置
+    (void)conn.Query("SET GLOBAL parquet_metadata_cache = true;");
+    // 跨 6 持久连接共享内存前缀记忆化目录（与 current_database() 和 save_as() 完全物理隔离）
+    (void)conn.Query("ATTACH IF NOT EXISTS ':memory:' AS __aurry_memo;");
 }
 
 void DuckDbEngine::mark_dirty() {
+    mutation_epoch_.fetch_add(1, std::memory_order_acq_rel);
     std::lock_guard<std::mutex> lock(info_mutex_);
     workspace_info_.dirty = true;
+}
+
+uint64_t DuckDbEngine::mutation_epoch() const noexcept {
+    return mutation_epoch_.load(std::memory_order_acquire);
 }
 
 void DuckDbEngine::teardown_locked() {
     if (executor_) {
         executor_->shutdown();
         executor_.reset();
+    }
+    {
+        std::lock_guard<std::mutex> ml(memo_mutex_);
+        memo_index_.clear();
+        memo_lru_.clear();
     }
     db_.reset();
 }
@@ -294,12 +607,14 @@ Result<void> DuckDbEngine::open_scratch() {
         {
             duckdb::Connection init_conn(*new_db);
             engine_internal::configure_session_connection(init_conn);
+            initialize_database_globals(init_conn);
             AURRY_TRY_VOID(engine_internal::ensure_internal_tables(init_conn));
         }
 
         teardown_locked();
         db_ = std::move(new_db);
         executor_ = std::make_unique<engine_internal::QueryExecutor>(*db_);
+        mutation_epoch_.fetch_add(1, std::memory_order_acq_rel);
 
         {
             std::lock_guard<std::mutex> info_lock(info_mutex_);
@@ -357,10 +672,12 @@ Result<void> DuckDbEngine::open_file(std::string_view aurrydb_path) {
         {
             duckdb::Connection check_conn(*new_db);
             engine_internal::configure_session_connection(check_conn);
+            initialize_database_globals(check_conn);
         }
 
         db_ = std::move(new_db);
         executor_ = std::make_unique<engine_internal::QueryExecutor>(*db_);
+        mutation_epoch_.fetch_add(1, std::memory_order_acq_rel);
 
         {
             std::lock_guard<std::mutex> info_lock(info_mutex_);
@@ -523,6 +840,7 @@ Result<void> DuckDbEngine::save_as(std::string_view aurrydb_path) {
         {
             duckdb::Connection verify_conn(*new_db);
             engine_internal::configure_session_connection(verify_conn);
+            initialize_database_globals(verify_conn);
         }
 
         teardown_locked();
@@ -619,7 +937,7 @@ Result<void> DuckDbEngine::execute_ddl(std::string_view sql) {
         }
         for (duckdb::QueryResult* cur = res.get(); cur != nullptr; cur = cur->next.get()) {
             if (cur->HasError()) {
-                return engine_internal::translate_duckdb_error(cur->GetError());
+                return engine_internal::translate_duckdb_error(cur->GetErrorObject());
             }
         }
         mark_dirty();
@@ -694,6 +1012,13 @@ void DuckDbEngine::cancel_group(std::string_view group_key) {
     }
 }
 
+void DuckDbEngine::cancel_prefix(std::string_view prefix) {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (executor_) {
+        executor_->cancel_prefix(prefix);
+    }
+}
+
 Result<std::vector<ColumnSchema>> DuckDbEngine::describe_sql(std::string_view sql) {
     std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
     if (!db_) {
@@ -714,6 +1039,16 @@ Result<std::vector<RelationInfo>> DuckDbEngine::list_relations() {
     return engine_internal::list_relations_on_connection(conn);
 }
 
+Result<CatalogSnapshot> DuckDbEngine::fetch_catalog_snapshot() {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!db_) {
+        return Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区");
+    }
+    duckdb::Connection conn(*db_);
+    engine_internal::configure_session_connection(conn);
+    return engine_internal::fetch_catalog_snapshot_on_connection(conn, mutation_epoch());
+}
+
 Result<int64_t> DuckDbEngine::count_rows(std::string_view sql) {
     const std::string clean = engine_internal::strip_trailing_semicolons(sql);
     if (clean.empty()) {
@@ -732,7 +1067,7 @@ Result<int64_t> DuckDbEngine::count_rows(std::string_view sql) {
             return Error::make(ErrorCode::InternalError, "行数统计未返回结果");
         }
         if (res->HasError()) {
-            return engine_internal::translate_duckdb_error(res->GetError());
+            return engine_internal::translate_duckdb_error(res->GetErrorObject());
         }
         auto chunk = res->Fetch();
         if (!chunk || chunk->size() == 0) {
@@ -753,6 +1088,20 @@ Result<std::vector<ColumnBriefProfile>> DuckDbEngine::profile_columns_brief(
     duckdb::Connection conn(*db_);
     engine_internal::configure_session_connection(conn);
     return engine_internal::profile_columns_brief_on_connection(conn, sql, max_columns);
+}
+
+Result<std::vector<ColumnBriefProfile>> DuckDbEngine::profile_columns_brief_subset(
+    std::string_view sql,
+    const std::vector<int32_t>& column_indices,
+    int32_t max_columns) {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!db_) {
+        return Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区");
+    }
+    duckdb::Connection conn(*db_);
+    engine_internal::configure_session_connection(conn);
+    return engine_internal::profile_columns_brief_on_connection(
+        conn, sql, max_columns, nullptr, column_indices);
 }
 
 Result<ColumnFullProfile> DuckDbEngine::profile_column_full(
@@ -787,6 +1136,561 @@ Result<ExplainNode> DuckDbEngine::explain_analyze(std::string_view sql) {
     duckdb::Connection conn(*db_);
     engine_internal::configure_session_connection(conn);
     return engine_internal::explain_analyze_on_connection(conn, sql);
+}
+
+QueryHandle DuckDbEngine::submit_count_rows(
+    QueryLane lane,
+    std::string group_key,
+    std::string sql,
+    std::function<void(Result<int64_t>)> on_done) {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!executor_) {
+        if (on_done) on_done(Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区"));
+        return QueryHandle{};
+    }
+    auto cb = std::make_shared<std::function<void(Result<int64_t>)>>(std::move(on_done));
+    return executor_->submit_custom(
+        lane, std::move(group_key), /*replace_same_group=*/true,
+        [sql = std::move(sql), cb](duckdb::Connection& conn,
+                                   const std::shared_ptr<CancelSlot>& slot) {
+            const std::string clean = engine_internal::strip_trailing_semicolons(sql);
+            if (clean.empty()) {
+                if (cb && *cb) (*cb)(Error::make(ErrorCode::InvalidArgument, "统计行数失败：SQL 不能为空"));
+                return;
+            }
+            const std::string cnt_sql =
+                "SELECT COUNT(*)::BIGINT FROM (\n" + clean + "\n) AS _aurry_cnt";
+            auto res = engine_internal::execute_query_on_connection(conn, cnt_sql, 1, slot);
+            if (!cb || !*cb) return;
+            if (!res.has_value()) {
+                (*cb)(res.error());
+                return;
+            }
+            int64_t cnt = 0;
+            if (!res->rows.empty() && !res->rows[0].empty() && !res->rows[0][0].is_null) {
+                try {
+                    cnt = std::stoll(res->rows[0][0].text);
+                } catch (...) {
+                    cnt = 0;
+                }
+            }
+            (*cb)(cnt);
+        },
+        [cb]() {
+            if (cb && *cb) (*cb)(Error::make(ErrorCode::Cancelled, "查询已被取消"));
+        });
+}
+
+QueryHandle DuckDbEngine::submit_describe_sql(
+    QueryLane lane,
+    std::string group_key,
+    std::string sql,
+    std::function<void(Result<std::vector<ColumnSchema>>)> on_done) {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!executor_) {
+        if (on_done) on_done(Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区"));
+        return QueryHandle{};
+    }
+    auto cb =
+        std::make_shared<std::function<void(Result<std::vector<ColumnSchema>>)>>(std::move(on_done));
+    return executor_->submit_custom(
+        lane, std::move(group_key), /*replace_same_group=*/true,
+        [sql = std::move(sql), cb](duckdb::Connection& conn,
+                                   const std::shared_ptr<CancelSlot>& slot) {
+            auto res = engine_internal::describe_sql_on_connection(conn, sql, slot);
+            if (cb && *cb) (*cb)(std::move(res));
+        },
+        [cb]() {
+            if (cb && *cb) (*cb)(Error::make(ErrorCode::Cancelled, "查询已被取消"));
+        });
+}
+
+QueryHandle DuckDbEngine::submit_catalog_snapshot(
+    std::string group_key,
+    std::function<void(Result<CatalogSnapshot>)> on_done) {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!executor_) {
+        if (on_done) on_done(Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区"));
+        return QueryHandle{};
+    }
+    auto cb = std::make_shared<std::function<void(Result<CatalogSnapshot>)>>(std::move(on_done));
+    return executor_->submit_custom(
+        QueryLane::Interactive, std::move(group_key), /*replace_same_group=*/true,
+        [this, cb](duckdb::Connection& conn, const std::shared_ptr<CancelSlot>& slot) {
+            const uint64_t epoch = mutation_epoch();
+            auto res = engine_internal::fetch_catalog_snapshot_on_connection(conn, epoch, slot);
+            if (cb && *cb) (*cb)(std::move(res));
+        },
+        [cb]() {
+            if (cb && *cb) (*cb)(Error::make(ErrorCode::Cancelled, "目录快照查询已被取消"));
+        });
+}
+
+QueryHandle DuckDbEngine::submit_profile_columns_brief_stream(
+    std::string group_key,
+    std::string sql,
+    std::vector<int32_t> priority_columns,
+    int32_t max_columns,
+    std::function<void(std::vector<ColumnBriefProfile>, bool is_final)> on_batch,
+    std::function<void(Error)> on_error) {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!executor_) {
+        if (on_error) on_error(Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区"));
+        return QueryHandle{};
+    }
+    auto batch_cb =
+        std::make_shared<std::function<void(std::vector<ColumnBriefProfile>, bool)>>(
+            std::move(on_batch));
+    auto err_cb = std::make_shared<std::function<void(Error)>>(std::move(on_error));
+    return executor_->submit_custom(
+        QueryLane::Profile, std::move(group_key), /*replace_same_group=*/true,
+        [sql = std::move(sql), priority = std::move(priority_columns), max_columns, batch_cb,
+         err_cb](duckdb::Connection& conn, const std::shared_ptr<CancelSlot>& slot) {
+            auto res = engine_internal::profile_columns_brief_stream_on_connection(
+                conn, sql, priority, max_columns, slot,
+                [batch_cb](std::vector<ColumnBriefProfile> batch, bool is_final) {
+                    if (batch_cb && *batch_cb) {
+                        (*batch_cb)(std::move(batch), is_final);
+                    }
+                });
+            if (!res.has_value() && err_cb && *err_cb) {
+                (*err_cb)(res.error());
+            }
+        },
+        [err_cb]() {
+            if (err_cb && *err_cb) {
+                (*err_cb)(Error::make(ErrorCode::Cancelled, "查询已被取消"));
+            }
+        });
+}
+
+QueryHandle DuckDbEngine::submit_profile_column_full(
+    std::string group_key,
+    std::string sql,
+    std::string column_name,
+    int32_t top_n,
+    std::function<void(Result<ColumnFullProfile>)> on_done) {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!executor_) {
+        if (on_done) on_done(Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区"));
+        return QueryHandle{};
+    }
+    auto cb = std::make_shared<std::function<void(Result<ColumnFullProfile>)>>(std::move(on_done));
+    return executor_->submit_custom(
+        QueryLane::Profile, std::move(group_key), /*replace_same_group=*/true,
+        [sql = std::move(sql), col = std::move(column_name), top_n, cb](
+            duckdb::Connection& conn, const std::shared_ptr<CancelSlot>& slot) {
+            auto res =
+                engine_internal::profile_column_full_on_connection(conn, sql, col, top_n, slot);
+            if (cb && *cb) (*cb)(std::move(res));
+        },
+        [cb]() {
+            if (cb && *cb) (*cb)(Error::make(ErrorCode::Cancelled, "查询已被取消"));
+        });
+}
+
+QueryHandle DuckDbEngine::submit_analyze_join(
+    std::string group_key,
+    std::string left_sql,
+    std::string right_relation,
+    std::vector<JoinKeyPair> keys,
+    std::function<void(Result<JoinPreflightReport>)> on_done) {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!executor_) {
+        if (on_done) on_done(Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区"));
+        return QueryHandle{};
+    }
+    auto cb =
+        std::make_shared<std::function<void(Result<JoinPreflightReport>)>>(std::move(on_done));
+    return executor_->submit_custom(
+        QueryLane::Profile, std::move(group_key), /*replace_same_group=*/true,
+        [left = std::move(left_sql), right = std::move(right_relation), keys = std::move(keys), cb](
+            duckdb::Connection& conn, const std::shared_ptr<CancelSlot>& slot) {
+            auto res = engine_internal::analyze_join_on_connection(conn, left, right, keys, slot);
+            if (cb && *cb) (*cb)(std::move(res));
+        },
+        [cb]() {
+            if (cb && *cb) (*cb)(Error::make(ErrorCode::Cancelled, "关联预检已被取消"));
+        });
+}
+
+QueryHandle DuckDbEngine::submit_explain_analyze(
+    std::string group_key,
+    std::string sql,
+    std::function<void(Result<ExplainNode>)> on_done) {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!executor_) {
+        if (on_done) on_done(Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区"));
+        return QueryHandle{};
+    }
+    auto cb = std::make_shared<std::function<void(Result<ExplainNode>)>>(std::move(on_done));
+    return executor_->submit_custom(
+        QueryLane::Sql, std::move(group_key), /*replace_same_group=*/true,
+        [sql = std::move(sql), cb](duckdb::Connection& conn,
+                                   const std::shared_ptr<CancelSlot>& slot) {
+            auto res = engine_internal::explain_analyze_on_connection(conn, sql, slot);
+            if (cb && *cb) (*cb)(std::move(res));
+        },
+        [cb]() {
+            if (cb && *cb) (*cb)(Error::make(ErrorCode::Cancelled, "执行计划分析已被取消"));
+        });
+}
+
+QueryHandle DuckDbEngine::submit_ddl(
+    std::string group_key,
+    std::string sql,
+    std::function<void(Result<void>)> on_done) {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!executor_) {
+        if (on_done) on_done(Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区"));
+        return QueryHandle{};
+    }
+    auto cb = std::make_shared<std::function<void(Result<void>)>>(std::move(on_done));
+    return executor_->submit_custom(
+        QueryLane::CatalogIo, std::move(group_key), /*replace_same_group=*/false,
+        [this, sql = std::move(sql), cb](duckdb::Connection& conn,
+                                         const std::shared_ptr<CancelSlot>& slot) {
+            const std::string clean = engine_internal::strip_trailing_semicolons(sql);
+            if (clean.empty()) {
+                if (cb && *cb) (*cb)(Error::make(ErrorCode::InvalidArgument, "DDL 语句不能为空"));
+                return;
+            }
+            engine_internal::ConnectionCancelGuard guard(slot, &conn);
+            if (!guard.armed()) {
+                if (cb && *cb) (*cb)(Error::make(ErrorCode::Cancelled, "操作已被取消"));
+                return;
+            }
+            std::lock_guard<std::mutex> write_lock(write_mutex_);
+            try {
+                auto res = conn.Query(sql);
+                if (slot && slot->is_cancelled()) {
+                    if (cb && *cb) (*cb)(Error::make(ErrorCode::Cancelled, "操作已被取消"));
+                    return;
+                }
+                if (!res) {
+                    if (cb && *cb) (*cb)(Error::make(ErrorCode::InternalError, "DDL 执行未返回结果"));
+                    return;
+                }
+                for (duckdb::QueryResult* cur = res.get(); cur != nullptr; cur = cur->next.get()) {
+                    if (cur->HasError()) {
+                        if (cb && *cb) {
+                            (*cb)(engine_internal::translate_duckdb_error(cur->GetErrorObject()));
+                        }
+                        return;
+                    }
+                }
+                mark_dirty();
+                if (cb && *cb) (*cb)(Result<void>::ok());
+            } catch (const std::exception& ex) {
+                if (slot && slot->is_cancelled()) {
+                    if (cb && *cb) (*cb)(Error::make(ErrorCode::Cancelled, "操作已被取消"));
+                } else if (cb && *cb) {
+                    (*cb)(engine_internal::translate_duckdb_error(ex.what()));
+                }
+            }
+        },
+        [cb]() {
+            if (cb && *cb) (*cb)(Error::make(ErrorCode::Cancelled, "操作已被取消"));
+        });
+}
+
+Result<EngineMemoryStats> DuckDbEngine::engine_memory_stats() {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!db_) {
+        return Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区");
+    }
+    duckdb::Connection conn(*db_);
+    engine_internal::configure_session_connection(conn);
+    return query_memory_stats_on_connection(conn);
+}
+
+std::optional<std::string> DuckDbEngine::lookup_prefix_memo(std::string_view prefix_sql) const {
+    const std::string clean = engine_internal::strip_trailing_semicolons(prefix_sql);
+    if (clean.empty()) {
+        return std::nullopt;
+    }
+    const uint64_t hash = fnv1a_64(clean);
+    const uint64_t cur_epoch = mutation_epoch();
+    std::lock_guard<std::mutex> lock(memo_mutex_);
+    auto it = memo_index_.find(hash);
+    if (it == memo_index_.end()) {
+        return std::nullopt;
+    }
+    if (it->second->epoch != cur_epoch) {
+        return std::nullopt;
+    }
+    // 命中 LRU：提升至队列头
+    auto& mutable_lru = const_cast<std::list<MemoEntry>&>(memo_lru_);
+    mutable_lru.splice(mutable_lru.begin(), mutable_lru, it->second);
+    return it->second->qualified_ref;
+}
+
+Result<std::string> DuckDbEngine::ensure_prefix_memo_on_connection(
+    duckdb::Connection& conn,
+    std::string_view prefix_sql,
+    const std::shared_ptr<CancelSlot>& slot) {
+    const std::string clean = engine_internal::strip_trailing_semicolons(prefix_sql);
+    if (clean.empty()) {
+        return Error::make(ErrorCode::InvalidArgument, "前缀物化失败：SQL 不能为空");
+    }
+
+    if (auto existing = lookup_prefix_memo(clean); existing.has_value()) {
+        return *existing;
+    }
+
+    engine_internal::ConnectionCancelGuard guard(slot, &conn);
+    if (!guard.armed()) {
+        return Error::make(ErrorCode::Cancelled, "前缀物化已被取消");
+    }
+
+    std::lock_guard<std::mutex> ddl_lock(memo_ddl_mutex_);
+
+    // 获取锁后二次检查，避免重复物化同一前缀
+    if (auto existing = lookup_prefix_memo(clean); existing.has_value()) {
+        return *existing;
+    }
+
+    const uint64_t start_epoch = mutation_epoch();
+    const uint64_t hash = fnv1a_64(clean);
+    const std::string tbl_name = std::format("m_{:016x}", hash);
+    const std::string qualified = "\"__aurry_memo\"." + quote_ident(tbl_name);
+
+    // 1. 收集并清理过期世代条目
+    std::vector<std::string> to_drop;
+    {
+        std::lock_guard<std::mutex> lock(memo_mutex_);
+        for (auto it = memo_lru_.begin(); it != memo_lru_.end();) {
+            if (it->epoch != start_epoch) {
+                to_drop.push_back(it->qualified_ref);
+                memo_index_.erase(it->hash);
+                it = memo_lru_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const auto& qref : to_drop) {
+        (void)conn.Query("DROP TABLE IF EXISTS " + qref + ";");
+    }
+    to_drop.clear();
+
+    // 2. 25% 内存护栏检查：若引擎当前内存占用超过 memory_limit 的 25%，优先驱逐最旧记忆表
+    const int64_t memo_cap_bytes = std::max<int64_t>(256LL * kMiB, effective_memory_limit_bytes_ / 4);
+    if (auto stats = query_memory_stats_on_connection(conn); stats.has_value()) {
+        if (stats->memory_bytes > memo_cap_bytes) {
+            std::lock_guard<std::mutex> lock(memo_mutex_);
+            while (!memo_lru_.empty()) {
+                to_drop.push_back(memo_lru_.back().qualified_ref);
+                memo_index_.erase(memo_lru_.back().hash);
+                memo_lru_.pop_back();
+            }
+        }
+    }
+    for (const auto& qref : to_drop) {
+        (void)conn.Query("DROP TABLE IF EXISTS " + qref + ";");
+    }
+    to_drop.clear();
+
+    if (slot && slot->is_cancelled()) {
+        return Error::make(ErrorCode::Cancelled, "前缀物化已被取消");
+    }
+
+    // 3. 在共享内存目录 __aurry_memo 中物化列存前缀表（跨 6 持久连接瞬时共享）
+    try {
+        (void)conn.Query("ATTACH IF NOT EXISTS ':memory:' AS __aurry_memo;");
+        const std::string create_sql =
+            "CREATE OR REPLACE TABLE " + qualified + " AS (\n" + clean + "\n);";
+        auto res = conn.Query(create_sql);
+        if (slot && slot->is_cancelled()) {
+            (void)conn.Query("DROP TABLE IF EXISTS " + qualified + ";");
+            return Error::make(ErrorCode::Cancelled, "前缀物化已被取消");
+        }
+        if (!res) {
+            return Error::make(ErrorCode::InternalError, "前缀物化未返回结果");
+        }
+        if (res->HasError()) {
+            return engine_internal::translate_duckdb_error(res->GetErrorObject());
+        }
+    } catch (const std::exception& ex) {
+        if (slot && slot->is_cancelled()) {
+            (void)conn.Query("DROP TABLE IF EXISTS " + qualified + ";");
+            return Error::make(ErrorCode::Cancelled, "前缀物化已被取消");
+        }
+        return engine_internal::translate_duckdb_error(ex.what());
+    }
+
+    // 4. 若物化期间发生写变更，立即丢弃过期表绝不发布陈旧数据
+    if (mutation_epoch() != start_epoch) {
+        (void)conn.Query("DROP TABLE IF EXISTS " + qualified + ";");
+        return Error::make(ErrorCode::Cancelled, "工作区已变更，前缀物化自动失效");
+    }
+
+    // 5. 写入 LRU 并执行 6 表容量上限驱逐
+    {
+        std::lock_guard<std::mutex> lock(memo_mutex_);
+        if (auto it = memo_index_.find(hash); it != memo_index_.end()) {
+            it->second->epoch = start_epoch;
+            memo_lru_.splice(memo_lru_.begin(), memo_lru_, it->second);
+        } else {
+            memo_lru_.push_front(MemoEntry{hash, start_epoch, tbl_name, qualified});
+            memo_index_[hash] = memo_lru_.begin();
+        }
+        while (memo_lru_.size() > kMaxPrefixMemoEntries) {
+            to_drop.push_back(memo_lru_.back().qualified_ref);
+            memo_index_.erase(memo_lru_.back().hash);
+            memo_lru_.pop_back();
+        }
+    }
+    for (const auto& qref : to_drop) {
+        (void)conn.Query("DROP TABLE IF EXISTS " + qref + ";");
+    }
+
+    return qualified;
+}
+
+Result<std::string> DuckDbEngine::ensure_prefix_memo_sync(std::string_view prefix_sql) {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!db_) {
+        return Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区");
+    }
+    duckdb::Connection conn(*db_);
+    engine_internal::configure_session_connection(conn);
+    return ensure_prefix_memo_on_connection(conn, prefix_sql, nullptr);
+}
+
+QueryHandle DuckDbEngine::submit_ensure_prefix_memo(
+    std::string group_key,
+    std::string prefix_sql,
+    std::function<void(Result<std::string>)> on_done) {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!executor_) {
+        if (on_done) on_done(Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区"));
+        return QueryHandle{};
+    }
+    auto cb = std::make_shared<std::function<void(Result<std::string>)>>(std::move(on_done));
+    return executor_->submit_custom(
+        QueryLane::CatalogIo, std::move(group_key), /*replace_same_group=*/true,
+        [this, sql = std::move(prefix_sql), cb](duckdb::Connection& conn,
+                                                const std::shared_ptr<CancelSlot>& slot) {
+            auto res = ensure_prefix_memo_on_connection(conn, sql, slot);
+            if (cb && *cb) (*cb)(std::move(res));
+        },
+        [cb]() {
+            if (cb && *cb) (*cb)(Error::make(ErrorCode::Cancelled, "前缀物化已被取消"));
+        });
+}
+
+void DuckDbEngine::clear_prefix_memos() {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    std::lock_guard<std::mutex> ddl_lock(memo_ddl_mutex_);
+    std::vector<std::string> to_drop;
+    {
+        std::lock_guard<std::mutex> lock(memo_mutex_);
+        for (const auto& entry : memo_lru_) {
+            to_drop.push_back(entry.qualified_ref);
+        }
+        memo_index_.clear();
+        memo_lru_.clear();
+    }
+    if (!db_ || to_drop.empty()) {
+        return;
+    }
+    try {
+        duckdb::Connection conn(*db_);
+        engine_internal::configure_session_connection(conn);
+        for (const auto& qref : to_drop) {
+            (void)conn.Query("DROP TABLE IF EXISTS " + qref + ";");
+        }
+    } catch (...) {
+    }
+}
+
+Result<std::vector<SqlCompletionItem>> DuckDbEngine::sql_auto_complete(
+    std::string_view sql_prefix, int32_t limit) {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!db_) {
+        return Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区");
+    }
+    duckdb::Connection conn(*db_);
+    engine_internal::configure_session_connection(conn);
+    return sql_autocomplete_on_connection(conn, sql_prefix, limit, nullptr);
+}
+
+QueryHandle DuckDbEngine::submit_sql_autocomplete(
+    std::string group_key,
+    std::string sql_prefix,
+    std::function<void(Result<std::vector<SqlCompletionItem>>)> on_done,
+    int32_t limit) {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!executor_) {
+        if (on_done) on_done(Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区"));
+        return QueryHandle{};
+    }
+    auto cb =
+        std::make_shared<std::function<void(Result<std::vector<SqlCompletionItem>>)>>(
+            std::move(on_done));
+    return executor_->submit_custom(
+        QueryLane::Interactive, std::move(group_key), /*replace_same_group=*/true,
+        [prefix = std::move(sql_prefix), limit, cb](duckdb::Connection& conn,
+                                                    const std::shared_ptr<CancelSlot>& slot) {
+            auto res = sql_autocomplete_on_connection(conn, prefix, limit, slot);
+            if (cb && *cb) (*cb)(std::move(res));
+        },
+        [cb]() {
+            if (cb && *cb) (*cb)(Error::make(ErrorCode::Cancelled, "补全查询已被取消"));
+        });
+}
+
+Result<SqlVocabulary> DuckDbEngine::fetch_sql_vocabulary() {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!db_) {
+        return Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区");
+    }
+    duckdb::Connection conn(*db_);
+    engine_internal::configure_session_connection(conn);
+    return fetch_sql_vocabulary_on_connection(conn, nullptr);
+}
+
+QueryHandle DuckDbEngine::submit_sql_vocabulary(
+    std::string group_key,
+    std::function<void(Result<SqlVocabulary>)> on_done) {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!executor_) {
+        if (on_done) on_done(Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区"));
+        return QueryHandle{};
+    }
+    auto cb = std::make_shared<std::function<void(Result<SqlVocabulary>)>>(std::move(on_done));
+    return executor_->submit_custom(
+        QueryLane::Interactive, std::move(group_key), /*replace_same_group=*/true,
+        [cb](duckdb::Connection& conn, const std::shared_ptr<CancelSlot>& slot) {
+            auto res = fetch_sql_vocabulary_on_connection(conn, slot);
+            if (cb && *cb) (*cb)(std::move(res));
+        },
+        [cb]() {
+            if (cb && *cb) (*cb)(Error::make(ErrorCode::Cancelled, "词法表查询已被取消"));
+        });
+}
+
+Result<int64_t> DuckDbEngine::stream_query(
+    std::string_view sql,
+    const std::function<Result<void>(const std::vector<ColumnSchema>&)>& on_schema,
+    const std::function<Result<void>(const std::vector<std::vector<CellValue>>&)>& on_chunk) {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!db_) {
+        return Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区");
+    }
+    const bool read_only = looks_read_only_sql(sql);
+    std::unique_lock<std::mutex> write_lock(write_mutex_, std::defer_lock);
+    if (!read_only) {
+        write_lock.lock();
+    }
+    duckdb::Connection conn(*db_);
+    engine_internal::configure_session_connection(conn);
+    auto res = engine_internal::stream_query_on_connection(conn, sql, on_schema, on_chunk, nullptr);
+    if (res.has_value() && !read_only) {
+        mark_dirty();
+    }
+    return res;
 }
 
 Result<std::unique_ptr<IRowAppender>> DuckDbEngine::create_appender(

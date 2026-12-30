@@ -72,35 +72,35 @@ inline void applyButtonVariant(QAbstractButton* btn, const char* variant) {
     return IconId::Sliders;
 }
 
-// v4 Kogei & Swiss Folio restrained graphite / Prussian / muted slate ink (ZERO rainbow soup)
+// v5 Alabaster-Zinc & Obsidian Ink restrained graphite / Cobalt-Iris ink (ZERO rainbow soup)
 [[nodiscard]] inline QColor accentForStepKind(StepKind kind, bool /*dark*/) {
     const auto& p = ThemeManager::instance().palette();
     switch (kind) {
         case StepKind::Filter:
         case StepKind::AggregatePivot:
         case StepKind::SortSlice:
-            return p.accent;          // Mineral Prussian Ink
+            return p.accent;          // Cobalt-Iris Focus
         case StepKind::JoinSetOp:
         case StepKind::ComputeWindow:
-            return p.chart_ramp[1];   // Calm Slate-Prussian
+            return p.chart_ramp[1];   // Calm Slate-Cobalt
         case StepKind::ColumnOps:
         case StepKind::DedupeSample:
         case StepKind::RawSql:
-            return p.text_secondary;  // Architectural Graphite / Pewter
+            return p.text_secondary;  // Architectural Graphite / Cool-Zinc
     }
     return p.text_secondary;
 }
 
-// Aurry v4 Kogei & Swiss Folio Studio Chrome QSS (ZERO temp PNG files, >= 12px CJK floor)
+// Aurry v5 Seamless Chrome QSS (Zero hard TopBar/StatusBar rules, zero colored stripes, zero disk PNGs)
 [[nodiscard]] inline QString buildStudioChromeQss() {
     const auto& p = ThemeManager::instance().palette();
 
     QString qss = QStringLiteral(R"(
 QWidget#studioTopBar {
-  background: %BG_CHROME%; border-bottom: 1px solid %BORDER_HAIRLINE%;
+  background: %BG_CHROME%; border: none;
 }
 QWidget#studioStatusBar {
-  background: %BG_CHROME%; border-top: 1px solid %BORDER_HAIRLINE%;
+  background: %BG_CHROME%; border: none;
 }
 QWidget#catalogPanel {
   background: %BG_CHROME%; border: none;
@@ -115,11 +115,11 @@ QWidget#drillBar {
   background: %BG_SUBTLE%; border-bottom: 1px solid %BORDER_HAIRLINE%;
 }
 QWidget#welcomeCanvas {
-  background: %BG_CHROME%;
+  background: %BG_SURFACE%;
 }
 QPushButton#workspacePillBtn {
   background: transparent; color: %TEXT_PRIMARY%; border: 1px solid transparent;
-  border-radius: 6px; padding: 2px 18px 2px 7px; font-size: 13px; font-weight: 500; min-height: 22px;
+  border-radius: 7px; padding: 2px 18px 2px 7px; font-size: 13px; font-weight: 500; min-height: 22px;
 }
 QPushButton#workspacePillBtn:hover {
   background: %BG_HOVER%;
@@ -132,27 +132,27 @@ QPushButton#workspacePillBtn::menu-indicator {
   height: 11px;
 }
 QPushButton#cmdPalettePill {
-  background: %BG_SURFACE%; color: %TEXT_MUTED%; border: 1px solid %BORDER_CONTROL%;
-  border-radius: 6px; padding: 0px 8px; font-size: 13px; font-weight: 400; text-align: left; min-height: 26px;
+  background: %BG_SURFACE%; color: %TEXT_MUTED%; border: 1px solid %BORDER_HAIRLINE%;
+  border-radius: 7px; padding: 0px 8px; font-size: 13px; font-weight: 400; text-align: left; min-height: 26px;
 }
 QPushButton#cmdPalettePill:hover {
-  background: %BG_ELEVATED%; color: %TEXT_PRIMARY%; border-color: %BORDER_STRONG%;
+  background: %BG_ELEVATED%; color: %TEXT_PRIMARY%; border-color: %BORDER_CONTROL%;
 }
 QPushButton#iconOnlyBtn {
-  background: transparent; border: 1px solid transparent; border-radius: 6px;
+  background: transparent; border: 1px solid transparent; border-radius: 7px;
   padding: 0px; min-height: 0px;
 }
 QPushButton#iconOnlyBtn:hover {
   background: %BG_HOVER%;
 }
 QPushButton#iconOnlyBtn:checked {
-  background: %BG_HOVER%; border-color: %BORDER_HAIRLINE%;
+  background: %BG_ELEVATED%; border-color: %BORDER_HAIRLINE%;
 }
 QPushButton#addStepBtn {
   background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
       stop:0 %CONTROL_TOP%, stop:1 %CONTROL_BOTTOM%);
   color: %TEXT_PRIMARY%; border: 1px solid %BORDER_CONTROL%;
-  padding: 3px 22px 3px 9px; border-radius: 6px; font-size: 13px; font-weight: 500; min-height: 24px;
+  padding: 3px 22px 3px 9px; border-radius: 7px; font-size: 13px; font-weight: 500; min-height: 24px;
 }
 QPushButton#addStepBtn:hover {
   background: %BG_HOVER%; border-color: %BORDER_STRONG%;
@@ -172,7 +172,7 @@ QPushButton[ribbonAction="true"]:hover {
   background: %BG_HOVER%; color: %TEXT_PRIMARY%;
 }
 QPushButton[ribbonAction="true"]:checked {
-  background: %ACCENT_SUBTLE%; color: %ACCENT%; border-color: transparent; font-weight: 600;
+  background: %BG_ELEVATED%; color: %TEXT_PRIMARY%; border-color: %BORDER_HAIRLINE%; font-weight: 600;
 }
 QPushButton[ribbonAction="true"]::menu-indicator {
   image: none; width: 0px;
@@ -185,17 +185,17 @@ QPushButton[chip="true"]:hover {
   background: %BG_HOVER%; color: %TEXT_PRIMARY%; border-color: %BORDER_CONTROL%;
 }
 QPushButton[chip="true"]:checked {
-  background: %ACCENT_SUBTLE%; color: %ACCENT%; border-color: %ACCENT%; font-weight: 600;
+  background: %BG_ELEVATED%; color: %TEXT_PRIMARY%; border-color: %BORDER_STRONG%; font-weight: 600;
 }
 QPushButton[stepIcon="true"] {
-  background: transparent; border: none; border-radius: 4px;
+  background: transparent; border: none; border-radius: 5px;
   padding: 0px; min-height: 0px;
 }
 QPushButton[stepIcon="true"]:hover {
   background: %BG_HOVER%;
 }
 QFrame[sectionCard="true"] {
-  background: %BG_SUBTLE%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 6px;
+  background: %BG_SUBTLE%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 8px;
 }
 QPlainTextEdit#sqlPreviewCode {
   background: %BG_SURFACE%; color: %TEXT_PRIMARY%; border: none; padding: 10px 12px;
@@ -349,6 +349,8 @@ QAbstractScrollArea::corner {
         case JoinType::Full: return QStringLiteral("全外连接 FULL OUTER JOIN");
         case JoinType::Semi: return QStringLiteral("半连接 SEMI JOIN（仅保留匹配）");
         case JoinType::Anti: return QStringLiteral("反连接 ANTI JOIN（仅保留未匹配）");
+        case JoinType::AsofLeft: return QStringLiteral("时序左连接 ASOF LEFT JOIN（最近邻匹配）");
+        case JoinType::AsofInner: return QStringLiteral("时序内连接 ASOF INNER JOIN（最近邻匹配）");
     }
     return QStringLiteral("左连接 LEFT JOIN");
 }

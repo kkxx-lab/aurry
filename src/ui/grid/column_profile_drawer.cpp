@@ -1,9 +1,12 @@
 #include "ui/grid/column_profile_drawer.hpp"
 
 #include "core/sql_utils.hpp"
+#include "ui/common/fast_format.hpp"
+#include "ui/common/hidpi_paint.hpp"
 #include "ui/theme/aurry_icons.hpp"
 #include "ui/theme/theme_manager.hpp"
 
+#include <QEnterEvent>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -17,32 +20,16 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
-#include <cstdlib>
 #include <functional>
-#include <unordered_map>
-#include <xlocale.h>
+#include <vector>
 
 namespace aurry::ui {
 
 namespace {
 
-std::optional<double> parseDoubleC(std::string_view s) {
-    if (s.empty()) return std::nullopt;
-    std::string cleaned;
-    cleaned.reserve(s.size());
-    for (char c : s) {
-        if (c != ',' && c != ' ') cleaned.push_back(c);
-    }
-    if (cleaned.empty()) return std::nullopt;
-    static locale_t cLoc = newlocale(LC_NUMERIC_MASK, "C", nullptr);
-    char* endPtr = nullptr;
-    double v = strtod_l(cleaned.c_str(), &endPtr, cLoc);
-    if (endPtr == cleaned.c_str()) return std::nullopt;
-    while (*endPtr == ' ' || *endPtr == '\t') ++endPtr;
-    if (*endPtr != '\0' || !std::isfinite(v)) return std::nullopt;
-    return v;
-}
+constexpr double kDistPadX = 12.0; // Shared X-axis left/right inset for Histogram + Tufte Boxplot
 
 QString fmtStatNum(double v) {
     if (!std::isfinite(v)) return QStringLiteral("-");
@@ -53,7 +40,7 @@ QString fmtStatNum(double v) {
     if (s.endsWith(QStringLiteral(".00"))) {
         s.chop(3);
     }
-    return QString::fromStdString(format_number_grouped(s.toStdString(), true));
+    return formatNumericTextGroupedQ(s.toStdString(), true);
 }
 
 QString fmtCompactAxisNum(double v) {
@@ -71,17 +58,56 @@ QString fmtCompactAxisNum(double v) {
 }
 
 QString fmtCompactAxisText(const std::string& raw) {
-    if (auto v = parseDoubleC(raw)) {
+    if (auto v = parse_double_ascii(raw, true)) {
         if (std::abs(*v) >= 10000.0) {
             return fmtCompactAxisNum(*v);
         }
     }
-    return QString::fromStdString(raw);
+    return utf8ToQString(raw);
 }
 
-QString fmtIntGrouped(int64_t n) {
-    return QString::fromStdString(format_number_grouped(std::to_string(n), true));
-}
+// Uniform column-level scale formatter so all 9 quantile cells share identical unit/decimals
+enum class QuantScale { RawInt, RawFixed2, Wan1, Yi1 };
+
+struct UniformQuantFormatter {
+    QuantScale scale = QuantScale::RawFixed2;
+
+    static UniformQuantFormatter fromValues(const std::vector<double>& vals) {
+        double maxAbs = 0.0;
+        bool allInt = true;
+        for (double v : vals) {
+            if (!std::isfinite(v)) continue;
+            maxAbs = std::max(maxAbs, std::abs(v));
+            if (std::abs(v - std::round(v)) > 1e-4) allInt = false;
+        }
+        UniformQuantFormatter f;
+        if (maxAbs >= 1e8) {
+            f.scale = QuantScale::Yi1;
+        } else if (maxAbs >= 1e5) {
+            f.scale = QuantScale::Wan1;
+        } else if (allInt && maxAbs >= 1.0) {
+            f.scale = QuantScale::RawInt;
+        } else {
+            f.scale = QuantScale::RawFixed2;
+        }
+        return f;
+    }
+
+    [[nodiscard]] QString format(double v) const {
+        if (!std::isfinite(v)) return QStringLiteral("-");
+        switch (scale) {
+            case QuantScale::Yi1:
+                return QString::number(v / 1e8, 'f', 1) + QStringLiteral(" 亿");
+            case QuantScale::Wan1:
+                return QString::number(v / 1e4, 'f', 1) + QStringLiteral(" 万");
+            case QuantScale::RawInt:
+                return formatIntGroupedQ(std::llround(v), true);
+            case QuantScale::RawFixed2:
+                return formatNumericTextGroupedQ(QString::number(v, 'f', 2).toStdString(), true);
+        }
+        return fmtStatNum(v);
+    }
+};
 
 QString fmtCompactHeroCount(int64_t n) {
     if (n < 0) return QStringLiteral("-");
@@ -99,7 +125,7 @@ QString fmtCompactHeroCount(int64_t n) {
         if (s.endsWith(QStringLiteral(".0"))) s.chop(2);
         return s + QStringLiteral(" 万");
     }
-    return fmtIntGrouped(n);
+    return formatIntGroupedQ(n, true);
 }
 
 double quantileLinear(const std::vector<double>& sorted, double q) {
@@ -118,13 +144,13 @@ bool isBlankText(std::string_view s) {
     return true;
 }
 
-// 1. Single 5px Completeness Bar (12px CJK labels + 5px graphite/ochre bar)
+// 1. Single 4px Completeness Bar — shown ONLY when null_count > 0!
 class CompletenessBarWidget : public QWidget {
 public:
     CompletenessBarWidget(int64_t total, int64_t nonNull, int64_t nullCount,
                           QWidget* parent = nullptr)
         : QWidget(parent), total_(total), non_null_(nonNull), null_count_(nullCount) {
-        setFixedHeight(25);
+        setFixedHeight(24);
     }
 
 protected:
@@ -147,35 +173,29 @@ protected:
                          QStringLiteral("非空 %1%")
                              .arg(QString::number(nonNullRatio * 100.0, 'f', 1)));
 
-        if (null_count_ > 0) {
-            painter.setPen(p.null_bar);
-            painter.drawText(QRectF(width() * 0.45, 0, width() * 0.55, 16),
-                             Qt::AlignRight | Qt::AlignVCenter,
-                             QStringLiteral("空值 %1%")
-                                 .arg(QString::number(nullRatio * 100.0, 'f', 1)));
-        } else {
-            painter.setPen(p.semantic_added);
-            painter.drawText(QRectF(width() * 0.45, 0, width() * 0.55, 16),
-                             Qt::AlignRight | Qt::AlignVCenter, QStringLiteral("完整度 100%"));
-        }
+        painter.setPen(p.null_bar);
+        painter.drawText(QRectF(width() * 0.45, 0, width() * 0.55, 16),
+                         Qt::AlignRight | Qt::AlignVCenter,
+                         QStringLiteral("空值 %1%")
+                             .arg(QString::number(nullRatio * 100.0, 'f', 1)));
 
-        const QRectF track(0.0, 19.0, static_cast<double>(width()), 5.0);
+        const QRectF track(0.0, 19.0, static_cast<double>(width()), 4.0);
         painter.setPen(Qt::NoPen);
         painter.setBrush(p.bg_recessed);
-        painter.drawRoundedRect(track, 2.5, 2.5);
+        painter.drawRoundedRect(track, 2.0, 2.0);
 
         const double gap = (null_count_ > 0 && non_null_ > 0) ? 2.0 : 0.0;
         const double validW = std::max(0.0, (track.width() - gap) * nonNullRatio);
         if (validW > 0.5) {
-            painter.setBrush(null_count_ == 0 ? p.semantic_added : p.sparkline_bar);
+            painter.setBrush(p.sparkline_bar);
             painter.drawRoundedRect(QRectF(track.left(), track.top(), validW, track.height()),
-                                    2.5, 2.5);
+                                    2.0, 2.0);
         }
         if (null_count_ > 0) {
             const double nullW = std::max(4.0, track.width() - validW - gap);
             painter.setBrush(p.null_bar);
             painter.drawRoundedRect(
-                QRectF(track.right() - nullW, track.top(), nullW, track.height()), 2.5, 2.5);
+                QRectF(track.right() - nullW, track.top(), nullW, track.height()), 2.0, 2.0);
         }
     }
 
@@ -185,16 +205,21 @@ private:
     int64_t null_count_ = 0;
 };
 
-// 2. Hairline-Separated 3-Column Typographic Stat Strip (总计 | 唯一 | 空值)
-//    Replaces 4 bulky KPI cards (~145px -> 54px, reclaiming ~90px above the fold!)
+// 2. Hairline-Separated 3-Column Typographic Stat Strip (总计 | 唯一 | 空值) + D14 ≈ Sketch Prefix
 class TypographicStatStrip : public QWidget {
 public:
-    TypographicStatStrip(int64_t total, int64_t distinct, int64_t nullCount,
+    TypographicStatStrip(int64_t total, int64_t distinct, int64_t nullCount, bool isApprox,
                          QWidget* parent = nullptr)
-        : QWidget(parent), total_(total), distinct_(distinct), null_count_(nullCount) {
+        : QWidget(parent),
+          total_(total),
+          distinct_(distinct),
+          null_count_(nullCount),
+          is_approx_(isApprox) {
         setFixedHeight(54);
-        setToolTip(QStringLiteral("总计 %1 行 · 唯一值 %2 · 空值 %3")
-                       .arg(fmtIntGrouped(total), fmtIntGrouped(distinct), fmtIntGrouped(nullCount)));
+        const QString ap = isApprox ? QStringLiteral("≈") : QString();
+        setToolTip(QStringLiteral("总计 %1 行 · 唯一值 %2%3 · 空值 %4")
+                       .arg(formatIntGroupedQ(total), ap, formatIntGroupedQ(distinct),
+                            formatIntGroupedQ(nullCount)));
     }
 
 protected:
@@ -209,23 +234,21 @@ protected:
         const double h = static_cast<double>(height());
         const double colW = w / 3.0;
 
-        // Crisp 1px top & bottom Swiss hairlines
-        painter.setPen(QPen(p.border_hairline, 1.0));
-        painter.drawLine(QPointF(0.0, 0.5), QPointF(w, 0.5));
-        painter.drawLine(QPointF(0.0, h - 0.5), QPointF(w, h - 0.5));
-
-        // Two vertical hairline dividers
-        painter.drawLine(QPointF(colW, 8.0), QPointF(colW, h - 8.0));
-        painter.drawLine(QPointF(colW * 2.0, 8.0), QPointF(colW * 2.0, h - 8.0));
+        drawSnappedHorizontalRule(painter, 0.0, w, 0.0, p.border_hairline, 1.0);
+        drawSnappedHorizontalRule(painter, 0.0, w, h - 1.0, p.border_hairline, 1.0);
+        drawSnappedVerticalRule(painter, colW, 8.0, h - 8.0, p.border_hairline, 1.0);
+        drawSnappedVerticalRule(painter, colW * 2.0, 8.0, h - 8.0, p.border_hairline, 1.0);
 
         struct ColSpec {
             QString value;
             QString caption;
             QColor color;
         };
+        const QString distStr =
+            (is_approx_ ? QStringLiteral("≈") : QString()) + fmtCompactHeroCount(distinct_);
         const std::array<ColSpec, 3> specs = {{
             {fmtCompactHeroCount(total_), QStringLiteral("总计"), p.text_primary},
-            {fmtCompactHeroCount(distinct_), QStringLiteral("唯一"), p.text_primary},
+            {distStr, QStringLiteral("唯一"), p.text_primary},
             {fmtCompactHeroCount(null_count_), QStringLiteral("空值"),
              null_count_ > 0 ? p.semantic_changed : p.text_primary},
         }};
@@ -235,23 +258,24 @@ protected:
             const double left = colW * static_cast<double>(i);
             const double maxTextW = std::max(24.0, colW - 8.0);
 
-            // 20px monoFont hero numeral; gracefully steps down ONLY if an ultra-wide string would clip
-            double sz = 20.0;
+            double sz = 19.0;
             QFont valFont = tm.monoFont(sz, true);
-            while (sz > 14.0 && QFontMetrics(valFont).horizontalAdvance(specs[static_cast<size_t>(i)].value) > maxTextW) {
+            while (sz > 13.0 &&
+                   QFontMetrics(valFont).horizontalAdvance(specs[static_cast<size_t>(i)].value) >
+                       maxTextW) {
                 sz -= 1.0;
                 valFont = tm.monoFont(sz, true);
             }
 
             painter.setFont(valFont);
             painter.setPen(specs[static_cast<size_t>(i)].color);
-            painter.drawText(QRectF(left + 4.0, 4.0, colW - 8.0, 28.0),
-                             Qt::AlignCenter, specs[static_cast<size_t>(i)].value);
+            painter.drawText(QRectF(left + 4.0, 4.0, colW - 8.0, 28.0), Qt::AlignCenter,
+                             specs[static_cast<size_t>(i)].value);
 
             painter.setFont(capFont);
             painter.setPen(p.text_muted);
-            painter.drawText(QRectF(left + 4.0, 32.0, colW - 8.0, 18.0),
-                             Qt::AlignCenter, specs[static_cast<size_t>(i)].caption);
+            painter.drawText(QRectF(left + 4.0, 32.0, colW - 8.0, 18.0), Qt::AlignCenter,
+                             specs[static_cast<size_t>(i)].caption);
         }
     }
 
@@ -259,9 +283,10 @@ private:
     int64_t total_ = 0;
     int64_t distinct_ = 0;
     int64_t null_count_ = 0;
+    bool is_approx_ = false;
 };
 
-// 3. 124px Graphite Histogram + 1.5px Smooth Prussian KDE Curve + Median/Mean Hairline Ticks
+// 3. Pure Flat 20-Bar Histogram (NO noisy KDE spaghetti; flush-paired with shared-X Tufte Boxplot!)
 class HistogramKdeCanvas : public QWidget {
 public:
     HistogramKdeCanvas(std::vector<HistogramBin> bins,
@@ -269,14 +294,16 @@ public:
                        std::optional<double> maxVal,
                        std::optional<double> median,
                        std::optional<double> mean,
+                       bool pairedWithBoxplot,
                        QWidget* parent = nullptr)
         : QWidget(parent),
           bins_(std::move(bins)),
           min_val_(minVal),
           max_val_(maxVal),
           median_(median),
-          mean_(mean) {
-        setFixedHeight(124);
+          mean_(mean),
+          paired_with_boxplot_(pairedWithBoxplot) {
+        setFixedHeight(paired_with_boxplot_ ? 102 : 122);
         setMouseTracking(true);
     }
 
@@ -289,11 +316,7 @@ protected:
         painter.setRenderHint(QPainter::Antialiasing, true);
         painter.setRenderHint(QPainter::TextAntialiasing, true);
 
-        const QRectF bounds = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
-        painter.setPen(QPen(p.border_hairline, 1.0));
-        painter.setBrush(p.bg_surface);
-        painter.drawRoundedRect(bounds, 6.0, 6.0);
-
+        const QRectF bounds(rect());
         if (bins_.empty()) {
             painter.setFont(tm.captionFont(12, false));
             painter.setPen(p.text_muted);
@@ -304,25 +327,25 @@ protected:
         const bool hasRange = min_val_.has_value() && max_val_.has_value() && (*max_val_ > *min_val_);
         const bool hasLegend = hasRange && (median_.has_value() || mean_.has_value());
 
-        // Top hairline legend (y: 4..20)
+        // Top hairline legend (y: 6..22)
         const QFont legendFont = tm.captionFont(12, false);
         const QFontMetrics legendFm(legendFont);
         painter.setFont(legendFont);
         painter.setPen(p.text_muted);
-        painter.drawText(QRectF(10.0, 4.0, 96.0, 17.0), Qt::AlignLeft | Qt::AlignVCenter,
+        painter.drawText(QRectF(kDistPadX, 6.0, 96.0, 17.0), Qt::AlignLeft | Qt::AlignVCenter,
                          QStringLiteral("值分布"));
 
         if (hasLegend) {
-            double rx = bounds.right() - 10.0;
+            double rx = bounds.right() - kDistPadX;
             auto drawKeyItem = [&](const QString& label, const QColor& col) {
                 const int lw = legendFm.horizontalAdvance(label);
                 painter.setFont(legendFont);
                 painter.setPen(p.text_secondary);
-                painter.drawText(QRectF(rx - lw - 1.0, 4.0, lw + 2.0, 17.0),
+                painter.drawText(QRectF(rx - lw - 1.0, 6.0, lw + 2.0, 17.0),
                                  Qt::AlignRight | Qt::AlignVCenter, label);
                 rx -= (lw + 4.0);
                 painter.setPen(QPen(col, 1.6, Qt::SolidLine, Qt::RoundCap));
-                painter.drawLine(QPointF(rx - 8.0, 12.5), QPointF(rx, 12.5));
+                painter.drawLine(QPointF(rx - 8.0, 14.5), QPointF(rx, 14.5));
                 rx -= 16.0;
             };
             if (mean_.has_value()) {
@@ -333,104 +356,59 @@ protected:
             }
         }
 
-        // Plot rect (y: 23..97) leaving 24px bottom band for 100% unclipped 12px labels
-        const QRectF plot(bounds.left() + 10.0, bounds.top() + 23.0,
-                          std::max(20.0, bounds.width() - 20.0),
-                          std::max(24.0, bounds.height() - 48.0));
+        const double bottomReserve = paired_with_boxplot_ ? 6.0 : 25.0;
+        const QRectF plot(bounds.left() + kDistPadX, bounds.top() + 26.0,
+                          std::max(20.0, bounds.width() - kDistPadX * 2.0),
+                          std::max(24.0, bounds.height() - 26.0 - bottomReserve));
 
         int64_t maxCnt = 1;
         for (const auto& b : bins_) maxCnt = std::max(maxCnt, b.count);
 
-        // Whisper horizontal reference hairlines
+        // Whisper horizontal reference hairline + crisp baseline
         painter.setPen(QPen(p.grid_line, 1.0, Qt::DashLine));
-        painter.drawLine(QPointF(plot.left(), plot.top()), QPointF(plot.right(), plot.top()));
         painter.drawLine(QPointF(plot.left(), plot.center().y()),
                          QPointF(plot.right(), plot.center().y()));
-        painter.setPen(QPen(p.border_hairline, 1.0));
-        painter.drawLine(QPointF(plot.left(), plot.bottom()), QPointF(plot.right(), plot.bottom()));
+        drawSnappedHorizontalRule(painter, plot.left(), plot.right(), plot.bottom(),
+                                  p.border_hairline, 1.0);
 
         const int n = static_cast<int>(bins_.size());
         const double gap = (n > 14) ? 1.5 : 2.0;
-        const double barW = std::max(2.0, (plot.width() - gap * std::max(0, n - 1)) / std::max(1, n));
+        const double barW =
+            std::max(2.0, (plot.width() - gap * std::max(0, n - 1)) / std::max(1, n));
 
-        // 20 crisp Graphite-Ink bars (Prussian on hover, peers dimmed to 28%)
+        // Pure flat bars (sparkline_bar at rest -> Cobalt-Iris on hover, peers dimmed to 0.26)
         painter.setPen(Qt::NoPen);
-        std::vector<double> normH(static_cast<size_t>(n), 0.0);
         for (int i = 0; i < n; ++i) {
             const int64_t cnt = bins_[static_cast<size_t>(i)].count;
             const double ratio = static_cast<double>(cnt) / static_cast<double>(maxCnt);
-            normH[static_cast<size_t>(i)] = ratio;
-            const double h = (cnt > 0) ? std::max(2.5, ratio * (plot.height() - 8.0)) : 1.0;
+            const double h = (cnt > 0) ? std::max(2.5, ratio * (plot.height() - 4.0)) : 1.0;
             const double x = plot.left() + i * (barW + gap);
             const double y = plot.bottom() - h;
 
             QColor barCol;
             if (cnt == 0) {
-                barCol = p.border_hairline;
+                barCol = p.grid_line;
             } else if (hovered_ >= 0) {
                 barCol = (i == hovered_) ? p.accent : p.sparkline_bar;
-                if (i != hovered_) barCol.setAlphaF(0.28);
+                if (i != hovered_) barCol.setAlphaF(0.26);
             } else {
                 barCol = p.sparkline_bar;
-                barCol.setAlphaF(isDark ? 0.72 : 0.68);
+                barCol.setAlphaF(isDark ? 0.78 : 0.74);
             }
+            const double rad = std::min(1.5, std::min(barW * 0.45, h * 0.45));
+            QPainterPath bp;
+            bp.moveTo(x, y + h);
+            bp.lineTo(x, y + rad);
+            bp.quadTo(x, y, x + rad, y);
+            bp.lineTo(x + barW - rad, y);
+            bp.quadTo(x + barW, y, x + barW, y + rad);
+            bp.lineTo(x + barW, y + h);
+            bp.closeSubpath();
             painter.setBrush(barCol);
-            painter.drawRoundedRect(QRectF(x, y, barW, h), 1.5, 1.5);
+            painter.drawPath(bp);
         }
 
-        // 1.5px Smooth Prussian Cubic-Spline KDE Density Curve
-        if (n >= 3) {
-            std::vector<double> smooth(static_cast<size_t>(n), 0.0);
-            for (int i = 0; i < n; ++i) {
-                const double prev = normH[static_cast<size_t>(std::max(0, i - 1))];
-                const double cur = normH[static_cast<size_t>(i)];
-                const double next = normH[static_cast<size_t>(std::min(n - 1, i + 1))];
-                smooth[static_cast<size_t>(i)] = 0.22 * prev + 0.56 * cur + 0.22 * next;
-            }
-
-            std::vector<QPointF> pts;
-            pts.reserve(static_cast<size_t>(n));
-            const double yMin = plot.top() + 5.0;
-            const double yMax = plot.bottom() - 1.5;
-            for (int i = 0; i < n; ++i) {
-                const double cx = plot.left() + static_cast<double>(i) * (barW + gap) + barW * 0.5;
-                const double cy = std::clamp(plot.bottom() - smooth[static_cast<size_t>(i)] * (plot.height() - 9.0),
-                                             yMin, yMax);
-                pts.emplace_back(cx, cy);
-            }
-
-            QPainterPath kdePath;
-            kdePath.moveTo(pts.front());
-            for (int i = 0; i + 1 < n; ++i) {
-                const QPointF& p0 = pts[static_cast<size_t>(std::max(0, i - 1))];
-                const QPointF& p1 = pts[static_cast<size_t>(i)];
-                const QPointF& p2 = pts[static_cast<size_t>(i + 1)];
-                const QPointF& p3 = pts[static_cast<size_t>(std::min(n - 1, i + 2))];
-                const double c1x = p1.x() + (p2.x() - p0.x()) / 6.0;
-                const double c1y = std::clamp(p1.y() + (p2.y() - p0.y()) / 6.0, yMin, yMax);
-                const double c2x = p2.x() - (p3.x() - p1.x()) / 6.0;
-                const double c2y = std::clamp(p2.y() - (p3.y() - p1.y()) / 6.0, yMin, yMax);
-                kdePath.cubicTo(QPointF(c1x, c1y), QPointF(c2x, c2y), p2);
-            }
-
-            // Whisper area tint under KDE
-            QPainterPath areaPath = kdePath;
-            areaPath.lineTo(pts.back().x(), plot.bottom());
-            areaPath.lineTo(pts.front().x(), plot.bottom());
-            areaPath.closeSubpath();
-            QColor wash = p.accent;
-            wash.setAlphaF(isDark ? 0.11 : 0.07);
-            painter.setPen(Qt::NoPen);
-            painter.setBrush(wash);
-            painter.drawPath(areaPath);
-
-            // Crisp 1.5px Prussian KDE stroke
-            painter.setBrush(Qt::NoBrush);
-            painter.setPen(QPen(p.accent, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            painter.drawPath(kdePath);
-        }
-
-        // Vertical Prussian Median & Editorial Vermilion Mean hairline ticks
+        // Exact pixel-aligned vertical Median & Mean hairline ticks (aligned to Tufte Boxplot below!)
         if (hasRange) {
             const double span = *max_val_ - *min_val_;
             auto xOf = [&](double v) {
@@ -442,37 +420,39 @@ protected:
                 rulePen.setDashPattern({3.0, 2.5});
                 painter.setPen(rulePen);
                 painter.drawLine(QPointF(rx, plot.top()), QPointF(rx, plot.bottom()));
-                painter.setPen(Qt::NoPen);
-                painter.setBrush(col);
-                painter.drawEllipse(QPointF(rx, plot.top() + 1.5), 2.0, 2.0);
             };
             if (median_.has_value()) drawRefRule(*median_, p.accent);
             if (mean_.has_value()) drawRefRule(*mean_, p.semantic_removed);
         }
 
-        // 100% Unclipped 12px axis endpoints (min / max)
-        const QFont axisFont = tm.monoFont(12.0, false);
-        const QFontMetrics axisFm(axisFont);
-        painter.setFont(axisFont);
-        painter.setPen(p.text_secondary);
+        // Standalone bottom axis endpoints ONLY when no boxplot follows below
+        if (!paired_with_boxplot_) {
+            const QFont axisFont = tm.monoFont(11.5, false);
+            const QFontMetrics axisFm(axisFont);
+            painter.setFont(axisFont);
+            painter.setPen(p.text_muted);
 
-        const auto& first = bins_.front();
-        const auto& last = bins_.back();
-        const QString leftLbl = fmtCompactAxisText(first.min_val.empty() ? first.label : first.min_val);
-        const QString rightLbl = fmtCompactAxisText(last.max_val.empty() ? last.label : last.max_val);
+            const auto& first = bins_.front();
+            const auto& last = bins_.back();
+            const QString leftLbl =
+                fmtCompactAxisText(first.min_val.empty() ? first.label : first.min_val);
+            const QString rightLbl =
+                fmtCompactAxisText(last.max_val.empty() ? last.label : last.max_val);
 
-        const int availHalf = std::max(24, static_cast<int>((plot.width() - 10.0) * 0.5));
-        const QRectF leftRect(plot.left(), plot.bottom() + 3.0, availHalf, 19.0);
-        const QRectF rightRect(plot.right() - availHalf, plot.bottom() + 3.0, availHalf, 19.0);
-        painter.drawText(leftRect, Qt::AlignLeft | Qt::AlignVCenter,
-                         axisFm.elidedText(leftLbl, Qt::ElideRight, availHalf));
-        painter.drawText(rightRect, Qt::AlignRight | Qt::AlignVCenter,
-                         axisFm.elidedText(rightLbl, Qt::ElideLeft, availHalf));
+            const int availHalf = std::max(24, static_cast<int>((plot.width() - 10.0) * 0.5));
+            const QRectF leftRect(plot.left(), plot.bottom() + 3.0, availHalf, 19.0);
+            const QRectF rightRect(plot.right() - availHalf, plot.bottom() + 3.0, availHalf, 19.0);
+            painter.drawText(leftRect, Qt::AlignLeft | Qt::AlignVCenter,
+                             axisFm.elidedText(leftLbl, Qt::ElideRight, availHalf));
+            painter.drawText(rightRect, Qt::AlignRight | Qt::AlignVCenter,
+                             axisFm.elidedText(rightLbl, Qt::ElideLeft, availHalf));
+        }
     }
 
     void mouseMoveEvent(QMouseEvent* event) override {
         if (bins_.empty()) return;
-        const QRectF plot = QRectF(rect()).adjusted(10.0, 23.0, -10.0, -24.0);
+        const double bottomReserve = paired_with_boxplot_ ? 6.0 : 25.0;
+        const QRectF plot = QRectF(rect()).adjusted(kDistPadX, 26.0, -kDistPadX, -bottomReserve);
         int nextHover = -1;
         if (plot.contains(event->position())) {
             const double rel = (event->position().x() - plot.left()) / std::max(1.0, plot.width());
@@ -486,12 +466,12 @@ protected:
                 const auto& b = bins_[static_cast<size_t>(hovered_)];
                 const QString range = b.label.empty()
                                           ? QStringLiteral("%1 ~ %2")
-                                                .arg(QString::fromStdString(b.min_val),
-                                                     QString::fromStdString(b.max_val))
-                                          : QString::fromStdString(b.label);
+                                                .arg(utf8ToQString(b.min_val),
+                                                     utf8ToQString(b.max_val))
+                                          : utf8ToQString(b.label);
                 QToolTip::showText(event->globalPosition().toPoint(),
                                    QStringLiteral("%1\n数量: %2 行")
-                                       .arg(range, fmtIntGrouped(b.count)),
+                                       .arg(range, formatIntGroupedQ(b.count)),
                                    this);
             } else {
                 QToolTip::hideText();
@@ -513,15 +493,17 @@ private:
     std::optional<double> max_val_;
     std::optional<double> median_;
     std::optional<double> mean_;
+    bool paired_with_boxplot_ = false;
     int hovered_ = -1;
 };
 
-// 4. 52px Tufte Mini-Boxplot (Matte Prussian IQR box, 2px Median, 4px Vermilion Mean ◆, whisker caps, hollow outlier dots)
+// 4. Integrated 48px Tufte Mini-Boxplot — shares EXACT X-axis scale with Histogram above!
 class TufteMiniBoxplotWidget : public QWidget {
 public:
     TufteMiniBoxplotWidget(double minV, std::optional<double> p05, double q1, double med,
                            double q3, std::optional<double> p95, double maxV,
-                           std::optional<double> mean, QWidget* parent = nullptr)
+                           std::optional<double> mean, bool integratedInCard,
+                           QWidget* parent = nullptr)
         : QWidget(parent),
           min_(minV),
           p05_(p05),
@@ -530,8 +512,9 @@ public:
           q3_(q3),
           p95_(p95),
           max_(maxV),
-          mean_(mean) {
-        setFixedHeight(52);
+          mean_(mean),
+          integrated_(integratedInCard) {
+        setFixedHeight(48);
     }
 
 protected:
@@ -543,19 +526,20 @@ protected:
         painter.setRenderHint(QPainter::Antialiasing, true);
         painter.setRenderHint(QPainter::TextAntialiasing, true);
 
-        const QRectF bounds = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
-        painter.setPen(QPen(p.border_hairline, 1.0));
-        painter.setBrush(p.bg_surface);
-        painter.drawRoundedRect(bounds, 6.0, 6.0);
+        if (!integrated_) {
+            const QRectF bounds = snapStrokeRect(QRectF(rect()), painterDpr(painter), 1.0);
+            painter.setPen(QPen(p.border_hairline, 1.0));
+            painter.setBrush(p.bg_surface);
+            painter.drawRoundedRect(bounds, 8.0, 8.0);
+        }
 
-        const double padX = 12.0;
-        const double w = std::max(24.0, static_cast<double>(width()) - padX * 2.0);
+        const double w = std::max(24.0, static_cast<double>(width()) - kDistPadX * 2.0);
         const double span = std::max(1e-12, max_ - min_);
         auto xOf = [&](double v) {
-            return padX + std::clamp((v - min_) / span, 0.0, 1.0) * w;
+            return kDistPadX + std::clamp((v - min_) / span, 0.0, 1.0) * w;
         };
 
-        const double cy = 18.0;
+        const double cy = 14.0;
         const double iqr = std::max(0.0, q3_ - q1_);
         const double loWhisker = (iqr > 1e-12) ? std::max(min_, q1_ - 1.5 * iqr) : min_;
         const double hiWhisker = (iqr > 1e-12) ? std::min(max_, q3_ + 1.5 * iqr) : max_;
@@ -570,38 +554,38 @@ protected:
         painter.setPen(QPen(p.text_muted, 1.25, Qt::SolidLine, Qt::RoundCap));
         painter.drawLine(QPointF(xLoW, cy), QPointF(xQ1, cy));
         painter.drawLine(QPointF(xQ3, cy), QPointF(xHiW, cy));
-        painter.drawLine(QPointF(xLoW, cy - 5.0), QPointF(xLoW, cy + 5.0));
-        painter.drawLine(QPointF(xHiW, cy - 5.0), QPointF(xHiW, cy + 5.0));
+        painter.drawLine(QPointF(xLoW, cy - 4.5), QPointF(xLoW, cy + 4.5));
+        painter.drawLine(QPointF(xHiW, cy - 4.5), QPointF(xHiW, cy + 4.5));
 
         // Hollow outlier dots outside Tukey fences
         auto drawOutlier = [&](double v) {
             const double ox = xOf(v);
             painter.setPen(QPen(p.text_secondary, 1.2));
             painter.setBrush(p.bg_surface);
-            painter.drawEllipse(QPointF(ox, cy), 2.8, 2.8);
+            painter.drawEllipse(QPointF(ox, cy), 2.6, 2.6);
         };
         if (min_ < loWhisker - 1e-9) drawOutlier(min_);
         if (p05_.has_value() && *p05_ < loWhisker - 1e-9 && *p05_ > min_ + 1e-9) drawOutlier(*p05_);
         if (p95_.has_value() && *p95_ > hiWhisker + 1e-9 && *p95_ < max_ - 1e-9) drawOutlier(*p95_);
         if (max_ > hiWhisker + 1e-9) drawOutlier(max_);
 
-        // Matte Prussian IQR box
+        // Cobalt-Iris IQR box (20% tint)
         const double boxW = std::max(4.0, xQ3 - xQ1);
         QColor fill = p.accent;
-        fill.setAlpha(isDark ? 66 : 44);
-        painter.setPen(QPen(p.accent, 1.35));
+        fill.setAlpha(isDark ? 64 : 44);
+        painter.setPen(QPen(p.accent, 1.3));
         painter.setBrush(fill);
-        painter.drawRoundedRect(QRectF(xQ1, cy - 7.5, boxW, 15.0), 2.0, 2.0);
+        painter.drawRoundedRect(QRectF(xQ1, cy - 6.5, boxW, 13.0), 2.0, 2.0);
 
         // 2px crisp Median bar
-        painter.setPen(QPen(p.accent, 2.2, Qt::SolidLine, Qt::RoundCap));
-        painter.drawLine(QPointF(xMed, cy - 7.0), QPointF(xMed, cy + 7.0));
+        painter.setPen(QPen(p.accent, 2.0, Qt::SolidLine, Qt::RoundCap));
+        painter.drawLine(QPointF(xMed, cy - 6.0), QPointF(xMed, cy + 6.0));
 
-        // 4px Editorial Vermilion Mean diamond ◆
+        // 3.8px Coral-Crimson Mean diamond ◆
         if (mean_.has_value()) {
             const double xMean = xOf(*mean_);
             QPainterPath d;
-            constexpr double r = 4.0;
+            constexpr double r = 3.8;
             d.moveTo(xMean, cy - r);
             d.lineTo(xMean + r, cy);
             d.lineTo(xMean, cy + r);
@@ -612,8 +596,8 @@ protected:
             painter.drawPath(d);
         }
 
-        // Unclipped 12px bottom ticks (Min / optional non-overlapping Median / Max)
-        const QFont tickFont = tm.monoFont(12.0, false);
+        // Single shared unclipped bottom mono axis (Min / optional Median / Max)
+        const QFont tickFont = tm.monoFont(11.5, false);
         const QFontMetrics fm(tickFont);
         painter.setFont(tickFont);
         painter.setPen(p.text_muted);
@@ -627,17 +611,17 @@ protected:
         const int maxW = fm.horizontalAdvance(maxStr);
         const int halfAvail = std::max(24, static_cast<int>((w - 8.0) * 0.5));
 
-        painter.drawText(QRectF(padX, 31.0, halfAvail, 18.0), Qt::AlignLeft | Qt::AlignVCenter,
+        painter.drawText(QRectF(kDistPadX, 26.0, halfAvail, 18.0), Qt::AlignLeft | Qt::AlignVCenter,
                          fm.elidedText(minStr, Qt::ElideRight, halfAvail));
-        painter.drawText(QRectF(padX + w - halfAvail, 31.0, halfAvail, 18.0),
+        painter.drawText(QRectF(kDistPadX + w - halfAvail, 26.0, halfAvail, 18.0),
                          Qt::AlignRight | Qt::AlignVCenter,
                          fm.elidedText(maxStr, Qt::ElideLeft, halfAvail));
 
-        const double medLeft = padX + (w - medW) * 0.5;
-        if (minW + 10.0 < medLeft - padX && (medLeft + medW + 10.0) < (padX + w - maxW)) {
+        const double medLeft = kDistPadX + (w - medW) * 0.5;
+        if (minW + 10.0 < medLeft - kDistPadX && (medLeft + medW + 10.0) < (kDistPadX + w - maxW)) {
             painter.setPen(p.text_secondary);
-            painter.drawText(QRectF(medLeft - 2.0, 31.0, medW + 4.0, 18.0),
-                             Qt::AlignCenter, medStr);
+            painter.drawText(QRectF(medLeft - 2.0, 26.0, medW + 4.0, 18.0), Qt::AlignCenter,
+                             medStr);
         }
     }
 
@@ -650,9 +634,10 @@ private:
     std::optional<double> p95_;
     double max_ = 0.0;
     std::optional<double> mean_;
+    bool integrated_ = true;
 };
 
-// 5. Clickable Top-K Horizontal Graphite Proportion Bar Row (Prussian on hover, = / ≠ filter)
+// 5. Clickable Top-K Horizontal Proportion Bar Row (ZERO hover left colored stripe!)
 class TopValueBarRow : public QWidget {
 public:
     TopValueBarRow(const TopValueEntry& entry,
@@ -678,36 +663,31 @@ protected:
         painter.setRenderHint(QPainter::Antialiasing, true);
         painter.setRenderHint(QPainter::TextAntialiasing, true);
 
-        const QRectF r = QRectF(rect()).adjusted(0.5, 1.5, -0.5, -1.5);
-        painter.setPen(hovered_ ? QPen(p.accent, 1.0) : QPen(p.border_hairline, 0.8));
+        const QRectF r = snapStrokeRect(QRectF(rect()).adjusted(0.0, 1.0, 0.0, -1.0),
+                                        painterDpr(painter), 1.0);
+        painter.setPen(hovered_ ? QPen(p.border_control, 1.0) : QPen(p.border_hairline, 1.0));
         painter.setBrush(hovered_ ? p.bg_hover : p.bg_surface);
-        painter.drawRoundedRect(r, 4.0, 4.0);
+        painter.drawRoundedRect(r, 6.0, 6.0);
 
-        // Graphite proportion bar (turns Prussian on hover)
+        // Clean proportion bar (neutral at rest -> accent_subtle on hover; ZERO 2px left stripe!)
         const double ratio = std::clamp(entry_.ratio, 0.0, 1.0);
         const double barW = std::max(2.0, (r.width() - 26.0) * ratio);
-        QColor fill = hovered_ ? p.accent_subtle : p.sparkline_bar;
+        QColor fill = hovered_ ? p.accent_subtle : p.data_bar_neutral;
         if (!hovered_) {
-            fill.setAlphaF(isDark ? 0.24 : 0.14);
+            fill.setAlphaF(isDark ? 0.55 : 0.45);
         } else {
             fill.setAlpha(isDark ? 210 : 235);
         }
         painter.setPen(Qt::NoPen);
         painter.setBrush(fill);
         painter.drawRoundedRect(QRectF(r.left() + 1.0, r.top() + 1.0, barW, r.height() - 2.0),
-                                3.0, 3.0);
-
-        if (hovered_) {
-            painter.setBrush(p.accent);
-            painter.drawRoundedRect(QRectF(r.left() + 1.0, r.top() + 2.0, 2.0, r.height() - 4.0),
-                                    1.0, 1.0);
-        }
+                                5.0, 5.0);
 
         // Right ≠ exclude target
         exclude_rect_ = QRectF(r.right() - 22.0, r.top() + 3.0, 18.0, r.height() - 6.0);
         if (hover_exclude_) {
             painter.setBrush(p.semantic_removed_bg);
-            painter.drawRoundedRect(exclude_rect_, 3.0, 3.0);
+            painter.drawRoundedRect(exclude_rect_, 4.0, 4.0);
         }
         painter.setPen(hover_exclude_ ? p.semantic_removed : p.text_muted);
         painter.setFont(tm.uiFont(12, true));
@@ -725,8 +705,8 @@ protected:
         painter.setPen(hovered_ ? p.text_primary : p.text_secondary);
         painter.drawText(statRect, Qt::AlignRight | Qt::AlignVCenter, statText);
 
-        const QRectF labelRect(r.left() + 8.0, r.top(),
-                               std::max(10.0, statRect.left() - r.left() - 12.0), r.height());
+        const QRectF labelRect(r.left() + 9.0, r.top(),
+                               std::max(10.0, statRect.left() - r.left() - 13.0), r.height());
         if (entry_.is_null) {
             painter.setFont(tm.monoFont(11.0, false));
             painter.setPen(p.text_muted);
@@ -736,7 +716,7 @@ protected:
             painter.setFont(uiF);
             painter.setPen(p.text_primary);
             const QFontMetrics uiFm(uiF);
-            const QString raw = QString::fromStdString(entry_.value_text);
+            const QString raw = utf8ToQString(entry_.value_text);
             painter.drawText(labelRect, Qt::AlignLeft | Qt::AlignVCenter,
                              uiFm.elidedText(raw, Qt::ElideRight,
                                              static_cast<int>(labelRect.width())));
@@ -781,6 +761,70 @@ private:
     bool hover_exclude_ = false;
 };
 
+// 6. Clickable Extreme Value Row for 100% Unique Continuous Numeric Columns (Top-3 Highest / Lowest)
+class ExtremeValueRow : public QWidget {
+public:
+    ExtremeValueRow(const QString& badge, const QString& valText, bool isHigh,
+                    std::function<void()> onFilter, QWidget* parent = nullptr)
+        : QWidget(parent),
+          badge_(badge),
+          val_text_(valText),
+          is_high_(isHigh),
+          on_filter_(std::move(onFilter)) {
+        setFixedHeight(26);
+        setMouseTracking(true);
+        setCursor(Qt::PointingHandCursor);
+        setToolTip(QStringLiteral("点击按此极值筛选"));
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        const auto& tm = ThemeManager::instance();
+        const auto& p = tm.palette();
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        painter.setRenderHint(QPainter::TextAntialiasing, true);
+
+        const QRectF r = snapStrokeRect(QRectF(rect()).adjusted(0.0, 1.0, 0.0, -1.0),
+                                        painterDpr(painter), 1.0);
+        painter.setPen(hovered_ ? QPen(p.border_control, 1.0) : QPen(p.border_hairline, 1.0));
+        painter.setBrush(hovered_ ? p.bg_hover : p.bg_surface);
+        painter.drawRoundedRect(r, 6.0, 6.0);
+
+        painter.setFont(tm.captionFont(11, true));
+        painter.setPen(is_high_ ? p.accent : p.text_muted);
+        painter.drawText(QRectF(r.left() + 9.0, r.top(), 68.0, r.height()),
+                         Qt::AlignLeft | Qt::AlignVCenter, badge_);
+
+        painter.setFont(tm.monoFont(12.5, hovered_));
+        painter.setPen(p.text_primary);
+        painter.drawText(QRectF(r.left() + 78.0, r.top(), std::max(20.0, r.width() - 88.0),
+                                r.height()),
+                         Qt::AlignRight | Qt::AlignVCenter, val_text_);
+    }
+
+    void enterEvent(QEnterEvent*) override {
+        hovered_ = true;
+        update();
+    }
+    void leaveEvent(QEvent*) override {
+        hovered_ = false;
+        update();
+    }
+    void mousePressEvent(QMouseEvent* event) override {
+        if (event->button() == Qt::LeftButton && on_filter_) {
+            on_filter_();
+        }
+    }
+
+private:
+    QString badge_;
+    QString val_text_;
+    bool is_high_ = true;
+    std::function<void()> on_filter_;
+    bool hovered_ = false;
+};
+
 ColumnFullProfile computeLocalFullProfileWithBins(
     const ColumnSchema& schema,
     const std::vector<std::vector<CellValue>>& rows,
@@ -793,11 +837,10 @@ ColumnFullProfile computeLocalFullProfileWithBins(
     prof.category = schema.category;
     prof.total_count = static_cast<int64_t>(rows.size());
 
-    std::unordered_map<std::string, int64_t> freq;
+    StringMap<int64_t> freq;
     std::vector<double> nums;
     const bool treatNumeric = is_numeric_category(schema.category) && !schema.is_code_like;
     if (treatNumeric) nums.reserve(rows.size());
-
     bool hasMinMaxStr = false;
     std::string minStr, maxStr;
 
@@ -820,7 +863,7 @@ ColumnFullProfile computeLocalFullProfileWithBins(
 
         if (treatNumeric) {
             std::optional<double> v = cell.numeric_hint;
-            if (!v.has_value()) v = parseDoubleC(cell.text);
+            if (!v.has_value()) v = parse_double_ascii(cell.text, true);
             if (v.has_value()) {
                 nums.push_back(*v);
                 if (*v == 0.0) ++prof.zero_count;
@@ -898,23 +941,51 @@ ColumnFullProfile computeLocalFullProfileWithBins(
     });
 
     const double denom = static_cast<double>(std::max<int64_t>(1, prof.total_count));
-    const int limit = std::min<int>(topN, static_cast<int>(sortedFreq.size()));
-    for (int i = 0; i < limit; ++i) {
-        TopValueEntry tv;
-        tv.value_text = sortedFreq[static_cast<size_t>(i)].first;
-        tv.is_null = false;
-        tv.count = sortedFreq[static_cast<size_t>(i)].second;
-        tv.ratio = static_cast<double>(tv.count) / denom;
-        prof.top_values.push_back(std::move(tv));
-    }
-    if (prof.null_count > 0 && static_cast<int>(prof.top_values.size()) < topN) {
-        TopValueEntry nullEntry;
-        nullEntry.is_null = true;
-        nullEntry.count = prof.null_count;
-        nullEntry.ratio = static_cast<double>(prof.null_count) / denom;
-        prof.top_values.push_back(std::move(nullEntry));
-        std::sort(prof.top_values.begin(), prof.top_values.end(),
-                  [](const auto& a, const auto& b) { return a.count > b.count; });
+    if (treatNumeric && prof.non_null_count > 6 && prof.distinct_count >= prof.non_null_count &&
+        nums.size() >= 6) {
+        for (int k = 0; k < 3; ++k) {
+            TopValueEntry tv;
+            tv.value_text = QString::number(nums[nums.size() - 1 - static_cast<size_t>(k)], 'g', 15)
+                                .toStdString();
+            tv.is_null = false;
+            tv.count = 1;
+            tv.ratio = 1.0 / denom;
+            prof.top_values.push_back(std::move(tv));
+        }
+        for (int k = 0; k < 3; ++k) {
+            TopValueEntry tv;
+            tv.value_text = QString::number(nums[static_cast<size_t>(k)], 'g', 15).toStdString();
+            tv.is_null = false;
+            tv.count = 1;
+            tv.ratio = 1.0 / denom;
+            prof.top_values.push_back(std::move(tv));
+        }
+        if (prof.null_count > 0) {
+            TopValueEntry nullEntry;
+            nullEntry.is_null = true;
+            nullEntry.count = prof.null_count;
+            nullEntry.ratio = static_cast<double>(prof.null_count) / denom;
+            prof.top_values.push_back(std::move(nullEntry));
+        }
+    } else {
+        const int limit = std::min<int>(topN, static_cast<int>(sortedFreq.size()));
+        for (int i = 0; i < limit; ++i) {
+            TopValueEntry tv;
+            tv.value_text = sortedFreq[static_cast<size_t>(i)].first;
+            tv.is_null = false;
+            tv.count = sortedFreq[static_cast<size_t>(i)].second;
+            tv.ratio = static_cast<double>(tv.count) / denom;
+            prof.top_values.push_back(std::move(tv));
+        }
+        if (prof.null_count > 0 && static_cast<int>(prof.top_values.size()) < topN) {
+            TopValueEntry nullEntry;
+            nullEntry.is_null = true;
+            nullEntry.count = prof.null_count;
+            nullEntry.ratio = static_cast<double>(prof.null_count) / denom;
+            prof.top_values.push_back(std::move(nullEntry));
+            std::sort(prof.top_values.begin(), prof.top_values.end(),
+                      [](const auto& a, const auto& b) { return a.count > b.count; });
+        }
     }
 
     if (prof.histogram.empty() && !prof.top_values.empty()) {
@@ -934,7 +1005,7 @@ ColumnFullProfile computeLocalFullProfileWithBins(
 } // namespace
 
 // ============================================================================
-// ColumnProfileDrawer (Visual-First 304px Tufte Profile Drawer — ZERO Clipping!)
+// ColumnProfileDrawer (Aurry v5 Visual-First Precision Profile Drawer)
 // ============================================================================
 
 ColumnProfileDrawer::ColumnProfileDrawer(QWidget* parent) : QWidget(parent) {
@@ -945,7 +1016,6 @@ ColumnProfileDrawer::ColumnProfileDrawer(QWidget* parent) : QWidget(parent) {
     rootLayout->setContentsMargins(0, 0, 0, 0);
     rootLayout->setSpacing(0);
 
-    // Compact editorial header
     header_frame_ = new QFrame(this);
     header_frame_->setObjectName(QStringLiteral("drawerHeader"));
     header_layout_ = new QHBoxLayout(header_frame_);
@@ -1059,6 +1129,7 @@ void ColumnProfileDrawer::applyThemeStyles() {
                            leftBorderRule));
     if (auto* closeBtn = findChild<QPushButton*>(QStringLiteral("drawerCloseBtn"))) {
         closeBtn->setIcon(renderIcon(IconId::Close, p.text_secondary, 13));
+        closeBtn->setVisible(show_left_border_);
     }
 }
 
@@ -1119,11 +1190,10 @@ void ColumnProfileDrawer::showError(const QString& columnName, const QString& er
 void ColumnProfileDrawer::setProfile(const ColumnFullProfile& profile) {
     profile_ = profile;
     has_profile_ = true;
-    current_column_ = QString::fromStdString(profile.column_name);
-    const auto catSv = category_label_zh(profile.category);
+    current_column_ = utf8ToQString(profile.column_name);
     current_type_ = profile.duckdb_type.empty()
-                        ? QString::fromUtf8(catSv.data(), static_cast<qsizetype>(catSv.size()))
-                        : QString::fromStdString(profile.duckdb_type);
+                        ? utf8ToQString(category_label_zh(profile.category))
+                        : utf8ToQString(profile.duckdb_type);
     rebuildUi();
 }
 
@@ -1140,9 +1210,16 @@ void ColumnProfileDrawer::rebuildUi() {
             ? (100.0 * static_cast<double>(profile_.distinct_count) /
                static_cast<double>(profile_.non_null_count))
             : 0.0;
-    status_label_->setText(QStringLiteral("共 %1 行 · 唯一度 %2%")
-                               .arg(fmtIntGrouped(profile_.total_count),
-                                    QString::number(distinctPct, 'f', 1)));
+    QString statusStr = QStringLiteral("共 %1 行 · 唯一度 %2%")
+                            .arg(formatIntGroupedQ(profile_.total_count),
+                                 QString::number(distinctPct, 'f', 1));
+    if (profile_.null_count == 0 && profile_.total_count > 0) {
+        statusStr += QStringLiteral(" · 100% 完整");
+    }
+    if (profile_.is_approximate) {
+        statusStr += QStringLiteral(" · 草图估算");
+    }
+    status_label_->setText(statusStr);
 
     clearContentLayout();
 
@@ -1153,37 +1230,25 @@ void ColumnProfileDrawer::rebuildUi() {
         return lbl;
     };
 
-    // 1. Single 5px Completeness Bar
-    content_layout_->addWidget(new CompletenessBarWidget(
-        profile_.total_count, profile_.non_null_count, profile_.null_count, content_widget_));
+    // 1. Suppress redundant 100% green completeness bar: show ONLY when nulls exist!
+    if (profile_.null_count > 0) {
+        content_layout_->addWidget(new CompletenessBarWidget(
+            profile_.total_count, profile_.non_null_count, profile_.null_count, content_widget_));
+    }
 
-    // 2. Hairline-Separated 3-Column Typographic Stat Strip (总计 | 唯一 | 空值) — ZERO bulky KPI cards!
+    // 2. Hairline-Separated 3-Column Typographic Stat Strip (总计 | 唯一 | 空值)
     auto* statStrip = new TypographicStatStrip(
-        profile_.total_count, profile_.distinct_count, profile_.null_count, content_widget_);
+        profile_.total_count, profile_.distinct_count, profile_.null_count,
+        profile_.is_approximate, content_widget_);
     statStrip->setObjectName(QStringLiteral("profileStatStrip"));
     content_layout_->addWidget(statStrip);
 
-    // 3. Crisp 1-Line Quality Status
-    const bool allClean =
-        (profile_.blank_count == 0 && profile_.zero_count == 0 && profile_.negative_count == 0);
-    if (allClean) {
-        auto* cleanRow = new QWidget(content_widget_);
-        auto* cLay = new QHBoxLayout(cleanRow);
-        cLay->setContentsMargins(0, 0, 0, 0);
-        cLay->setSpacing(5);
-        auto* iconLbl = new QLabel(cleanRow);
-        iconLbl->setPixmap(renderIconPixmap(IconId::Check, p.semantic_added, 12));
-        auto* txtLbl = new QLabel(QStringLiteral("无空白、零值或负值"), cleanRow);
-        txtLbl->setFont(tm.captionFont(12, false));
-        txtLbl->setStyleSheet(QStringLiteral("color: %1;").arg(p.semantic_added.name()));
-        cLay->addWidget(iconLbl);
-        cLay->addWidget(txtLbl, 1);
-        content_layout_->addWidget(cleanRow);
-    } else {
+    // 3. Concise Anomaly Row ONLY when blank/zero/negative anomalies actually exist
+    if (profile_.blank_count > 0 || profile_.zero_count > 0 || profile_.negative_count > 0) {
         auto* anomalyRow = new QWidget(content_widget_);
         auto* aLay = new QHBoxLayout(anomalyRow);
         aLay->setContentsMargins(0, 0, 0, 0);
-        aLay->setSpacing(8);
+        aLay->setSpacing(10);
         auto addTag = [&](const QString& txt, const QColor& fg) {
             auto* lbl = new QLabel(txt, anomalyRow);
             lbl->setFont(tm.captionFont(12, true));
@@ -1206,55 +1271,85 @@ void ColumnProfileDrawer::rebuildUi() {
         content_layout_->addWidget(anomalyRow);
     }
 
-    const auto minNum = parseDoubleC(profile_.min_text);
-    const auto maxNum = parseDoubleC(profile_.max_text);
+    const auto minNum = parse_double_ascii(profile_.min_text, true);
+    const auto maxNum = parse_double_ascii(profile_.max_text, true);
+    const bool hasBoxplot = minNum.has_value() && maxNum.has_value() && profile_.p25.has_value() &&
+                            profile_.median.has_value() && profile_.p75.has_value() &&
+                            (*maxNum > *minNum);
 
-    // 4. Visual-First 124px Graphite Histogram + 1.5px Prussian KDE Curve (ABOVE THE FOLD!)
-    if (!profile_.histogram.empty()) {
-        auto* hist = new HistogramKdeCanvas(
-            profile_.histogram, minNum, maxNum, profile_.median, profile_.mean, content_widget_);
-        hist->setObjectName(QStringLiteral("profileHistogramKde"));
-        content_layout_->addWidget(hist);
+    // 4. Unified Single-X-Axis Distribution Card (Pure 20-bar Histogram + Integrated Tufte Boxplot)
+    if (!profile_.histogram.empty() || hasBoxplot) {
+        auto* distCard = new QFrame(content_widget_);
+        distCard->setObjectName(QStringLiteral("profileDistributionCard"));
+        distCard->setStyleSheet(
+            QStringLiteral("QFrame#profileDistributionCard { background-color: %1; "
+                           "border: 1px solid %2; border-radius: 8px; }")
+                .arg(p.bg_surface.name(), p.border_hairline.name()));
+        auto* distLay = new QVBoxLayout(distCard);
+        distLay->setContentsMargins(0, 0, 0, 0);
+        distLay->setSpacing(0);
+
+        if (!profile_.histogram.empty()) {
+            auto* hist = new HistogramKdeCanvas(profile_.histogram, minNum, maxNum, profile_.median,
+                                                profile_.mean, hasBoxplot, distCard);
+            hist->setObjectName(QStringLiteral("profileHistogramKde"));
+            distLay->addWidget(hist);
+        }
+        if (hasBoxplot) {
+            auto* box = new TufteMiniBoxplotWidget(
+                *minNum, profile_.p05, *profile_.p25, *profile_.median, *profile_.p75,
+                profile_.p95, *maxNum, profile_.mean, true, distCard);
+            box->setObjectName(QStringLiteral("profileMiniBoxplot"));
+            distLay->addWidget(box);
+        }
+        content_layout_->addWidget(distCard);
     }
 
-    // 5. 52px Tufte Mini-Boxplot (when numeric quantiles exist)
-    if (minNum.has_value() && maxNum.has_value() && profile_.p25.has_value() &&
-        profile_.median.has_value() && profile_.p75.has_value() && *maxNum > *minNum) {
-        auto* box = new TufteMiniBoxplotWidget(
-            *minNum, profile_.p05, *profile_.p25, *profile_.median, *profile_.p75,
-            profile_.p95, *maxNum, profile_.mean, content_widget_);
-        box->setObjectName(QStringLiteral("profileMiniBoxplot"));
-        content_layout_->addWidget(box);
-    }
+    // 5. Compact 2-Column Quantile Grid with Uniform Column-Level Decimal Precision + D14 ≈
+    std::vector<double> numericQuants;
+    if (minNum) numericQuants.push_back(*minNum);
+    if (maxNum) numericQuants.push_back(*maxNum);
+    if (profile_.p05) numericQuants.push_back(*profile_.p05);
+    if (profile_.p25) numericQuants.push_back(*profile_.p25);
+    if (profile_.median) numericQuants.push_back(*profile_.median);
+    if (profile_.mean) numericQuants.push_back(*profile_.mean);
+    if (profile_.p75) numericQuants.push_back(*profile_.p75);
+    if (profile_.p95) numericQuants.push_back(*profile_.p95);
+    if (profile_.stddev) numericQuants.push_back(*profile_.stddev);
+    const UniformQuantFormatter qFmt = UniformQuantFormatter::fromValues(numericQuants);
+    const QString ap = profile_.is_approximate ? QStringLiteral("≈") : QString();
 
-    // 6. Compact 2-Column Quantile Grid (12px labels, 13px mono values)
     std::vector<std::pair<QString, QString>> quantItems;
     if (!profile_.min_text.empty()) {
-        quantItems.emplace_back(QStringLiteral("最小"), fmtCompactAxisText(profile_.min_text));
+        quantItems.emplace_back(QStringLiteral("最小"),
+                                minNum ? qFmt.format(*minNum)
+                                       : fmtCompactAxisText(profile_.min_text));
     }
     if (!profile_.max_text.empty()) {
-        quantItems.emplace_back(QStringLiteral("最大"), fmtCompactAxisText(profile_.max_text));
+        quantItems.emplace_back(QStringLiteral("最大"),
+                                maxNum ? qFmt.format(*maxNum)
+                                       : fmtCompactAxisText(profile_.max_text));
     }
     if (profile_.p25.has_value()) {
-        quantItems.emplace_back(QStringLiteral("P25"), fmtCompactAxisNum(*profile_.p25));
+        quantItems.emplace_back(QStringLiteral("P25"), ap + qFmt.format(*profile_.p25));
     }
     if (profile_.p75.has_value()) {
-        quantItems.emplace_back(QStringLiteral("P75"), fmtCompactAxisNum(*profile_.p75));
+        quantItems.emplace_back(QStringLiteral("P75"), ap + qFmt.format(*profile_.p75));
     }
     if (profile_.median.has_value()) {
-        quantItems.emplace_back(QStringLiteral("中位数"), fmtCompactAxisNum(*profile_.median));
+        quantItems.emplace_back(QStringLiteral("中位数"), ap + qFmt.format(*profile_.median));
     }
     if (profile_.mean.has_value()) {
-        quantItems.emplace_back(QStringLiteral("均值"), fmtCompactAxisNum(*profile_.mean));
+        quantItems.emplace_back(QStringLiteral("均值"), qFmt.format(*profile_.mean));
     }
     if (profile_.p05.has_value()) {
-        quantItems.emplace_back(QStringLiteral("P05"), fmtCompactAxisNum(*profile_.p05));
+        quantItems.emplace_back(QStringLiteral("P05"), ap + qFmt.format(*profile_.p05));
     }
     if (profile_.p95.has_value()) {
-        quantItems.emplace_back(QStringLiteral("P95"), fmtCompactAxisNum(*profile_.p95));
+        quantItems.emplace_back(QStringLiteral("P95"), ap + qFmt.format(*profile_.p95));
     }
     if (profile_.stddev.has_value()) {
-        quantItems.emplace_back(QStringLiteral("标准差"), fmtCompactAxisNum(*profile_.stddev));
+        quantItems.emplace_back(QStringLiteral("标准差"), qFmt.format(*profile_.stddev));
     }
 
     if (!quantItems.empty()) {
@@ -1263,7 +1358,7 @@ void ColumnProfileDrawer::rebuildUi() {
         quantFrame->setObjectName(QStringLiteral("profileQuantileGrid"));
         quantFrame->setStyleSheet(
             QStringLiteral("QFrame#profileQuantileGrid { background-color: %1; "
-                           "border: 1px solid %2; border-radius: 6px; }")
+                           "border: 1px solid %2; border-radius: 8px; }")
                 .arg(p.bg_surface.name(), p.border_hairline.name()));
         auto* qGrid = new QGridLayout(quantFrame);
         qGrid->setContentsMargins(0, 0, 0, 0);
@@ -1284,9 +1379,8 @@ void ColumnProfileDrawer::rebuildUi() {
             cellCss += QStringLiteral(" }");
             cell->setStyleSheet(cellCss);
 
-            // Crisp editorial quant-cell typography (compact padding so 2-col table never clips)
             auto* cLay = new QHBoxLayout(cell);
-            cLay->setContentsMargins(7, 4, 7, 4);
+            cLay->setContentsMargins(8, 5, 8, 5);
             cLay->setSpacing(4);
 
             auto* kl = new QLabel(quantItems[idx].first, cell);
@@ -1294,9 +1388,10 @@ void ColumnProfileDrawer::rebuildUi() {
             kl->setStyleSheet(QStringLiteral("color: %1; border: none;").arg(p.text_muted.name()));
 
             auto* vl = new QLabel(quantItems[idx].second, cell);
-            vl->setFont(tm.monoFont(13.0, false));
+            vl->setFont(tm.monoFont(12.5, false));
             vl->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-            vl->setStyleSheet(QStringLiteral("color: %1; border: none;").arg(p.text_primary.name()));
+            vl->setStyleSheet(
+                QStringLiteral("color: %1; border: none;").arg(p.text_primary.name()));
             vl->setTextInteractionFlags(Qt::TextSelectableByMouse);
 
             cLay->addWidget(kl);
@@ -1309,8 +1404,77 @@ void ColumnProfileDrawer::rebuildUi() {
         content_layout_->addWidget(quantFrame);
     }
 
-    // 7. Clickable Top-K Horizontal Graphite Proportion Bars
-    if (!profile_.top_values.empty()) {
+    // 6. Smart Top-K Section: 100% Unique Continuous Numeric -> Top-3 Extremes; otherwise Top-K Bars
+    const bool isUniqueContinuousNumeric =
+        is_numeric_category(profile_.category) && profile_.non_null_count >= 10 &&
+        profile_.distinct_count >= profile_.non_null_count;
+
+    if (isUniqueContinuousNumeric) {
+        auto* extHeader = new QHBoxLayout();
+        extHeader->setContentsMargins(0, 2, 0, 0);
+        extHeader->addWidget(makeSectionTitle(QStringLiteral("唯一连续列 · 极值速览")));
+        extHeader->addStretch(1);
+        content_layout_->addLayout(extHeader);
+
+        // Extract Top-3 Highest & Top-3 Lowest from numeric top_values when available, else quantile anchors
+        std::vector<std::pair<double, std::string>> numericSamples;
+        for (const auto& tv : profile_.top_values) {
+            if (tv.is_null) continue;
+            if (auto v = parse_double_ascii(tv.value_text, true)) {
+                numericSamples.emplace_back(*v, tv.value_text);
+            }
+        }
+        std::sort(numericSamples.begin(), numericSamples.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        const QString colName = current_column_;
+        if (numericSamples.size() >= 6) {
+            auto fmtExtreme = [&](double v) {
+                return (qFmt.scale == QuantScale::RawFixed2) ? qFmt.format(v) : fmtStatNum(v);
+            };
+            // Top-3 Highest
+            for (int k = 0; k < 3; ++k) {
+                const auto& item = numericSamples[numericSamples.size() - 1 - static_cast<size_t>(k)];
+                const QString rawVal = utf8ToQString(item.second);
+                auto* row = new ExtremeValueRow(
+                    QStringLiteral("最高 #%1").arg(k + 1), fmtExtreme(item.first), true,
+                    [this, colName, rawVal]() {
+                        emit quickFilterRequested(colName, FilterOp::Eq, {rawVal});
+                    },
+                    content_widget_);
+                content_layout_->addWidget(row);
+            }
+            // Top-3 Lowest
+            for (int k = 0; k < 3; ++k) {
+                const auto& item = numericSamples[static_cast<size_t>(k)];
+                const QString rawVal = utf8ToQString(item.second);
+                auto* row = new ExtremeValueRow(
+                    QStringLiteral("最低 #%1").arg(k + 1), fmtExtreme(item.first), false,
+                    [this, colName, rawVal]() {
+                        emit quickFilterRequested(colName, FilterOp::Eq, {rawVal});
+                    },
+                    content_widget_);
+                content_layout_->addWidget(row);
+            }
+        } else {
+            auto addRangeRow = [&](const QString& badge, std::optional<double> v, FilterOp op,
+                                   bool isHigh) {
+                if (!v.has_value()) return;
+                const QString numArg = QString::number(*v, 'g', 12);
+                auto* row = new ExtremeValueRow(
+                    badge, fmtStatNum(*v), isHigh,
+                    [this, colName, op, numArg]() {
+                        emit quickFilterRequested(colName, op, {numArg});
+                    },
+                    content_widget_);
+                content_layout_->addWidget(row);
+            };
+            addRangeRow(QStringLiteral("最大值"), maxNum, FilterOp::Eq, true);
+            addRangeRow(QStringLiteral("高尾 ≥P95"), profile_.p95, FilterOp::Gte, true);
+            addRangeRow(QStringLiteral("低尾 ≤P05"), profile_.p05, FilterOp::Lte, false);
+            addRangeRow(QStringLiteral("最小值"), minNum, FilterOp::Eq, false);
+        }
+    } else if (!profile_.top_values.empty()) {
         auto* topHeader = new QHBoxLayout();
         topHeader->setContentsMargins(0, 2, 0, 0);
         topHeader->addWidget(
@@ -1331,7 +1495,7 @@ void ColumnProfileDrawer::rebuildUi() {
                         emit quickFilterRequested(colName, FilterOp::IsNull, {});
                     } else {
                         emit quickFilterRequested(colName, FilterOp::Eq,
-                                                  {QString::fromStdString(entry.value_text)});
+                                                  {utf8ToQString(entry.value_text)});
                     }
                 },
                 [this, colName, entry]() {
@@ -1339,7 +1503,7 @@ void ColumnProfileDrawer::rebuildUi() {
                         emit quickFilterRequested(colName, FilterOp::IsNotNull, {});
                     } else {
                         emit quickFilterRequested(colName, FilterOp::Neq,
-                                                  {QString::fromStdString(entry.value_text)});
+                                                  {utf8ToQString(entry.value_text)});
                     }
                 },
                 content_widget_);
@@ -1351,20 +1515,25 @@ void ColumnProfileDrawer::rebuildUi() {
 }
 
 // ============================================================================
-// 本地轻量列画像计算（供静态结果集离线预览）
+// 本地轻量列画像计算（供静态结果集离线预览 — 12 柱平整分布 + 全局 min_num/max_num）
 // ============================================================================
 
 ColumnBriefProfile ColumnProfileDrawer::computeLocalBriefProfile(
     const ColumnSchema& schema,
     const std::vector<std::vector<CellValue>>& rows,
     int colIdx) {
-    ColumnFullProfile full = computeLocalFullProfileWithBins(schema, rows, colIdx, 8, 16);
+    ColumnFullProfile full = computeLocalFullProfileWithBins(schema, rows, colIdx, 8, 12);
     ColumnBriefProfile brief;
     brief.column_name = full.column_name;
     brief.category = full.category;
     brief.total_count = full.total_count;
     brief.null_count = full.null_count;
     brief.distinct_count = full.distinct_count;
+
+    if (is_numeric_category(schema.category) && !schema.is_code_like) {
+        brief.min_num = parse_double_ascii(full.min_text, true);
+        brief.max_num = parse_double_ascii(full.max_text, true);
+    }
 
     if (!full.histogram.empty()) {
         brief.bins = std::move(full.histogram);

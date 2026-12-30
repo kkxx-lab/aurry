@@ -76,30 +76,20 @@ struct TempFileGuard {
     return oss.str();
 }
 
-[[nodiscard]] int64_t count_non_empty_lines(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return 0;
-    std::vector<char> buf(65536);
-    int64_t lines = 0;
-    bool line_has_non_ws = false;
-    while (in) {
-        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-        const auto got = static_cast<size_t>(in.gcount());
-        if (got == 0) break;
-        for (size_t i = 0; i < got; ++i) {
-            char c = buf[i];
-            if (c == '\n') {
-                if (line_has_non_ws) {
-                    ++lines;
-                    line_has_non_ws = false;
-                }
-            } else if (c != '\r' && c != ' ' && c != '\t') {
-                line_has_non_ws = true;
-            }
+[[nodiscard]] Result<int64_t> execute_copy_and_get_count(IQueryEngine* engine,
+                                                         std::string_view copy_sql) {
+    AURRY_TRY(res, engine->execute_sync(copy_sql, 1));
+    if (!res.rows.empty() && !res.rows[0].empty() && !res.rows[0][0].is_null) {
+        if (res.rows[0][0].numeric_hint.has_value()) {
+            return static_cast<int64_t>(*res.rows[0][0].numeric_hint);
+        }
+        try {
+            return std::stoll(res.rows[0][0].text);
+        } catch (...) {
+            return int64_t{0};
         }
     }
-    if (line_has_non_ws) ++lines;
-    return lines;
+    return int64_t{0};
 }
 
 } // namespace
@@ -130,6 +120,20 @@ Result<ExportResult> ExportService::export_csv_with_encoding(
         return Error::make(ErrorCode::Cancelled, "用户已取消导出");
     }
 
+    // 零拷贝快速路径：纯 UTF-8（无 BOM）直接通过 DuckDB COPY 落盘到目标路径，免除临时文件与二次读写
+    if (encoding == FileEncoding::Utf8) {
+        std::string copy_sql = "COPY (" + clean_sql + ") TO " + quote_literal(output_path) +
+                               " (FORMAT CSV, HEADER " + (include_header ? "true" : "false") + ")";
+        AURRY_TRY(rows_exported, execute_copy_and_get_count(engine_, copy_sql));
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                .count();
+        if (on_progress) {
+            on_progress(1.0, "CSV 导出完成");
+        }
+        return ExportResult{std::string(output_path), rows_exported, elapsed_ms};
+    }
+
     // 使用 DuckDB COPY 单次高速导出 UTF-8 中间 CSV，再流式添加 BOM 或 iconv 转码为 GB18030/GBK
     const auto tmp_dir = resolve_temp_dir(engine_);
     TempFileGuard tmp_guard{tmp_dir / (generate_id("aurry_exp_csv") + ".csv")};
@@ -137,7 +141,7 @@ Result<ExportResult> ExportService::export_csv_with_encoding(
     std::string copy_sql = "COPY (" + clean_sql + ") TO " +
                            quote_literal(tmp_guard.path.string()) +
                            " (FORMAT CSV, HEADER " + (include_header ? "true" : "false") + ")";
-    AURRY_TRY_VOID(engine_->execute_ddl(copy_sql));
+    AURRY_TRY(copied_rows, execute_copy_and_get_count(engine_, copy_sql));
 
     if (on_progress && !on_progress(0.5, "正在流式写入目标编码 CSV 文件...")) {
         return Error::make(ErrorCode::Cancelled, "用户已取消导出");
@@ -154,18 +158,14 @@ Result<ExportResult> ExportService::export_csv_with_encoding(
     AURRY_TRY(total_records, EncodingDetector::transcode_utf8_file_to_encoding(
                                  tmp_guard.path.string(), output_path, encoding, prepend_bom,
                                  sub_cb));
-
-    int64_t data_rows = total_records;
-    if (include_header && data_rows > 0) {
-        --data_rows;
-    }
+    (void)total_records;
 
     const double elapsed_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (on_progress) {
         on_progress(1.0, "CSV 导出完成");
     }
-    return ExportResult{std::string(output_path), data_rows, elapsed_ms};
+    return ExportResult{std::string(output_path), copied_rows, elapsed_ms};
 }
 
 Result<ExportResult> ExportService::export_data(const ExportRequest& req,
@@ -204,55 +204,51 @@ Result<ExportResult> ExportService::export_data(const ExportRequest& req,
                                             req.include_header, on_progress);
 
         case ExportFormat::Xlsx: {
-            constexpr int64_t kPageSize = 5000;
             constexpr int64_t kExcelMaxDataRowsPerSheet = 1048575; // 1,048,576 - 1 表头行
 
+            if (on_progress && !on_progress(0.02, "正在启动单遍流式导出 Excel 工作表...")) {
+                return Error::make(ErrorCode::Cancelled, "用户已取消 Excel 导出");
+            }
+
+            // 通过 IQueryEngine::stream_query 单遍 O(N) 游标消费 DuckDB DataChunk，
+            // 彻底根治旧版 OFFSET 分页循环反复重扫上游流水线的 O(N^2) 退化！
             XlsxWriter writer(req.output_path);
-            int64_t offset = 0;
-            int64_t total_expected = -1;
             int64_t rows_in_cur_sheet = 0;
+            int64_t total_streamed = 0;
             int32_t sheet_part = 1;
             std::vector<ColumnSchema> schema;
             const std::string base_sheet =
                 req.sheet_name.empty() ? std::string("数据结果") : req.sheet_name;
 
-            while (true) {
-                if (on_progress) {
-                    double p = (total_expected > 0)
-                                   ? std::min(0.98, static_cast<double>(offset) /
-                                                        static_cast<double>(total_expected))
-                                   : -1.0;
-                    if (!on_progress(p, "正在分页读取并写入 Excel 工作表...")) {
-                        writer.abort();
+            auto stream_res = engine_->stream_query(
+                clean_sql,
+                [&](const std::vector<ColumnSchema>& cols) -> Result<void> {
+                    schema = cols;
+                    return writer.begin_sheet(base_sheet, schema, req.include_header);
+                },
+                [&](const std::vector<std::vector<CellValue>>& rows) -> Result<void> {
+                    for (const auto& row : rows) {
+                        if (rows_in_cur_sheet >= kExcelMaxDataRowsPerSheet) {
+                            AURRY_TRY_VOID(writer.end_sheet());
+                            ++sheet_part;
+                            rows_in_cur_sheet = 0;
+                            AURRY_TRY_VOID(writer.begin_sheet(
+                                base_sheet + "_" + std::to_string(sheet_part), schema,
+                                req.include_header));
+                        }
+                        AURRY_TRY_VOID(writer.write_row(row));
+                        ++rows_in_cur_sheet;
+                        ++total_streamed;
+                    }
+                    if (on_progress && !on_progress(-1.0, "正在单遍流式写入 Excel 工作表...")) {
                         return Error::make(ErrorCode::Cancelled, "用户已取消 Excel 导出");
                     }
-                }
+                    return Result<void>::ok();
+                });
 
-                AURRY_TRY(page, engine_->fetch_page_sync(clean_sql, offset, kPageSize, offset == 0));
-
-                if (offset == 0) {
-                    schema = page.columns;
-                    total_expected = page.total_rows;
-                    AURRY_TRY_VOID(writer.begin_sheet(base_sheet, schema, req.include_header));
-                }
-
-                for (const auto& row : page.rows) {
-                    if (rows_in_cur_sheet >= kExcelMaxDataRowsPerSheet) {
-                        AURRY_TRY_VOID(writer.end_sheet());
-                        ++sheet_part;
-                        rows_in_cur_sheet = 0;
-                        AURRY_TRY_VOID(writer.begin_sheet(
-                            base_sheet + "_" + std::to_string(sheet_part), schema,
-                            req.include_header));
-                    }
-                    AURRY_TRY_VOID(writer.write_row(row));
-                    ++rows_in_cur_sheet;
-                }
-
-                offset += static_cast<int64_t>(page.rows.size());
-                if (static_cast<int64_t>(page.rows.size()) < kPageSize) {
-                    break;
-                }
+            if (!stream_res.has_value()) {
+                writer.abort();
+                return stream_res.error();
             }
 
             AURRY_TRY(rows_written, writer.finish());
@@ -269,16 +265,11 @@ Result<ExportResult> ExportService::export_data(const ExportRequest& req,
             if (on_progress && !on_progress(0.1, "正在以 ZSTD 压缩导出 Parquet 文件...")) {
                 return Error::make(ErrorCode::Cancelled, "用户已取消 Parquet 导出");
             }
+            // DuckDB 2.0 COPY 直接返回精确导出行数 [Count]，免除额外 read_parquet 扫描
             std::string copy_sql = "COPY (" + clean_sql + ") TO " +
                                    quote_literal(req.output_path) +
                                    " (FORMAT PARQUET, COMPRESSION ZSTD)";
-            AURRY_TRY_VOID(engine_->execute_ddl(copy_sql));
-
-            // O(1) 读取 Parquet 页脚元数据获取精确导出行数
-            int64_t rows = 0;
-            auto cnt_res = engine_->count_rows(
-                "SELECT * FROM read_parquet(" + quote_literal(req.output_path) + ")");
-            if (cnt_res) rows = *cnt_res;
+            AURRY_TRY(rows, execute_copy_and_get_count(engine_, copy_sql));
 
             const double elapsed_ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
@@ -293,13 +284,10 @@ Result<ExportResult> ExportService::export_data(const ExportRequest& req,
             if (on_progress && !on_progress(0.1, "正在导出 JSON 文件...")) {
                 return Error::make(ErrorCode::Cancelled, "用户已取消 JSON 导出");
             }
+            // DuckDB 2.0 COPY 直接返回精确行数 [Count]，彻底免除导出后二次全表 count_rows 扫描
             std::string copy_sql = "COPY (" + clean_sql + ") TO " +
                                    quote_literal(req.output_path) + " (FORMAT JSON, ARRAY true)";
-            AURRY_TRY_VOID(engine_->execute_ddl(copy_sql));
-
-            int64_t rows = 0;
-            auto cnt_res = engine_->count_rows(clean_sql);
-            if (cnt_res) rows = *cnt_res;
+            AURRY_TRY(rows, execute_copy_and_get_count(engine_, copy_sql));
 
             const double elapsed_ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
@@ -314,11 +302,11 @@ Result<ExportResult> ExportService::export_data(const ExportRequest& req,
             if (on_progress && !on_progress(0.1, "正在导出 NDJSON 文件...")) {
                 return Error::make(ErrorCode::Cancelled, "用户已取消 NDJSON 导出");
             }
+            // DuckDB 2.0 COPY 直接返回精确行数 [Count]，免除导出后重读磁盘逐行计数
             std::string copy_sql = "COPY (" + clean_sql + ") TO " +
                                    quote_literal(req.output_path) + " (FORMAT JSON)";
-            AURRY_TRY_VOID(engine_->execute_ddl(copy_sql));
+            AURRY_TRY(rows, execute_copy_and_get_count(engine_, copy_sql));
 
-            int64_t rows = count_non_empty_lines(std::filesystem::path(req.output_path));
             const double elapsed_ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
                     .count();

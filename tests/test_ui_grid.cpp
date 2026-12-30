@@ -272,6 +272,8 @@ public:
         pAmt.total_count = kVirtualRows;
         pAmt.null_count = 769230;
         pAmt.distinct_count = 2481920;
+        pAmt.min_num = 1250.50;
+        pAmt.max_num = 251249.80;
         const int64_t bell[16] = {120, 260, 490, 820, 1250, 1680, 1950, 1890,
                                   1510, 1140, 820, 560, 390, 250, 170, 95};
         for (int i = 0; i < 16; ++i) {
@@ -286,6 +288,8 @@ public:
         pQty.total_count = kVirtualRows;
         pQty.null_count = 0;
         pQty.distinct_count = 48;
+        pQty.min_num = 1.0;
+        pQty.max_num = 48.0;
         const int64_t skew[16] = {1900, 1650, 1420, 1180, 980, 820, 690, 580,
                                   480, 410, 340, 290, 240, 200, 170, 140};
         for (int i = 0; i < 16; ++i) {
@@ -693,61 +697,63 @@ int main(int argc, char* argv[]) {
     AURRY_EXPECT_TRUE(theme.isCraftStyleInstalled());
     AURRY_EXPECT_TRUE(theme.mode() == ThemeMode::Light);
 
-    // Verify Light ("Museum Rag & Prussian-Sumi") exact v4 tokens
+    // Verify Light ("Alabaster-Zinc & Obsidian Ink + Cobalt-Iris") exact v5 Direction 2A tokens
     {
         const auto& p = theme.palette();
-        AURRY_EXPECT_EQ(p.bg_canvas.name().toUpper().toStdString(), std::string("#F1F0EC"));
-        AURRY_EXPECT_EQ(p.bg_chrome.name().toUpper().toStdString(), std::string("#F1F0EC"));
-        AURRY_EXPECT_EQ(p.bg_recessed.name().toUpper().toStdString(), std::string("#E6E4DE"));
+        AURRY_EXPECT_EQ(p.bg_canvas.name().toUpper().toStdString(), std::string("#F4F5F7"));
+        AURRY_EXPECT_EQ(p.bg_chrome.name().toUpper().toStdString(), std::string("#F4F5F7"));
+        AURRY_EXPECT_EQ(p.bg_recessed.name().toUpper().toStdString(), std::string("#ECEEF2"));
         AURRY_EXPECT_EQ(p.bg_surface.name().toUpper().toStdString(), std::string("#FFFFFF"));
-        AURRY_EXPECT_EQ(p.bg_subtle.name().toUpper().toStdString(), std::string("#F8F7F4"));
+        AURRY_EXPECT_EQ(p.bg_subtle.name().toUpper().toStdString(), std::string("#F8F9FB"));
         AURRY_EXPECT_EQ(p.bg_elevated.name().toUpper().toStdString(), std::string("#FFFFFF"));
-        AURRY_EXPECT_EQ(p.bg_popover.name().toUpper().toStdString(), std::string("#FCFBF9"));
-        AURRY_EXPECT_EQ(p.bg_hover.name().toUpper().toStdString(), std::string("#EAE8E2"));
-        AURRY_EXPECT_EQ(p.bg_pressed.name().toUpper().toStdString(), std::string("#E0DDD5"));
-        AURRY_EXPECT_EQ(p.bg_selection.name().toUpper().toStdString(), std::string("#EBF1F8"));
-        AURRY_EXPECT_EQ(p.border_hairline.name().toUpper().toStdString(), std::string("#E2E0DA"));
-        AURRY_EXPECT_EQ(p.border_control.name().toUpper().toStdString(), std::string("#CCC9C0"));
-        AURRY_EXPECT_EQ(p.border_strong.name().toUpper().toStdString(), std::string("#9E9A90"));
-        AURRY_EXPECT_EQ(p.grid_line.name().toUpper().toStdString(), std::string("#EFEDE8"));
-        AURRY_EXPECT_EQ(p.text_primary.name().toUpper().toStdString(), std::string("#181715"));
-        AURRY_EXPECT_EQ(p.text_secondary.name().toUpper().toStdString(), std::string("#4E4B45"));
-        AURRY_EXPECT_EQ(p.text_muted.name().toUpper().toStdString(), std::string("#6B6760"));
-        AURRY_EXPECT_EQ(p.text_faint.name().toUpper().toStdString(), std::string("#9C9890"));
-        AURRY_EXPECT_EQ(p.accent.name().toUpper().toStdString(), std::string("#1D4E89"));
-        AURRY_EXPECT_EQ(p.accent_hover.name().toUpper().toStdString(), std::string("#163D6B"));
-        AURRY_EXPECT_EQ(p.accent_subtle.name().toUpper().toStdString(), std::string("#EDF2F8"));
-        AURRY_EXPECT_EQ(p.primary_bg.name().toUpper().toStdString(), std::string("#1D4E89"));
-        AURRY_EXPECT_EQ(p.primary_hover.name().toUpper().toStdString(), std::string("#163D6B"));
-        AURRY_EXPECT_EQ(p.primary_top.name().toUpper().toStdString(), std::string("#225899"));
-        AURRY_EXPECT_EQ(p.primary_bottom.name().toUpper().toStdString(), std::string("#19457A"));
-        AURRY_EXPECT_EQ(p.primary_border.name().toUpper().toStdString(), std::string("#153B68"));
+        AURRY_EXPECT_EQ(p.bg_popover.name().toUpper().toStdString(), std::string("#FFFFFF"));
+        AURRY_EXPECT_EQ(p.bg_hover.name().toUpper().toStdString(), std::string("#EFEFF3"));
+        AURRY_EXPECT_EQ(p.bg_pressed.name().toUpper().toStdString(), std::string("#E3E5EB"));
+        AURRY_EXPECT_EQ(p.bg_selection.name().toUpper().toStdString(), std::string("#EAEFF8"));
+        AURRY_EXPECT_EQ(p.border_hairline.name().toUpper().toStdString(), std::string("#E5E7EB"));
+        AURRY_EXPECT_EQ(p.border_control.name().toUpper().toStdString(), std::string("#D5D8DF"));
+        AURRY_EXPECT_EQ(p.border_strong.name().toUpper().toStdString(), std::string("#C5C9D3"));
+        AURRY_EXPECT_EQ(p.grid_line.name().toUpper().toStdString(), std::string("#F0F2F5"));
+        AURRY_EXPECT_EQ(p.text_primary.name().toUpper().toStdString(), std::string("#111318"));
+        AURRY_EXPECT_EQ(p.text_secondary.name().toUpper().toStdString(), std::string("#4B505A"));
+        AURRY_EXPECT_EQ(p.text_muted.name().toUpper().toStdString(), std::string("#6A6D73"));
+        AURRY_EXPECT_EQ(p.text_faint.name().toUpper().toStdString(), std::string("#9BA0A8"));
+        AURRY_EXPECT_EQ(p.accent.name().toUpper().toStdString(), std::string("#2E60DA"));
+        AURRY_EXPECT_EQ(p.accent_hover.name().toUpper().toStdString(), std::string("#1F4EC4"));
+        AURRY_EXPECT_EQ(p.accent_subtle.name().toUpper().toStdString(), std::string("#EEF3FD"));
+        AURRY_EXPECT_EQ(p.primary_bg.name().toUpper().toStdString(), std::string("#13161B"));
+        AURRY_EXPECT_EQ(p.primary_hover.name().toUpper().toStdString(), std::string("#232730"));
+        AURRY_EXPECT_EQ(p.primary_top.name().toUpper().toStdString(), std::string("#1A1E25"));
+        AURRY_EXPECT_EQ(p.primary_bottom.name().toUpper().toStdString(), std::string("#0F1217"));
+        AURRY_EXPECT_EQ(p.primary_border.name().toUpper().toStdString(), std::string("#0B0D12"));
         AURRY_EXPECT_EQ(p.primary_fg.name().toUpper().toStdString(), std::string("#FFFFFF"));
         AURRY_EXPECT_EQ(p.primary_shadow.alpha(), 0);
         AURRY_EXPECT_EQ(p.control_top.name().toUpper().toStdString(), std::string("#FFFFFF"));
-        AURRY_EXPECT_EQ(p.control_bottom.name().toUpper().toStdString(), std::string("#FAF9F6"));
+        AURRY_EXPECT_EQ(p.control_bottom.name().toUpper().toStdString(), std::string("#FAFBFD"));
         AURRY_EXPECT_EQ(p.ambient_glow.alpha(), 0);
-        AURRY_EXPECT_EQ(p.shadow_color.name().toUpper().toStdString(), std::string("#181715"));
-        AURRY_EXPECT_EQ(p.semantic_added.name().toUpper().toStdString(), std::string("#1F6F54"));
-        AURRY_EXPECT_EQ(p.semantic_added_bg.name().toUpper().toStdString(), std::string("#EEF6F2"));
-        AURRY_EXPECT_EQ(p.semantic_changed.name().toUpper().toStdString(), std::string("#9A5B13"));
-        AURRY_EXPECT_EQ(p.semantic_changed_bg.name().toUpper().toStdString(), std::string("#FBF5EC"));
-        AURRY_EXPECT_EQ(p.semantic_removed.name().toUpper().toStdString(), std::string("#B83B2A"));
-        AURRY_EXPECT_EQ(p.semantic_removed_bg.name().toUpper().toStdString(), std::string("#FBF0EE"));
-        AURRY_EXPECT_EQ(p.sparkline_bar.name().toUpper().toStdString(), std::string("#636A73"));
-        AURRY_EXPECT_EQ(p.sparkline_bar_hover.name().toUpper().toStdString(), std::string("#1D4E89"));
-        AURRY_EXPECT_EQ(p.null_bar.name().toUpper().toStdString(), std::string("#B87A2A"));
-        AURRY_EXPECT_EQ(p.chart_ramp[0].name().toUpper().toStdString(), std::string("#1D4E89"));
-        AURRY_EXPECT_EQ(p.chart_ramp[1].name().toUpper().toStdString(), std::string("#4E749E"));
-        AURRY_EXPECT_EQ(p.chart_ramp[2].name().toUpper().toStdString(), std::string("#7C96B4"));
-        AURRY_EXPECT_EQ(p.chart_ramp[3].name().toUpper().toStdString(), std::string("#A8B0BA"));
-        AURRY_EXPECT_EQ(p.chart_ramp[4].name().toUpper().toStdString(), std::string("#C5C9CE"));
-        AURRY_EXPECT_EQ(p.chart_series[0].name().toUpper().toStdString(), std::string("#1D4E89"));
-        AURRY_EXPECT_EQ(p.chart_series[1].name().toUpper().toStdString(), std::string("#B83B2A"));
-        AURRY_EXPECT_EQ(p.chart_series[2].name().toUpper().toStdString(), std::string("#2B7A62"));
-        AURRY_EXPECT_EQ(p.chart_series[3].name().toUpper().toStdString(), std::string("#B57614"));
-        AURRY_EXPECT_EQ(p.chart_series[4].name().toUpper().toStdString(), std::string("#6B5B8A"));
-        AURRY_EXPECT_EQ(p.chart_series[5].name().toUpper().toStdString(), std::string("#6E6A63"));
+        AURRY_EXPECT_EQ(p.shadow_color.name().toUpper().toStdString(), std::string("#0F1216"));
+        AURRY_EXPECT_EQ(p.semantic_added.name().toUpper().toStdString(), std::string("#12805C"));
+        AURRY_EXPECT_EQ(p.semantic_added_bg.name().toUpper().toStdString(), std::string("#EDF8F3"));
+        AURRY_EXPECT_EQ(p.semantic_changed.name().toUpper().toStdString(), std::string("#A85E08"));
+        AURRY_EXPECT_EQ(p.semantic_changed_bg.name().toUpper().toStdString(), std::string("#FDF6EC"));
+        AURRY_EXPECT_EQ(p.semantic_removed.name().toUpper().toStdString(), std::string("#C43342"));
+        AURRY_EXPECT_EQ(p.semantic_removed_bg.name().toUpper().toStdString(), std::string("#FDF0F2"));
+        AURRY_EXPECT_EQ(p.sparkline_bar.name().toUpper().toStdString(), std::string("#848A96"));
+        AURRY_EXPECT_EQ(p.sparkline_bar_hover.name().toUpper().toStdString(), std::string("#2E60DA"));
+        AURRY_EXPECT_EQ(p.null_bar.name().toUpper().toStdString(), std::string("#C97C24"));
+        AURRY_EXPECT_EQ(p.data_bar_neutral.name().toUpper().toStdString(), std::string("#D5D9E2"));
+        AURRY_EXPECT_EQ(p.sql_function.name().toUpper().toStdString(), std::string("#6755A5"));
+        AURRY_EXPECT_EQ(p.chart_ramp[0].name().toUpper().toStdString(), std::string("#2E60DA"));
+        AURRY_EXPECT_EQ(p.chart_ramp[1].name().toUpper().toStdString(), std::string("#5F86D0"));
+        AURRY_EXPECT_EQ(p.chart_ramp[2].name().toUpper().toStdString(), std::string("#8CA6D0"));
+        AURRY_EXPECT_EQ(p.chart_ramp[3].name().toUpper().toStdString(), std::string("#B6BBC2"));
+        AURRY_EXPECT_EQ(p.chart_ramp[4].name().toUpper().toStdString(), std::string("#D5D9E2"));
+        AURRY_EXPECT_EQ(p.chart_series[0].name().toUpper().toStdString(), std::string("#2E60DA"));
+        AURRY_EXPECT_EQ(p.chart_series[1].name().toUpper().toStdString(), std::string("#228676"));
+        AURRY_EXPECT_EQ(p.chart_series[2].name().toUpper().toStdString(), std::string("#CC7219"));
+        AURRY_EXPECT_EQ(p.chart_series[3].name().toUpper().toStdString(), std::string("#C43D4D"));
+        AURRY_EXPECT_EQ(p.chart_series[4].name().toUpper().toStdString(), std::string("#8459BB"));
+        AURRY_EXPECT_EQ(p.chart_series[5].name().toUpper().toStdString(), std::string("#767B82"));
     }
 
     // Verify all existing + v3 + 5 new v4 vector icons render crisp 2x HiDPI
@@ -780,61 +786,63 @@ int main(int argc, char* argv[]) {
     AURRY_EXPECT_TRUE(theme.mode() == ThemeMode::Dark);
     AURRY_EXPECT_EQ(themeSpy.count(), 1);
 
-    // Verify Dark ("Leica Basalt & Silver Print") exact v4 tokens
+    // Verify Dark ("Obsidian Ink & Ceramic Chalk + Luminous Cobalt") exact v5 Direction 2A tokens
     {
         const auto& p = theme.palette();
-        AURRY_EXPECT_EQ(p.bg_canvas.name().toUpper().toStdString(), std::string("#141413"));
-        AURRY_EXPECT_EQ(p.bg_chrome.name().toUpper().toStdString(), std::string("#141413"));
-        AURRY_EXPECT_EQ(p.bg_recessed.name().toUpper().toStdString(), std::string("#1C1C1A"));
-        AURRY_EXPECT_EQ(p.bg_surface.name().toUpper().toStdString(), std::string("#1B1B19"));
-        AURRY_EXPECT_EQ(p.bg_subtle.name().toUpper().toStdString(), std::string("#21211E"));
-        AURRY_EXPECT_EQ(p.bg_elevated.name().toUpper().toStdString(), std::string("#282825"));
-        AURRY_EXPECT_EQ(p.bg_popover.name().toUpper().toStdString(), std::string("#222220"));
-        AURRY_EXPECT_EQ(p.bg_hover.name().toUpper().toStdString(), std::string("#2B2B28"));
-        AURRY_EXPECT_EQ(p.bg_pressed.name().toUpper().toStdString(), std::string("#33332F"));
-        AURRY_EXPECT_EQ(p.bg_selection.name().toUpper().toStdString(), std::string("#1F2D3D"));
-        AURRY_EXPECT_EQ(p.border_hairline.name().toUpper().toStdString(), std::string("#2A2A27"));
-        AURRY_EXPECT_EQ(p.border_control.name().toUpper().toStdString(), std::string("#3A3A36"));
-        AURRY_EXPECT_EQ(p.border_strong.name().toUpper().toStdString(), std::string("#52514C"));
-        AURRY_EXPECT_EQ(p.grid_line.name().toUpper().toStdString(), std::string("#242421"));
-        AURRY_EXPECT_EQ(p.text_primary.name().toUpper().toStdString(), std::string("#ECEAE4"));
-        AURRY_EXPECT_EQ(p.text_secondary.name().toUpper().toStdString(), std::string("#A6A29A"));
-        AURRY_EXPECT_EQ(p.text_muted.name().toUpper().toStdString(), std::string("#827E77"));
-        AURRY_EXPECT_EQ(p.text_faint.name().toUpper().toStdString(), std::string("#575550"));
-        AURRY_EXPECT_EQ(p.accent.name().toUpper().toStdString(), std::string("#6C9CD2"));
-        AURRY_EXPECT_EQ(p.accent_hover.name().toUpper().toStdString(), std::string("#84B0E0"));
-        AURRY_EXPECT_EQ(p.accent_subtle.name().toUpper().toStdString(), std::string("#1E2C3C"));
-        AURRY_EXPECT_EQ(p.primary_bg.name().toUpper().toStdString(), std::string("#2D629E"));
-        AURRY_EXPECT_EQ(p.primary_hover.name().toUpper().toStdString(), std::string("#3772B5"));
-        AURRY_EXPECT_EQ(p.primary_top.name().toUpper().toStdString(), std::string("#346CAD"));
-        AURRY_EXPECT_EQ(p.primary_bottom.name().toUpper().toStdString(), std::string("#27578E"));
-        AURRY_EXPECT_EQ(p.primary_border.name().toUpper().toStdString(), std::string("#4A82C0"));
-        AURRY_EXPECT_EQ(p.primary_fg.name().toUpper().toStdString(), std::string("#F5F4F0"));
+        AURRY_EXPECT_EQ(p.bg_canvas.name().toUpper().toStdString(), std::string("#0D0E10"));
+        AURRY_EXPECT_EQ(p.bg_chrome.name().toUpper().toStdString(), std::string("#0D0E10"));
+        AURRY_EXPECT_EQ(p.bg_recessed.name().toUpper().toStdString(), std::string("#0F1013"));
+        AURRY_EXPECT_EQ(p.bg_surface.name().toUpper().toStdString(), std::string("#151619"));
+        AURRY_EXPECT_EQ(p.bg_subtle.name().toUpper().toStdString(), std::string("#1A1C20"));
+        AURRY_EXPECT_EQ(p.bg_elevated.name().toUpper().toStdString(), std::string("#212328"));
+        AURRY_EXPECT_EQ(p.bg_popover.name().toUpper().toStdString(), std::string("#1A1C21"));
+        AURRY_EXPECT_EQ(p.bg_hover.name().toUpper().toStdString(), std::string("#22252B"));
+        AURRY_EXPECT_EQ(p.bg_pressed.name().toUpper().toStdString(), std::string("#2A2E36"));
+        AURRY_EXPECT_EQ(p.bg_selection.name().toUpper().toStdString(), std::string("#1E2534"));
+        AURRY_EXPECT_EQ(p.border_hairline.name().toUpper().toStdString(), std::string("#262930"));
+        AURRY_EXPECT_EQ(p.border_control.name().toUpper().toStdString(), std::string("#31353E"));
+        AURRY_EXPECT_EQ(p.border_strong.name().toUpper().toStdString(), std::string("#3D424D"));
+        AURRY_EXPECT_EQ(p.grid_line.name().toUpper().toStdString(), std::string("#1D1F25"));
+        AURRY_EXPECT_EQ(p.text_primary.name().toUpper().toStdString(), std::string("#F0F2F5"));
+        AURRY_EXPECT_EQ(p.text_secondary.name().toUpper().toStdString(), std::string("#A6ACB8"));
+        AURRY_EXPECT_EQ(p.text_muted.name().toUpper().toStdString(), std::string("#7D8390"));
+        AURRY_EXPECT_EQ(p.text_faint.name().toUpper().toStdString(), std::string("#525763"));
+        AURRY_EXPECT_EQ(p.accent.name().toUpper().toStdString(), std::string("#729EFD"));
+        AURRY_EXPECT_EQ(p.accent_hover.name().toUpper().toStdString(), std::string("#8FB3FB"));
+        AURRY_EXPECT_EQ(p.accent_subtle.name().toUpper().toStdString(), std::string("#1B2438"));
+        AURRY_EXPECT_EQ(p.primary_bg.name().toUpper().toStdString(), std::string("#EBEDEF"));
+        AURRY_EXPECT_EQ(p.primary_hover.name().toUpper().toStdString(), std::string("#FFFFFF"));
+        AURRY_EXPECT_EQ(p.primary_top.name().toUpper().toStdString(), std::string("#F4F5F7"));
+        AURRY_EXPECT_EQ(p.primary_bottom.name().toUpper().toStdString(), std::string("#E3E5E9"));
+        AURRY_EXPECT_EQ(p.primary_border.name().toUpper().toStdString(), std::string("#F7F8FA"));
+        AURRY_EXPECT_EQ(p.primary_fg.name().toUpper().toStdString(), std::string("#0E1014"));
         AURRY_EXPECT_EQ(p.primary_shadow.alpha(), 0);
-        AURRY_EXPECT_EQ(p.control_top.name().toUpper().toStdString(), std::string("#252522"));
-        AURRY_EXPECT_EQ(p.control_bottom.name().toUpper().toStdString(), std::string("#20201D"));
+        AURRY_EXPECT_EQ(p.control_top.name().toUpper().toStdString(), std::string("#202227"));
+        AURRY_EXPECT_EQ(p.control_bottom.name().toUpper().toStdString(), std::string("#1B1D22"));
         AURRY_EXPECT_EQ(p.ambient_glow.alpha(), 0);
         AURRY_EXPECT_EQ(p.shadow_color.name().toUpper().toStdString(), std::string("#000000"));
-        AURRY_EXPECT_EQ(p.semantic_added.name().toUpper().toStdString(), std::string("#5EA88A"));
-        AURRY_EXPECT_EQ(p.semantic_added_bg.name().toUpper().toStdString(), std::string("#182922"));
-        AURRY_EXPECT_EQ(p.semantic_changed.name().toUpper().toStdString(), std::string("#D49B4B"));
-        AURRY_EXPECT_EQ(p.semantic_changed_bg.name().toUpper().toStdString(), std::string("#2B2316"));
-        AURRY_EXPECT_EQ(p.semantic_removed.name().toUpper().toStdString(), std::string("#D96B5C"));
-        AURRY_EXPECT_EQ(p.semantic_removed_bg.name().toUpper().toStdString(), std::string("#2D1B19"));
-        AURRY_EXPECT_EQ(p.sparkline_bar.name().toUpper().toStdString(), std::string("#807D75"));
-        AURRY_EXPECT_EQ(p.sparkline_bar_hover.name().toUpper().toStdString(), std::string("#6C9CD2"));
-        AURRY_EXPECT_EQ(p.null_bar.name().toUpper().toStdString(), std::string("#C89242"));
-        AURRY_EXPECT_EQ(p.chart_ramp[0].name().toUpper().toStdString(), std::string("#6C9CD2"));
-        AURRY_EXPECT_EQ(p.chart_ramp[1].name().toUpper().toStdString(), std::string("#557CA8"));
-        AURRY_EXPECT_EQ(p.chart_ramp[2].name().toUpper().toStdString(), std::string("#446080"));
-        AURRY_EXPECT_EQ(p.chart_ramp[3].name().toUpper().toStdString(), std::string("#4F4E4A"));
-        AURRY_EXPECT_EQ(p.chart_ramp[4].name().toUpper().toStdString(), std::string("#3C3B38"));
-        AURRY_EXPECT_EQ(p.chart_series[0].name().toUpper().toStdString(), std::string("#6C9CD2"));
-        AURRY_EXPECT_EQ(p.chart_series[1].name().toUpper().toStdString(), std::string("#D96B5C"));
-        AURRY_EXPECT_EQ(p.chart_series[2].name().toUpper().toStdString(), std::string("#5EA88A"));
-        AURRY_EXPECT_EQ(p.chart_series[3].name().toUpper().toStdString(), std::string("#D49B4B"));
-        AURRY_EXPECT_EQ(p.chart_series[4].name().toUpper().toStdString(), std::string("#9D8EC0"));
-        AURRY_EXPECT_EQ(p.chart_series[5].name().toUpper().toStdString(), std::string("#969188"));
+        AURRY_EXPECT_EQ(p.semantic_added.name().toUpper().toStdString(), std::string("#4FC894"));
+        AURRY_EXPECT_EQ(p.semantic_added_bg.name().toUpper().toStdString(), std::string("#13261E"));
+        AURRY_EXPECT_EQ(p.semantic_changed.name().toUpper().toStdString(), std::string("#EEAC53"));
+        AURRY_EXPECT_EQ(p.semantic_changed_bg.name().toUpper().toStdString(), std::string("#2B2012"));
+        AURRY_EXPECT_EQ(p.semantic_removed.name().toUpper().toStdString(), std::string("#F4767E"));
+        AURRY_EXPECT_EQ(p.semantic_removed_bg.name().toUpper().toStdString(), std::string("#301A1D"));
+        AURRY_EXPECT_EQ(p.sparkline_bar.name().toUpper().toStdString(), std::string("#636976"));
+        AURRY_EXPECT_EQ(p.sparkline_bar_hover.name().toUpper().toStdString(), std::string("#729EFD"));
+        AURRY_EXPECT_EQ(p.null_bar.name().toUpper().toStdString(), std::string("#E7A64C"));
+        AURRY_EXPECT_EQ(p.data_bar_neutral.name().toUpper().toStdString(), std::string("#323742"));
+        AURRY_EXPECT_EQ(p.sql_function.name().toUpper().toStdString(), std::string("#B2A4F1"));
+        AURRY_EXPECT_EQ(p.chart_ramp[0].name().toUpper().toStdString(), std::string("#729EFD"));
+        AURRY_EXPECT_EQ(p.chart_ramp[1].name().toUpper().toStdString(), std::string("#5E7DBD"));
+        AURRY_EXPECT_EQ(p.chart_ramp[2].name().toUpper().toStdString(), std::string("#4B628B"));
+        AURRY_EXPECT_EQ(p.chart_ramp[3].name().toUpper().toStdString(), std::string("#494C51"));
+        AURRY_EXPECT_EQ(p.chart_ramp[4].name().toUpper().toStdString(), std::string("#36383C"));
+        AURRY_EXPECT_EQ(p.chart_series[0].name().toUpper().toStdString(), std::string("#729EFD"));
+        AURRY_EXPECT_EQ(p.chart_series[1].name().toUpper().toStdString(), std::string("#4BC7AF"));
+        AURRY_EXPECT_EQ(p.chart_series[2].name().toUpper().toStdString(), std::string("#EEAC53"));
+        AURRY_EXPECT_EQ(p.chart_series[3].name().toUpper().toStdString(), std::string("#F4767E"));
+        AURRY_EXPECT_EQ(p.chart_series[4].name().toUpper().toStdString(), std::string("#BB99EE"));
+        AURRY_EXPECT_EQ(p.chart_series[5].name().toUpper().toStdString(), std::string("#84888E"));
     }
 
     const QString darkQss = theme.buildStylesheet();
@@ -1266,23 +1274,52 @@ int main(int argc, char* argv[]) {
     }
 
     // ========================================================================
-    // 4. Swiss 62px ProfileHeaderView + Visual-First ColumnProfileDrawer + LongTextDrawer
+    // 4. Aurry v5 64px ProfileHeaderView (34px Compact, 12-Bar Pure, Clickable Overflow Pill)
+    //    + Unified Single-X ColumnProfileDrawer + LongTextDrawer
     // ========================================================================
     ProfileHeaderView header;
     header.setColumns(MockQueryEngine::sampleColumns());
     header.setColumnProfiles(mockEngine.profile_columns_brief("", 64).value());
     header.setFrozenColumnCount(2);
-    AURRY_EXPECT_EQ(ProfileHeaderView::kHeaderHeight, 62);
-    AURRY_EXPECT_EQ(ProfileHeaderView::kProfileZoneTop, 24);
-    AURRY_EXPECT_EQ(header.sizeHint().height(), 62);
+    AURRY_EXPECT_EQ(ProfileHeaderView::kHeaderHeight, 64);
+    AURRY_EXPECT_EQ(ProfileHeaderView::kCompactHeaderHeight, 34);
+    AURRY_EXPECT_EQ(ProfileHeaderView::kProfileZoneTop, 25);
+    AURRY_EXPECT_EQ(header.sizeHint().height(), 64);
     AURRY_EXPECT_EQ(GridCellDelegate::kRowHeight, 32);
-    header.setCompactMode(true);
-    AURRY_EXPECT_EQ(header.sizeHint().height(), 32);
+    header.setCompactHeaderMode(true);
+    AURRY_EXPECT_TRUE(header.isCompactHeaderMode());
+    AURRY_EXPECT_EQ(header.sizeHint().height(), 34);
     header.setCompactMode(false);
+    AURRY_EXPECT_FALSE(header.isCompactHeaderMode());
+    AURRY_EXPECT_EQ(header.sizeHint().height(), 64);
     header.setDiffMode(true, true);
     header.setRightOverflowState(true, 3);
-    header.resize(720, 62);
+    header.resize(720, 64);
     AURRY_EXPECT_FALSE(header.grab().isNull());
+
+    // Clickable [+N 列 →] overflow pill emits rightOverflowClicked()
+    {
+        QSignalSpy overflowSpy(&header, &ProfileHeaderView::rightOverflowClicked);
+        const QPoint pillPt(header.viewport()->width() - 28, 14);
+        QTest::mouseClick(header.viewport(), Qt::LeftButton, Qt::NoModifier, pillPt);
+        QCoreApplication::processEvents();
+        AURRY_EXPECT_EQ(overflowSpy.count(), 1);
+    }
+
+    // Streaming mergeColumnProfiles + approximate sketch prefix render cleanly
+    {
+        ColumnBriefProfile approxProf;
+        approxProf.column_name = "成交金额";
+        approxProf.category = LogicalCategory::Decimal;
+        approxProf.total_count = 10'000'000;
+        approxProf.null_count = 0;
+        approxProf.distinct_count = 2'480'000;
+        approxProf.min_num = 100.0;
+        approxProf.max_num = 250000.0;
+        approxProf.is_approximate = true;
+        header.mergeColumnProfiles({approxProf});
+        AURRY_EXPECT_FALSE(header.grab().isNull());
+    }
 
     // Truthful diff header rendering on _changed_cols (renders cleanly without crash/clipping)
     {
@@ -1301,16 +1338,36 @@ int main(int argc, char* argv[]) {
 
     ColumnProfileDrawer profileDrawer;
     QSignalSpy drawerFilterSpy(&profileDrawer, &ColumnProfileDrawer::quickFilterRequested);
-    profileDrawer.setProfile(mockEngine.profile_column_full("", "成交金额", 20).value());
+    ColumnFullProfile fullProf = mockEngine.profile_column_full("", "成交金额", 20).value();
+    fullProf.is_approximate = true;
+    profileDrawer.setProfile(fullProf);
     profileDrawer.resize(304, 620); // Must fit cleanly in 304px Right Inspector Tab 2 with ZERO clipping!
     profileDrawer.show();
     QCoreApplication::processEvents();
     AURRY_EXPECT_EQ(profileDrawer.currentColumn().toStdString(), std::string("成交金额"));
     AURRY_EXPECT_TRUE(profileDrawer.findChild<QWidget*>(QStringLiteral("profileStatStrip")) != nullptr);
+    AURRY_EXPECT_TRUE(profileDrawer.findChild<QWidget*>(QStringLiteral("profileDistributionCard")) != nullptr);
     AURRY_EXPECT_TRUE(profileDrawer.findChild<QWidget*>(QStringLiteral("profileHistogramKde")) != nullptr);
     AURRY_EXPECT_TRUE(profileDrawer.findChild<QWidget*>(QStringLiteral("profileMiniBoxplot")) != nullptr);
     AURRY_EXPECT_TRUE(profileDrawer.findChild<QWidget*>(QStringLiteral("profileQuantileGrid")) != nullptr);
     AURRY_EXPECT_FALSE(profileDrawer.grab().isNull());
+
+    // Unique continuous numeric column (100% distinct, 0 nulls) renders Top-3 extremes & suppresses completeness bar
+    {
+        ColumnFullProfile uniqNum = fullProf;
+        uniqNum.column_name = "订单流水额";
+        uniqNum.total_count = 20;
+        uniqNum.non_null_count = 20;
+        uniqNum.null_count = 0;
+        uniqNum.distinct_count = 20;
+        uniqNum.top_values.clear();
+        for (int i = 1; i <= 10; ++i) {
+            uniqNum.top_values.push_back({std::to_string(i * 1000), false, 1, 0.05});
+        }
+        profileDrawer.setProfile(uniqNum);
+        QCoreApplication::processEvents();
+        AURRY_EXPECT_FALSE(profileDrawer.grab().isNull());
+    }
     profileDrawer.hide();
 
     LongTextDrawer longTextDrawer;
@@ -1331,6 +1388,15 @@ int main(int argc, char* argv[]) {
     AURRY_EXPECT_EQ(grid.frozenColumnCount(), 2);
     AURRY_EXPECT_TRUE(grid.isAutoStretchColumns());
     AURRY_EXPECT_TRUE(grid.isInlineDataBarsEnabled());
+    AURRY_EXPECT_TRUE(grid.tableModel() != nullptr);
+    AURRY_EXPECT_FALSE(grid.isCompactHeaderMode());
+    grid.setCompactHeaderMode(true);
+    AURRY_EXPECT_TRUE(grid.isCompactHeaderMode());
+    grid.setCompactHeaderMode(false);
+    AURRY_EXPECT_FALSE(grid.isLivePreviewMode());
+    grid.setLivePreviewMode(true);
+    AURRY_EXPECT_TRUE(grid.isLivePreviewMode());
+    grid.setLivePreviewMode(false);
 
     QueryResultTable staticGridData;
     staticGridData.columns = {
@@ -1366,6 +1432,8 @@ int main(int argc, char* argv[]) {
     auto* mainTable = grid.findChild<QTableView*>();
     AURRY_EXPECT_TRUE(mainTable != nullptr);
     if (mainTable) {
+        AURRY_EXPECT_EQ(mainTable->verticalHeader()->defaultSectionSize(), 34);
+        AURRY_EXPECT_TRUE(mainTable->verticalHeader()->sectionResizeMode(0) == QHeaderView::Fixed);
         int totalVisibleW = 0;
         for (int c = 0; c < 4; ++c) {
             AURRY_EXPECT_FALSE(mainTable->isColumnHidden(c));
@@ -2052,13 +2120,13 @@ int main(int argc, char* argv[]) {
             QCoreApplication::processEvents();
             AURRY_EXPECT_TRUE(priorInput->hasFocus());
 
-            // Verify neutral ink veil colors in Light & Dark (#134 — NEVER blue-slate!)
+            // Verify neutral ink veil colors in Light & Dark (Aurry v5 Direction 2A)
             {
                 AurryDimScrim probeScrim;
                 theme.setMode(ThemeMode::Light);
-                AURRY_EXPECT_TRUE(probeScrim.scrimColor() == QColor(24, 23, 21, 46));
+                AURRY_EXPECT_TRUE(probeScrim.scrimColor() == QColor(15, 18, 22, 56));
                 theme.setMode(ThemeMode::Dark);
-                AURRY_EXPECT_TRUE(probeScrim.scrimColor() == QColor(0, 0, 0, 117));
+                AURRY_EXPECT_TRUE(probeScrim.scrimColor() == QColor(0, 0, 0, 128));
                 theme.setMode(ThemeMode::Light);
             }
 

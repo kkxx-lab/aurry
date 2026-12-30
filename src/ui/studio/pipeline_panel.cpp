@@ -1,5 +1,6 @@
 #include "ui/studio/pipeline_panel.hpp"
 
+#include "ui/common/hidpi_paint.hpp"
 #include "ui/grid/column_profile_drawer.hpp"
 #include "ui/studio/sql_workbench.hpp"
 #include "ui/studio/studio_helpers.hpp"
@@ -321,7 +322,7 @@ std::vector<std::pair<QString, QString>> buildStructuredStepParams(const Pipelin
 }
 
 // ============================================================================
-// PipelineRibbon 内部编辑部级 26px 步骤芯片（ZERO 彩虹圆点；时间旅行下游 45% + 虚线边框）
+// PipelineRibbon 内部现代精工 26px 步骤芯片（ZERO 彩条/粗蓝框；活跃态玄墨/陶瓷反白胶囊）
 // ============================================================================
 
 class RibbonStepChip final : public QWidget {
@@ -337,7 +338,8 @@ public:
                    std::function<void()> onDoubleClick = {},
                    std::function<void(const QPoint&)> onContextMenu = {},
                    QWidget* parent = nullptr,
-                   bool isEditing = false)
+                   bool isEditing = false,
+                   int minReadableFloor = 68)
         : QWidget(parent),
           text_(text),
           stepIndexNumber_(stepIndexNumber),
@@ -354,17 +356,23 @@ public:
         setFixedHeight(26);
         setAttribute(Qt::WA_Hover, true);
 
-        QFont f = ThemeManager::instance().uiFont(13, isActive_ ? QFont::DemiBold : QFont::Normal);
+        QFont f = ThemeManager::instance().uiFont(13, (isActive_ || isEditing_) ? QFont::DemiBold : QFont::Normal);
         QFontMetrics fm(f);
         int prefixW = isEditing_ ? 10 : 0;
         if (leadingIcon_.has_value()) {
-            prefixW += 18;
+            prefixW += text_.isEmpty() ? 13 : 18;
         } else if (stepIndexNumber_ > 0) {
             QFont idxF = ThemeManager::instance().monoFont(11.0, true);
             prefixW += QFontMetrics(idxF).horizontalAdvance(QString::number(stepIndexNumber_)) + 8;
         }
-        naturalW_ = std::clamp(18 + prefixW + fm.horizontalAdvance(text_), 54, 198);
-        setMinimumWidth(std::min(naturalW_, 68));
+        if (text_.isEmpty() && leadingIcon_.has_value()) {
+            naturalW_ = 28;
+            minW_ = 28;
+        } else {
+            naturalW_ = std::clamp(18 + prefixW + fm.horizontalAdvance(text_), 52, 208);
+            minW_ = std::min(naturalW_, std::max(52, minReadableFloor));
+        }
+        setMinimumWidth(minW_);
         setMaximumWidth(naturalW_);
         setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
     }
@@ -378,27 +386,40 @@ public:
     }
 
     [[nodiscard]] QSize sizeHint() const override { return QSize(naturalW_, 26); }
-    [[nodiscard]] QSize minimumSizeHint() const override {
-        return QSize(std::min(naturalW_, 68), 26);
-    }
+    [[nodiscard]] QSize minimumSizeHint() const override { return QSize(minW_, 26); }
 
 protected:
     void paintEvent(QPaintEvent*) override {
         const auto& p = ThemeManager::instance().palette();
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing, true);
+        painter.setRenderHint(QPainter::TextAntialiasing, true);
 
         if (isDimmed_) {
             painter.setOpacity(0.45);
         }
 
-        const QRectF r = QRectF(rect()).adjusted(0.75, 0.75, -0.75, -0.75);
-        const QColor fill = isActive_ ? p.accent_subtle : (hovered_ ? p.bg_hover : p.bg_subtle);
-        const QColor border = isActive_ ? p.accent
-                                        : (dashedBorder_ ? p.border_control
-                                                         : (hovered_ ? p.border_strong : p.border_hairline));
-        QPen pen(border, isActive_ ? 1.35 : 1.0);
-        if (dashedBorder_ && !isActive_) {
+        const qreal dpr = painterDpr(painter);
+        const QRectF r = snapStrokeRect(QRectF(rect()), dpr, 1.0);
+
+        // v5 Direction 2A Zero-Stripe Chip Grammar:
+        // - Editing in right drawer: soft accent_subtle capsule + 1px border_accent + 5px Cobalt dot
+        // - Active preview step: crisp Monochrome Obsidian/Chalk inverted capsule (zero loud blue box!)
+        // - Resting step: calm bg_subtle -> bg_hover with whisper hairline border
+        const bool invertedActive = isActive_ && !isEditing_;
+        const QColor fill = isEditing_
+                                ? p.accent_subtle
+                                : (invertedActive ? p.primary_bg
+                                                  : (hovered_ ? p.bg_hover : p.bg_subtle));
+        const QColor border = isEditing_
+                                  ? p.border_accent
+                                  : (invertedActive
+                                         ? p.primary_border
+                                         : (dashedBorder_
+                                                ? p.border_control
+                                                : (hovered_ ? p.border_control : p.border_hairline)));
+        QPen pen(border, 1.0);
+        if (dashedBorder_ && !isActive_ && !isEditing_) {
             pen.setStyle(Qt::CustomDashLine);
             pen.setDashPattern({3.0, 3.0});
         }
@@ -406,9 +427,16 @@ protected:
         painter.setBrush(fill);
         painter.drawRoundedRect(r, 6.0, 6.0);
 
+        if (text_.isEmpty() && leadingIcon_.has_value()) {
+            const QColor ic = invertedActive ? p.primary_fg
+                                             : (hovered_ ? p.text_primary : p.text_secondary);
+            const QPixmap pm = renderIconPixmap(*leadingIcon_, ic, 13, 1.65, dpr);
+            painter.drawPixmap((width() - 13) / 2, (height() - 13) / 2, pm);
+            return;
+        }
+
         int x = 9;
         if (isEditing_) {
-            // 正在右侧抽屉编辑时用左侧 5px 普鲁士蓝实心圆点标识，绝不拼接"编辑中 · "挤占字宽
             painter.save();
             painter.setPen(Qt::NoPen);
             painter.setBrush(p.accent);
@@ -417,8 +445,9 @@ protected:
             x += 10;
         }
         if (leadingIcon_.has_value()) {
-            const QColor ic = isActive_ ? p.accent : p.text_secondary;
-            const QPixmap pm = renderIconPixmap(*leadingIcon_, ic, 13, 1.55);
+            const QColor ic = invertedActive ? p.primary_fg
+                                             : (isEditing_ ? p.accent : p.text_secondary);
+            const QPixmap pm = renderIconPixmap(*leadingIcon_, ic, 13, 1.55, dpr);
             painter.drawPixmap(x, (height() - 13) / 2, pm);
             x += 17;
         } else if (stepIndexNumber_ > 0) {
@@ -426,14 +455,25 @@ protected:
             const QString numStr = QString::number(stepIndexNumber_);
             const int numW = QFontMetrics(idxF).horizontalAdvance(numStr);
             painter.setFont(idxF);
-            painter.setPen(isActive_ ? p.accent : p.text_muted);
+            QColor numCol = p.text_muted;
+            if (invertedActive) {
+                numCol = p.primary_fg;
+                numCol.setAlphaF(0.72);
+            } else if (isEditing_) {
+                numCol = p.accent;
+            }
+            painter.setPen(numCol);
             painter.drawText(QRect(x, 0, numW + 2, height()), Qt::AlignVCenter | Qt::AlignLeft, numStr);
             x += numW + 7;
         }
 
-        QFont f = ThemeManager::instance().uiFont(13, isActive_ ? QFont::DemiBold : QFont::Normal);
+        QFont f = ThemeManager::instance().uiFont(13, (isActive_ || isEditing_) ? QFont::DemiBold : QFont::Normal);
         painter.setFont(f);
-        painter.setPen(isActive_ ? p.accent : (isDimmed_ ? p.text_muted : p.text_primary));
+        const QColor fg = invertedActive
+                              ? p.primary_fg
+                              : (isEditing_ ? p.text_primary
+                                            : (isDimmed_ ? p.text_muted : p.text_primary));
+        painter.setPen(fg);
         const int avail = std::max(14, width() - x - 9);
         const QString elided = QFontMetrics(f).elidedText(text_, Qt::ElideRight, avail);
         painter.drawText(QRect(x, 0, avail, height()), Qt::AlignVCenter | Qt::AlignLeft, elided);
@@ -474,6 +514,7 @@ protected:
 private:
     QString text_;
     int naturalW_ = 96;
+    int minW_ = 68;
     int stepIndexNumber_ = 0;
     std::optional<IconId> leadingIcon_;
     bool isActive_ = false;
@@ -587,10 +628,10 @@ protected:
             painter.drawLine(QPointF(cx, cy + r + 2.0), QPointF(cx, static_cast<qreal>(height())));
         }
 
-        // 单色 / 普鲁士蓝编号圆圈（纯数字 11px JetBrains Mono）
-        const QColor fill = isActive_ ? p.accent : p.bg_surface;
-        const QColor stroke = isActive_ ? p.accent : (isDimmed_ ? p.border_hairline : p.border_strong);
-        QPen circlePen(stroke, isActive_ ? 1.3 : 1.1);
+        // 单色玄墨/陶瓷编号圆圈（纯数字 11px JetBrains Mono，零粗蓝边框）
+        const QColor fill = isActive_ ? p.primary_bg : p.bg_surface;
+        const QColor stroke = isActive_ ? p.primary_border : (isDimmed_ ? p.border_hairline : p.border_strong);
+        QPen circlePen(stroke, 1.0);
         if (isDimmed_ && !isActive_) {
             circlePen.setStyle(Qt::CustomDashLine);
             circlePen.setDashPattern({2.5, 2.5});
@@ -605,24 +646,24 @@ protected:
         painter.drawText(QRectF(cx - r, cy - r, r * 2.0, r * 2.0), Qt::AlignCenter,
                          QString::number(stepNumber_));
 
-        // 步骤卡片边框与填充
+        // 步骤卡片：中性抬升面 + 1px 精工细边（彻底告别厚重蓝框）
         if (card_) {
             if (isDimmed_ && !isActive_) {
                 painter.setOpacity(0.55);
             }
-            const QRectF cr = QRectF(card_->geometry()).adjusted(0.5, 0.5, -0.5, -0.5);
-            const QColor cardBg = isActive_ ? p.accent_subtle
-                                            : (hovered_ ? p.bg_elevated : p.bg_surface);
-            const QColor cardBorder = isActive_ ? p.accent
-                                                : (hovered_ ? p.border_strong : p.border_hairline);
-            QPen cardPen(cardBorder, isActive_ ? 1.35 : 1.0);
+            const QRectF cr = snapStrokeRect(QRectF(card_->geometry()), painterDpr(painter), 1.0);
+            const QColor cardBg = isActive_ ? p.bg_elevated
+                                            : (hovered_ ? p.bg_hover : p.bg_surface);
+            const QColor cardBorder = isActive_ ? p.border_strong
+                                                : (hovered_ ? p.border_control : p.border_hairline);
+            QPen cardPen(cardBorder, 1.0);
             if (isDimmed_ && !isActive_) {
                 cardPen.setStyle(Qt::CustomDashLine);
                 cardPen.setDashPattern({3.0, 3.0});
             }
             painter.setPen(cardPen);
             painter.setBrush(cardBg);
-            painter.drawRoundedRect(cr, 6.0, 6.0);
+            painter.drawRoundedRect(cr, 7.0, 7.0);
         }
     }
 
@@ -680,9 +721,8 @@ protected:
         const auto& p = ThemeManager::instance().palette();
         QPainter painter(this);
         painter.fillRect(rect(), p.bg_chrome);
-        painter.setPen(QPen(p.border_hairline, 1.0));
-        painter.drawLine(QPointF(0.0, static_cast<qreal>(height()) - 0.5),
-                         QPointF(static_cast<qreal>(width()), static_cast<qreal>(height()) - 0.5));
+        drawSnappedHorizontalRule(painter, 0.0, static_cast<qreal>(width()),
+                                  static_cast<qreal>(height()) - 1.0, p.border_hairline);
     }
 };
 
@@ -873,7 +913,50 @@ void PipelineRibbon::rebuildDrillMenu() {
                    hasActive ? p.accent : (lit ? p.text_secondary : p.text_muted), 13, 1.6));
 }
 
+void PipelineRibbon::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    const int newW = width();
+    if (std::abs(newW - lastRibbonWidth_) < 6) return;
+    lastRibbonWidth_ = newW;
+    updateResponsiveLayout();
+    if (!rebuildPending_) {
+        rebuildPending_ = true;
+        QTimer::singleShot(0, this, [this]() {
+            rebuildPending_ = false;
+            rebuildChips();
+        });
+    }
+}
+
+void PipelineRibbon::updateResponsiveLayout() {
+    const int effectiveW = (width() > 80) ? width() : 1080;
+    const bool wantCompact = (effectiveW < 820);
+    if (compactActions_ == wantCompact && !drillMenuBtn_->text().isEmpty() == !wantCompact) {
+        return;
+    }
+    compactActions_ = wantCompact;
+
+    auto applyActionBtn = [&](QPushButton* btn, const QString& fullLabel) {
+        if (!btn) return;
+        if (compactActions_) {
+            btn->setText(QString());
+            btn->setFixedSize(28, 26);
+        } else {
+            btn->setMinimumWidth(0);
+            btn->setMaximumWidth(QWIDGETSIZE_MAX);
+            btn->setFixedHeight(26);
+            btn->setText(fullLabel);
+        }
+    };
+    applyActionBtn(drillMenuBtn_, QStringLiteral("下钻"));
+    applyActionBtn(chartBtn_, QStringLiteral("图表"));
+    applyActionBtn(sqlBtn_, QStringLiteral("SQL"));
+    applyActionBtn(exportBtn_, QStringLiteral("导出"));
+}
+
 void PipelineRibbon::rebuildChips() {
+    updateResponsiveLayout();
+
     while (QLayoutItem* item = chipsLayout_->takeAt(0)) {
         if (auto* w = item->widget()) {
             w->hide();
@@ -889,7 +972,8 @@ void PipelineRibbon::rebuildChips() {
         return;
     }
 
-    const auto& p = ThemeManager::instance().palette();
+    const auto& tm = ThemeManager::instance();
+    const auto& p = tm.palette();
     const int stepCount = static_cast<int>(pipeline_.steps.size());
     const bool isSourcePreview = (activePreviewStep_ == kPreviewSourceOnly) || (stepCount == 0);
     const int effectivePreview =
@@ -897,6 +981,107 @@ void PipelineRibbon::rebuildChips() {
                         : ((activePreviewStep_ < 0 || activePreviewStep_ >= stepCount)
                                ? (stepCount - 1)
                                : activePreviewStep_);
+    const int focusStepIdx =
+        (editingStepIndex_ >= 0 && editingStepIndex_ < stepCount) ? editingStepIndex_ : effectivePreview;
+
+    // 像素预算自适应折叠（彻底根治 06/07 抽屉或检查器打开时芯片压碎成 "• 1 筛…"！）
+    const int effectiveRibbonW = (width() > 80) ? width() : 1080;
+    const int rightReserveW = compactActions_ ? 148 : 292;
+    const int chipsAvailW = std::max(220, effectiveRibbonW - rightReserveW - 24);
+    const bool iconOnlyAdd = (effectiveRibbonW < 760);
+    const int addChipW = iconOnlyAdd ? 28 : 66;
+    constexpr int kChevronSlotW = 18; // 10px glyph + 2*4px layout spacing
+    constexpr int kFoldChipEstW = 78;
+
+    auto estimateStepNaturalW = [&](int idx, bool isAct, bool isEdit) -> int {
+        const auto& st = pipeline_.steps[static_cast<size_t>(idx)];
+        const QFont f = tm.uiFont(13, (isAct || isEdit) ? QFont::DemiBold : QFont::Normal);
+        const QFont idxF = tm.monoFont(11.0, true);
+        const int prefixW = (isEdit ? 10 : 0) +
+                            QFontMetrics(idxF).horizontalAdvance(QString::number(idx + 1)) + 8;
+        const int txtW = QFontMetrics(f).horizontalAdvance(studio::describeStepChipShort(st));
+        return std::clamp(18 + prefixW + txtW, 64, 208);
+    };
+
+    const QString srcName = studio::toQ(pipeline_.source_relation);
+    const int srcNaturalW = std::clamp(
+        18 + 18 + QFontMetrics(tm.uiFont(13, isSourcePreview ? QFont::DemiBold : QFont::Normal))
+                      .horizontalAdvance(srcName),
+        68, 168);
+
+    std::vector<int> stepNaturalWidths(static_cast<size_t>(stepCount), 108);
+    int allStepsTotalW = srcNaturalW + addChipW + kChevronSlotW;
+    for (int i = 0; i < stepCount; ++i) {
+        const bool isEd = (editingStepIndex_ == i);
+        const bool isAct = isEd || (editingStepIndex_ < 0 && effectivePreview == i);
+        stepNaturalWidths[static_cast<size_t>(i)] = estimateStepNaturalW(i, isAct, isEd);
+        allStepsTotalW += stepNaturalWidths[static_cast<size_t>(i)] + kChevronSlotW;
+    }
+
+    // 计算需要保留显示的步骤下标集合（严格保证活跃/编辑步 >= 108px 完整可读，零 1 字截断！）
+    std::vector<int> shownIndices;
+    if (stepCount > 0) {
+        if (stepCount <= 5 && allStepsTotalW <= chipsAvailW) {
+            for (int i = 0; i < stepCount; ++i) shownIndices.push_back(i);
+        } else {
+            // 像素预算模式下：优先保活跃/编辑步 100% 完整宽，再依次尝试补入邻近/末步/首步
+            std::vector<bool> picked(static_cast<size_t>(stepCount), false);
+            int usedW = std::min(srcNaturalW, 128) + addChipW + kChevronSlotW;
+
+            auto countFoldChips = [&](const std::vector<bool>& mask) {
+                int folds = 0;
+                bool inGap = false;
+                for (int i = 0; i < stepCount; ++i) {
+                    if (!mask[static_cast<size_t>(i)]) {
+                        if (!inGap) {
+                            ++folds;
+                            inGap = true;
+                        }
+                    } else {
+                        inGap = false;
+                    }
+                }
+                return folds;
+            };
+
+            auto tryPick = [&](int idx, bool force) {
+                if (idx < 0 || idx >= stepCount || picked[static_cast<size_t>(idx)]) return;
+                std::vector<bool> trial = picked;
+                trial[static_cast<size_t>(idx)] = true;
+                const int trialFolds = countFoldChips(trial);
+                const int chipW = std::max(std::min(stepNaturalWidths[static_cast<size_t>(idx)], 108),
+                                           force ? stepNaturalWidths[static_cast<size_t>(idx)]
+                                                 : std::min(stepNaturalWidths[static_cast<size_t>(idx)], 156));
+                const int trialTotal = usedW + chipW + kChevronSlotW +
+                                       trialFolds * (kFoldChipEstW + kChevronSlotW);
+                if (force || trialTotal <= chipsAvailW) {
+                    picked[static_cast<size_t>(idx)] = true;
+                    usedW += chipW + kChevronSlotW;
+                }
+            };
+
+            if (focusStepIdx >= 0 && focusStepIdx < stepCount) {
+                tryPick(focusStepIdx, true);
+            } else {
+                tryPick(stepCount - 1, true);
+            }
+
+            // 若步数 <= 5，优先保留相邻步与首末步；若 > 5 步，保持首步 + 焦点步 + 末步经典上限 <= 3
+            if (stepCount <= 5) {
+                tryPick(stepCount - 1, false);
+                if (focusStepIdx > 0) tryPick(focusStepIdx - 1, false);
+                if (focusStepIdx + 1 < stepCount) tryPick(focusStepIdx + 1, false);
+                tryPick(0, false);
+            } else {
+                tryPick(stepCount - 1, false);
+                tryPick(0, false);
+            }
+
+            for (int i = 0; i < stepCount; ++i) {
+                if (picked[static_cast<size_t>(i)]) shownIndices.push_back(i);
+            }
+        }
+    }
 
     auto addChevron = [&]() {
         auto* ch = new QLabel(chipsHost_);
@@ -905,14 +1090,77 @@ void PipelineRibbon::rebuildChips() {
         chipsLayout_->addWidget(ch);
     };
 
-    // 1. 源表芯片
-    const QString srcName = studio::toQ(pipeline_.source_relation);
+    // 1. 源表芯片（留足可读底宽）
     auto* srcChip = new RibbonStepChip(
         srcName,
         QStringLiteral("原始数据源：%1（点击可回溯至源表）").arg(srcName),
         0, IconId::Database, isSourcePreview, false, false,
-        [this]() { emit previewStepSelected(kPreviewSourceOnly); }, {}, {}, chipsHost_);
+        [this]() { emit previewStepSelected(kPreviewSourceOnly); }, {}, {}, chipsHost_, false,
+        (shownIndices.size() < static_cast<size_t>(stepCount)) ? 88 : 76);
     chipsLayout_->addWidget(srcChip);
+
+    auto showFoldedStepsPopover = [this](int foldStart, int foldEnd, QWidget* anchor) {
+        if (!anchor) return;
+        auto* pop = new AurryPopover(anchor->window());
+        pop->setPreferredWidth(264);
+        auto* content = new QWidget(pop);
+        auto* lay = new QVBoxLayout(content);
+        lay->setContentsMargins(6, 6, 6, 6);
+        lay->setSpacing(2);
+
+        const auto& pal = ThemeManager::instance().palette();
+        const auto& tmRef = ThemeManager::instance();
+        auto* hdr = new QLabel(
+            QStringLiteral("已折叠步骤 · 第 %1–%2 步").arg(foldStart + 1).arg(foldEnd + 1), content);
+        hdr->setFont(tmRef.captionFont(12, true));
+        hdr->setStyleSheet(
+            QStringLiteral("color:%1; padding:4px 8px 6px 8px; background:transparent;")
+                .arg(pal.text_muted.name()));
+        lay->addWidget(hdr);
+
+        for (int k = foldStart; k <= foldEnd && k < static_cast<int>(pipeline_.steps.size()); ++k) {
+            const auto& st = pipeline_.steps[static_cast<size_t>(k)];
+            auto* rowBtn = new QPushButton(content);
+            rowBtn->setCursor(Qt::PointingHandCursor);
+            rowBtn->setFixedHeight(32);
+            rowBtn->setStyleSheet(
+                QStringLiteral(
+                    "QPushButton { background:transparent; color:%1; border:none; border-radius:6px; "
+                    "padding:0px 8px; text-align:left; font-size:13px; }"
+                    "QPushButton:hover { background:%2; }")
+                    .arg(st.enabled ? pal.text_primary.name() : pal.text_muted.name(),
+                         pal.bg_hover.name()));
+            rowBtn->setText(
+                QStringLiteral("%1  %2%3")
+                    .arg(k + 1)
+                    .arg(studio::describeStepChipShort(st))
+                    .arg(st.enabled ? QString() : QStringLiteral("（已停用）")));
+            rowBtn->setToolTip(QStringLiteral("%1\n点击跳转预览此步").arg(studio::describeStepSummary(st)));
+            connect(rowBtn, &QPushButton::clicked, pop, [this, pop, k]() {
+                pop->dismiss();
+                emit previewStepSelected(k);
+            });
+            lay->addWidget(rowBtn);
+        }
+
+        connect(pop, &AurryPopover::dismissed, pop, &QObject::deleteLater);
+        pop->setContentWidget(content);
+        pop->showAnchoredTo(anchor, Qt::BottomEdge, 4);
+    };
+
+    auto addFoldChip = [&](int foldStart, int foldEnd) {
+        const int foldedCount = foldEnd - foldStart + 1;
+        addChevron();
+        auto* foldChip = new RibbonStepChip(
+            QStringLiteral("… %1 步 ▾").arg(foldedCount),
+            QStringLiteral("点击展开折叠的 %1 个步骤并跳转或编辑").arg(foldedCount),
+            0, std::nullopt, false, false, false, {}, {}, {}, chipsHost_, false, 68);
+        QPointer<RibbonStepChip> foldPtr(foldChip);
+        foldChip->setCallbacks([showFoldedStepsPopover, foldStart, foldEnd, foldPtr]() {
+            if (foldPtr) showFoldedStepsPopover(foldStart, foldEnd, foldPtr);
+        });
+        chipsLayout_->addWidget(foldChip);
+    };
 
     auto addStepChipForIndex = [&](int idx) {
         const auto& st = pipeline_.steps[static_cast<size_t>(idx)];
@@ -930,13 +1178,16 @@ void PipelineRibbon::rebuildChips() {
                                       : studio::toQ(st.label),
                      studio::describeStepSummary(st));
 
+        // 活跃/编辑步骤芯片严格锁死可读底宽 >= 108px，彻底杜绝 "• 1 筛…"！
+        const int minFloor = (isAct || isEditing) ? 108 : 84;
         auto* chip = new RibbonStepChip(
             shortTxt, tip, idx + 1, std::nullopt, isAct, isDim, isDashed,
             [this, idx]() { emit previewStepSelected(idx); },
             [this, idx]() { emit editStepRequested(idx); },
             {},
             chipsHost_,
-            isEditing);
+            isEditing,
+            minFloor);
         QPointer<RibbonStepChip> chipPtr(chip);
         chip->setCallbacks(
             [this, idx]() { emit previewStepSelected(idx); },
@@ -982,58 +1233,24 @@ void PipelineRibbon::rebuildChips() {
         ++visibleStepChips_;
     };
 
-    // 2. 步骤芯片（超过 5 步自动折叠中间步入 [… +N 步] 菜单，始终保留源、当前预览步、末步）
-    if (stepCount <= 5) {
-        for (int i = 0; i < stepCount; ++i) {
-            addStepChipForIndex(i);
+    // 2. 按像素预算渲染选定步骤与折叠胶囊
+    int cursor = 0;
+    for (int target : shownIndices) {
+        if (target > cursor) {
+            addFoldChip(cursor, target - 1);
         }
-    } else {
-        std::vector<int> pinned;
-        pinned.push_back(0);
-        if (effectivePreview > 0 && effectivePreview < stepCount - 1) {
-            pinned.push_back(effectivePreview);
-        }
-        pinned.push_back(stepCount - 1);
-
-        int prev = -1;
-        for (int target : pinned) {
-            if (prev >= 0 && target - prev > 1) {
-                const int foldStart = prev + 1;
-                const int foldEnd = target - 1;
-                const int foldedCount = foldEnd - foldStart + 1;
-                addChevron();
-                auto* foldChip = new RibbonStepChip(
-                    QStringLiteral("… +%1 步").arg(foldedCount),
-                    QStringLiteral("点击查看或跳转到折叠的 %1 个步骤").arg(foldedCount),
-                    0, std::nullopt, false, false, false, {}, {}, {}, chipsHost_);
-                QPointer<RibbonStepChip> foldPtr(foldChip);
-                foldChip->setCallbacks([this, foldStart, foldEnd, foldPtr]() {
-                    QMenu fm;
-                    for (int k = foldStart; k <= foldEnd; ++k) {
-                        const auto& s = pipeline_.steps[static_cast<size_t>(k)];
-                        auto* a = fm.addAction(
-                            QStringLiteral("%1. %2")
-                                .arg(k + 1)
-                                .arg(studio::describeStepChipShort(s)));
-                        connect(a, &QAction::triggered, this,
-                                [this, k]() { emit previewStepSelected(k); });
-                    }
-                    const QPoint pos =
-                        foldPtr ? foldPtr->mapToGlobal(QPoint(0, foldPtr->height() + 4))
-                                : QCursor::pos();
-                    fm.exec(pos);
-                });
-                chipsLayout_->addWidget(foldChip);
-            }
-            addStepChipForIndex(target);
-            prev = target;
-        }
+        addStepChipForIndex(target);
+        cursor = target + 1;
+    }
+    if (cursor < stepCount) {
+        addFoldChip(cursor, stepCount - 1);
     }
 
-    // 3. 尾随 [+ 步骤] 快捷按钮
+    // 3. 尾随 [+ 步骤]（窄态收缩为纯净 [+] 图标按钮）
     addChevron();
     auto* addChip = new RibbonStepChip(
-        QStringLiteral("步骤"), QStringLiteral("添加新的可视化分析步骤"),
+        iconOnlyAdd ? QString() : QStringLiteral("步骤"),
+        QStringLiteral("添加新的可视化分析步骤"),
         0, IconId::Plus, false, false, false, {}, {}, {}, chipsHost_);
     QPointer<RibbonStepChip> addPtr(addChip);
     addChip->setCallbacks([this, addPtr]() {

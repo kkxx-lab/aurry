@@ -34,6 +34,16 @@ option(AURRY_STATIC_DUCKDB
     "Link DuckDB statically to eliminate external libduckdb runtime dependency"
     ON)
 
+# 安全可选 ThinLTO / IPO（开发者迭代默认 OFF，发布打包可 -DAURRY_ENABLE_IPO=ON）
+option(AURRY_ENABLE_IPO
+    "Enable Interprocedural Optimization (ThinLTO) for Release builds"
+    OFF)
+
+# 安全可选 Qt6/STL 预编译头（加速 UI 模块编译，默认 ON；与 AUTOMOC 100% 兼容）
+option(AURRY_ENABLE_PCH
+    "Enable precompiled headers for Qt6 UI targets"
+    ON)
+
 # 依赖发现（100% 离线原生依赖，零 Python / 零 WebEngine / 零网络拉取）
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Concurrent Svg SvgWidgets Test)
 find_package(DuckDB REQUIRED)
@@ -148,6 +158,33 @@ add_library(aurry_ui_grid STATIC
     src/ui/charts/exploratory_chart_widget.cpp
 )
 set_target_properties(aurry_ui_grid PROPERTIES AUTOMOC ON)
+target_compile_definitions(aurry_ui_grid PRIVATE
+    $<$<CONFIG:Release>:QT_NO_DEBUG_OUTPUT>
+)
+if(AURRY_ENABLE_PCH)
+    target_precompile_headers(aurry_ui_grid PRIVATE
+        <QColor>
+        <QFont>
+        <QFontMetrics>
+        <QPainter>
+        <QPainterPath>
+        <QPixmap>
+        <QPixmapCache>
+        <QPointer>
+        <QRectF>
+        <QString>
+        <QStringView>
+        <QWidget>
+        <algorithm>
+        <cstdint>
+        <optional>
+        <span>
+        <string>
+        <string_view>
+        <unordered_map>
+        <vector>
+    )
+endif()
 target_link_libraries(aurry_ui_grid
     PUBLIC aurry_core Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Svg
 )
@@ -188,6 +225,12 @@ add_library(aurry_ui_studio STATIC
     src/ui/studio/command_palette.cpp
 )
 set_target_properties(aurry_ui_studio PROPERTIES AUTOMOC ON)
+target_compile_definitions(aurry_ui_studio PRIVATE
+    $<$<CONFIG:Release>:QT_NO_DEBUG_OUTPUT>
+)
+if(AURRY_ENABLE_PCH)
+    target_precompile_headers(aurry_ui_studio REUSE_FROM aurry_ui_grid)
+endif()
 target_link_libraries(aurry_ui_studio
     PUBLIC aurry_core aurry_engine aurry_pipeline aurry_ingest aurry_ui_grid
            Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent Qt6::Svg Qt6::SvgWidgets
@@ -219,12 +262,25 @@ aurry_add_unit_test(test_core tests/test_core.cpp aurry_core)
 aurry_add_unit_test(test_engine tests/test_engine.cpp aurry_engine)
 aurry_add_unit_test(test_pipeline tests/test_pipeline.cpp aurry_pipeline)
 aurry_add_unit_test(test_ingest tests/test_ingest.cpp aurry_ingest)
+aurry_add_unit_test(test_cpp26_qt6 tests/test_cpp26_qt6.cpp aurry_ui_grid Qt6::Test)
 aurry_add_unit_test(test_ui_grid tests/test_ui_grid.cpp aurry_ui_grid Qt6::Test)
 aurry_add_unit_test(test_ui_studio tests/test_ui_studio.cpp aurry_ui_studio Qt6::Test)
 
-set_tests_properties(test_ui_grid test_ui_studio PROPERTIES
+set_tests_properties(test_cpp26_qt6 test_ui_grid test_ui_studio PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
+
+if(AURRY_ENABLE_IPO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT _aurry_ipo_ok OUTPUT _aurry_ipo_err)
+    if(_aurry_ipo_ok)
+        set_target_properties(aurry_core aurry_pipeline aurry_ui_grid aurry_ui_studio aurry PROPERTIES
+            INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE
+        )
+    else()
+        message(STATUS "Aurry IPO requested but unsupported: ${_aurry_ipo_err}")
+    endif()
+endif()
 
 # 允许 Wave 2 [verifier] 在 tests/integration/CMakeLists.txt 中独立注册端到端集成测试
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/CMakeLists.txt")

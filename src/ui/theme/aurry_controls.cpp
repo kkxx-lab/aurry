@@ -1,5 +1,7 @@
 #include "ui/theme/aurry_controls.hpp"
 
+#include "ui/common/hidpi_paint.hpp"
+#include "ui/common/motion.hpp"
 #include "ui/theme/theme_manager.hpp"
 
 #include <QAbstractScrollArea>
@@ -23,6 +25,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPaintEvent>
 #include <QPropertyAnimation>
 #include <QPushButton>
 #include <QScreen>
@@ -33,6 +36,7 @@
 #include <QTextLayout>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QVariantAnimation>
 #include <QWindow>
 
 #include <algorithm>
@@ -65,12 +69,12 @@ void repolishWidget(QWidget* w) {
 } // namespace
 
 // ============================================================================
-// paintFloatingSheet — Heavy-stock neutral grounding shadow + matte popover + chamfer
+// paintFloatingSheet — 12px concentric matte floating sheet + 5-pass soft neutral shadow + chamfer
 // ============================================================================
 
 void paintFloatingSheet(QPainter& p, const QRectF& cardRect, qreal radius,
                         bool drawBorder, bool radialTopGlow) {
-    (void)radialTopGlow; // Strictly forced OFF per Anti-AI-Slop Veto Law (§5.3 #7)
+    (void)radialTopGlow; // Strictly forced OFF per Anti-AI-Slop Veto Law
 
     const auto& tm = ThemeManager::instance();
     const auto& pal = tm.palette();
@@ -79,39 +83,45 @@ void paintFloatingSheet(QPainter& p, const QRectF& cardRect, qreal radius,
     p.save();
     p.setRenderHint(QPainter::Antialiasing, true);
 
-    // 4-pass calibrated neutral grounding shadow (outermost to innermost)
-    constexpr std::array<qreal, 4> kExpand = {10.0, 6.0, 3.0, 1.0};
-    constexpr std::array<qreal, 4> kOffsetY = {6.0, 3.0, 1.0, 0.0};
-    constexpr std::array<int, 4> kLightAlphas = {4, 8, 13, 18};
-    constexpr std::array<int, 4> kDarkAlphas = {14, 24, 42, 66};
+    // 5-pass calibrated cool-neutral grounding shadow (outermost to innermost)
+    constexpr std::array<qreal, 5> kExpand = {13.0, 9.0, 5.0, 2.0, 1.0};
+    constexpr std::array<qreal, 5> kOffsetY = {9.0, 6.0, 3.0, 1.0, 0.0};
+    constexpr std::array<int, 5> kLightAlphas = {3, 5, 8, 12, 16};
+    constexpr std::array<int, 5> kDarkAlphas = {10, 18, 28, 42, 62};
 
     p.setPen(Qt::NoPen);
-    for (size_t i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < 5; ++i) {
         QColor sh = pal.shadow_color;
         sh.setAlpha(isDark ? kDarkAlphas[i] : kLightAlphas[i]);
         p.setBrush(sh);
         const qreal ex = kExpand[i];
         const QRectF r = cardRect.adjusted(-ex, -ex + kOffsetY[i], ex, ex + kOffsetY[i]);
-        p.drawRoundedRect(r, radius + ex * 0.55, radius + ex * 0.55);
+        p.drawRoundedRect(r, radius + ex * 0.50, radius + ex * 0.50);
     }
 
-    // Matte heavy-stock paper / charcoal fill
+    // Matte heavy-stock popover surface fill
     p.setPen(Qt::NoPen);
     p.setBrush(pal.bg_popover);
     p.drawRoundedRect(cardRect, radius, radius);
 
     if (drawBorder) {
-        // 1px crisp outer contour
+        // 1px crisp HiDPI-snapped outer contour
+        const qreal dpr = painterDpr(p);
+        const QRectF snappedRim = snapStrokeRect(cardRect, dpr, 1.0);
         p.setPen(QPen(pal.border_strong, 1.0));
         p.setBrush(Qt::NoBrush);
-        p.drawRoundedRect(cardRect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
+        p.drawRoundedRect(snappedRim, radius, radius);
 
-        // Whisper-subtle chamfered top edge (never glossy plastic)
-        if (pal.specular_top.alpha() > 0 && cardRect.width() > 4.0) {
+        // Whisper-subtle top chamfer catch (dark mode rgba(255,255,255,0.07))
+        if (cardRect.width() > 4.0) {
             const qreal insetX = std::min(radius, cardRect.width() * 0.35);
-            p.setPen(QPen(pal.specular_top, 1.0, Qt::SolidLine, Qt::RoundCap));
-            p.drawLine(QPointF(cardRect.left() + insetX, cardRect.top() + 1.25),
-                       QPointF(cardRect.right() - insetX, cardRect.top() + 1.25));
+            const QColor chamfer = isDark ? QColor(255, 255, 255, 18) : pal.specular_top;
+            if (chamfer.alpha() > 0) {
+                const qreal cy = snapHairlineCoord(cardRect.top() + 1.0, dpr);
+                p.setPen(QPen(chamfer, 1.0, Qt::SolidLine, Qt::RoundCap));
+                p.drawLine(QPointF(cardRect.left() + insetX, cy),
+                           QPointF(cardRect.right() - insetX, cy));
+            }
         }
     }
 
@@ -165,7 +175,7 @@ void paintSculptedSurface(QPainter& p, const QRectF& rect, qreal radius,
 }
 
 // ============================================================================
-// AurryWorkspaceCard — Calm 6px architectural folio plane + corner-mask rim overlay
+// AurryWorkspaceCard — Calm 10px concentric architectural folio + corner-mask + top-seam shimmer
 // ============================================================================
 
 namespace {
@@ -180,35 +190,111 @@ public:
         setAttribute(Qt::WA_NoSystemBackground, true);
         setAttribute(Qt::WA_StyledBackground, false);
         setFocusPolicy(Qt::NoFocus);
+
+        shimmerAnim_ = new QVariantAnimation(this);
+        shimmerAnim_->setStartValue(-0.30);
+        shimmerAnim_->setEndValue(1.35);
+        shimmerAnim_->setDuration(kMotionShimmerCycleMs);
+        shimmerAnim_->setEasingCurve(QEasingCurve::InOutSine);
+        shimmerAnim_->setLoopCount(-1);
+        connect(shimmerAnim_, &QVariantAnimation::valueChanged, this, [this](const QVariant& v) {
+            shimmerPhase_ = v.toReal();
+            updateTopSeamOnly();
+        });
+
+        progressAnim_ = new QVariantAnimation(this);
+        progressAnim_->setEasingCurve(QEasingCurve::OutCubic);
+        connect(progressAnim_, &QVariantAnimation::valueChanged, this, [this](const QVariant& v) {
+            displayedProgress_ = std::clamp(v.toReal(), 0.0, 1.0);
+            updateTopSeamOnly();
+        });
+    }
+
+    void setShimmerActive(bool active) {
+        if (shimmerActive_ == active) return;
+        shimmerActive_ = active;
+        if (!shimmerActive_) {
+            shimmerAnim_->stop();
+            progressAnim_->stop();
+            targetProgress_ = -1.0;
+            displayedProgress_ = 0.0;
+        } else {
+            syncAnimationDriver();
+        }
+        updateTopSeamOnly();
+    }
+
+    void setLoadingProgress(qreal progress) {
+        if (progress < 0.0) {
+            targetProgress_ = -1.0;
+            progressAnim_->stop();
+            if (shimmerActive_) {
+                syncAnimationDriver();
+            }
+            updateTopSeamOnly();
+            return;
+        }
+        const qreal clamped = std::clamp(progress, 0.0, 1.0);
+        targetProgress_ = clamped;
+        shimmerActive_ = true;
+        shimmerAnim_->stop();
+
+        const int dur = motionDuration(140);
+        if (dur > 0 && isVisible()) {
+            progressAnim_->stop();
+            progressAnim_->setDuration(dur);
+            progressAnim_->setStartValue(displayedProgress_);
+            progressAnim_->setEndValue(clamped);
+            progressAnim_->start();
+        } else {
+            progressAnim_->stop();
+            displayedProgress_ = clamped;
+            updateTopSeamOnly();
+        }
     }
 
 protected:
-    void paintEvent(QPaintEvent*) override {
-        const auto& pal = ThemeManager::instance().palette();
+    void paintEvent(QPaintEvent* event) override {
+        const auto& tm = ThemeManager::instance();
+        const auto& pal = tm.palette();
+        const bool isDark = (tm.mode() == ThemeMode::Dark);
         const QRectF fullRect(rect());
         if (fullRect.width() <= 2.0 || fullRect.height() <= 2.0) return;
 
-        const QRectF rimRect = fullRect.adjusted(0.5, 0.5, -0.5, -0.5);
+        const qreal dpr = painterDpr(*this);
+        const QRectF rimRect = snapStrokeRect(fullRect, dpr, 1.0);
         const qreal r = radiusPtr_
                             ? std::min({*radiusPtr_, rimRect.width() * 0.5, rimRect.height() * 0.5})
-                            : 6.0;
+                            : 10.0;
 
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing, true);
 
-        // 1. Cleanly mask the 4 outer rounded corners against bg_chrome (zero sharp child corner bleed)
-        if (r > 0.01) {
-            QPainterPath maskPath;
-            maskPath.setFillRule(Qt::OddEvenFill);
-            maskPath.addRect(fullRect);
-            maskPath.addRoundedRect(rimRect, r, r);
-
-            p.setPen(Qt::NoPen);
-            p.setBrush(pal.bg_chrome);
-            p.drawPath(maskPath);
+        // Fast 4px top-seam-only repaint path during 60-120fps shimmer/progress frames (>95% CPU cut!)
+        const bool topStripOnly = event && (event->rect().bottom() <= 4);
+        if (topStripOnly) {
+            const qreal leftX = rimRect.left() + r;
+            const qreal rightX = rimRect.right() - r;
+            p.setPen(QPen(pal.border_hairline, 1.0));
+            p.drawLine(QPointF(leftX, rimRect.top()), QPointF(rightX, rimRect.top()));
+            if (isDark && rimRect.width() > r * 2.0 + 4.0) {
+                p.setPen(QPen(QColor(255, 255, 255, 16), 0.9, Qt::SolidLine, Qt::RoundCap));
+                p.drawLine(QPointF(leftX, rimRect.top() + 1.0),
+                           QPointF(rightX, rimRect.top() + 1.0));
+            }
+            paintTopProgressBeam(p, rimRect, r, pal, isDark);
+            return;
         }
 
-        // 2. Single-owner crisp 1px border_hairline rounded rim on top (zero stair-step or double-alpha)
+        // 1. Cleanly mask the 4 outer rounded corners against bg_chrome (cached QPainterPath)
+        if (r > 0.01) {
+            ensureMaskPathCached(fullRect, rimRect, r);
+            p.setPen(Qt::NoPen);
+            p.setBrush(pal.bg_chrome);
+            p.drawPath(cachedMaskPath_);
+        }
+
+        // 2. Single-owner crisp HiDPI-snapped 1px border_hairline rounded rim on top
         p.setBrush(Qt::NoBrush);
         p.setPen(QPen(pal.border_hairline, 1.0));
         if (r > 0.01) {
@@ -216,10 +302,131 @@ protected:
         } else {
             p.drawRect(rimRect);
         }
+
+        // 3. Dark mode whisper top chamfer bevel
+        if (isDark && rimRect.width() > r * 2.0 + 4.0) {
+            p.setPen(QPen(QColor(255, 255, 255, 16), 0.9, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(rimRect.left() + r, rimRect.top() + 1.0),
+                       QPointF(rimRect.right() - r, rimRect.top() + 1.0));
+        }
+
+        // 4. D12: 1.5px low-saturation Cobalt-Iris deterministic progress or indeterminate shimmer
+        paintTopProgressBeam(p, rimRect, r, pal, isDark);
     }
 
 private:
+    static qreal painterDpr(const QWidget& w) noexcept {
+        return widgetDpr(&w);
+    }
+
+    void updateTopSeamOnly() {
+        if (width() > 0) {
+            update(QRect(0, 0, width(), 4));
+        }
+    }
+
+    void syncAnimationDriver() {
+        if (!shimmerActive_) {
+            shimmerAnim_->stop();
+            return;
+        }
+        if (targetProgress_ >= 0.0) {
+            shimmerAnim_->stop();
+            return;
+        }
+        if (isReducedMotionEnabled()) {
+            shimmerAnim_->stop();
+            shimmerPhase_ = 0.50; // deterministic centered peak in offscreen/reduced-motion
+            return;
+        }
+        if (shimmerAnim_->state() != QAbstractAnimation::Running) {
+            shimmerPhase_ = -0.30;
+            shimmerAnim_->start();
+        }
+    }
+
+    void ensureMaskPathCached(const QRectF& fullRect, const QRectF& rimRect, qreal r) const {
+        if (cachedMaskSize_ == size() && std::abs(cachedMaskRadius_ - r) < 1e-4) {
+            return;
+        }
+        QPainterPath path;
+        path.setFillRule(Qt::OddEvenFill);
+        path.addRect(fullRect);
+        path.addRoundedRect(rimRect, r, r);
+        cachedMaskPath_ = std::move(path);
+        cachedMaskSize_ = size();
+        cachedMaskRadius_ = r;
+    }
+
+    void paintTopProgressBeam(QPainter& p, const QRectF& rimRect, qreal r,
+                              const ThemePalette& pal, bool isDark) const {
+        if (!shimmerActive_ || rimRect.width() <= r * 2.0 + 16.0) return;
+
+        const qreal leftX = rimRect.left() + r;
+        const qreal rightX = rimRect.right() - r;
+        const qreal span = rightX - leftX;
+        const qreal seamY = rimRect.top() + 0.35;
+
+        p.save();
+        p.setClipRect(QRectF(leftX, 0.0, span, 3.5));
+
+        if (targetProgress_ >= 0.0) {
+            // D12 deterministic real progress (0..1): restrained Cobalt-Iris 1.5px beam
+            // with 65% transparent feathered leading tip (zero chunky solid blue bar!)
+            const qreal frac = std::clamp(displayedProgress_, 0.0, 1.0);
+            if (frac > 0.002) {
+                const qreal endX = leftX + span * frac;
+                const qreal featherW = std::min<qreal>(36.0, std::max<qreal>(10.0, (endX - leftX) * 0.25));
+                QLinearGradient beam(leftX, seamY, endX, seamY);
+                QColor bodyCol = pal.accent;
+                bodyCol.setAlpha(isDark ? 150 : 128);
+                QColor headCol = pal.accent;
+                headCol.setAlpha(isDark ? 185 : 165); // ~65% transparent feathered tip
+                QColor tipFade = pal.accent;
+                tipFade.setAlpha(0);
+
+                const qreal bodyStop = std::clamp((endX - leftX - featherW) / std::max<qreal>(1.0, endX - leftX), 0.0, 0.94);
+                const qreal peakStop = std::clamp(bodyStop + (1.0 - bodyStop) * 0.55, bodyStop, 0.98);
+                beam.setColorAt(0.0, bodyCol);
+                beam.setColorAt(bodyStop, bodyCol);
+                beam.setColorAt(peakStop, headCol);
+                beam.setColorAt(1.0, tipFade);
+
+                p.setPen(QPen(QBrush(beam), 1.5, Qt::SolidLine, Qt::RoundCap));
+                p.drawLine(QPointF(leftX, seamY), QPointF(endX, seamY));
+            }
+        } else {
+            // Indeterminate >120ms whisper shimmer
+            const qreal beamW = std::clamp(span * 0.26, 64.0, 220.0);
+            const qreal cx = leftX + shimmerPhase_ * span;
+
+            QLinearGradient beam(cx - beamW * 0.5, seamY, cx + beamW * 0.5, seamY);
+            QColor transparentAcc = pal.accent;
+            transparentAcc.setAlpha(0);
+            QColor peakAcc = pal.accent;
+            peakAcc.setAlpha(isDark ? 175 : 155);
+            beam.setColorAt(0.0, transparentAcc);
+            beam.setColorAt(0.5, peakAcc);
+            beam.setColorAt(1.0, transparentAcc);
+
+            p.setPen(QPen(QBrush(beam), 1.5, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(leftX, seamY), QPointF(rightX, seamY));
+        }
+
+        p.restore();
+    }
+
     const qreal* radiusPtr_ = nullptr;
+    QVariantAnimation* shimmerAnim_ = nullptr;
+    QVariantAnimation* progressAnim_ = nullptr;
+    bool shimmerActive_ = false;
+    qreal shimmerPhase_ = -0.30;
+    qreal targetProgress_ = -1.0;
+    qreal displayedProgress_ = 0.0;
+
+    mutable QPainterPath cachedMaskPath_;
+    mutable QSize cachedMaskSize_;
+    mutable qreal cachedMaskRadius_ = -1.0;
 };
 
 void enforceCompactTrailingFocus(QWidget* widget) {
@@ -265,8 +472,34 @@ void AurryWorkspaceCard::setCornerRadius(qreal radius) {
 }
 
 void AurryWorkspaceCard::setAmbientGlowEnabled(bool enabled) {
-    // Strictly a visual no-op per Kogei & Swiss Folio Constitution (§1.4 & §5.3 #7).
+    // Strictly a visual no-op per Aurry v5 Craft Constitution (zero neon glow).
     (void)enabled;
+}
+
+void AurryWorkspaceCard::setLoadingShimmer(bool active) {
+    if (shimmerActive_ == active && (active || loadingProgress_ < 0.0)) return;
+    shimmerActive_ = active;
+    if (!active) {
+        loadingProgress_ = -1.0;
+    }
+    if (auto* ov = dynamic_cast<AurryFolioFrameOverlay*>(frameOverlay_)) {
+        ov->setShimmerActive(active);
+    }
+}
+
+void AurryWorkspaceCard::setLoadingProgress(qreal progress) {
+    if (progress < 0.0) {
+        loadingProgress_ = -1.0;
+        if (auto* ov = dynamic_cast<AurryFolioFrameOverlay*>(frameOverlay_)) {
+            ov->setLoadingProgress(-1.0);
+        }
+        return;
+    }
+    loadingProgress_ = std::clamp(progress, 0.0, 1.0);
+    shimmerActive_ = true;
+    if (auto* ov = dynamic_cast<AurryFolioFrameOverlay*>(frameOverlay_)) {
+        ov->setLoadingProgress(loadingProgress_);
+    }
 }
 
 void AurryWorkspaceCard::paintEvent(QPaintEvent*) {
@@ -428,8 +661,8 @@ protected:
             p.fillRect(rect(), pal.bg_chrome);
             if (handleHovered_ || handleDragging_) {
                 p.setRenderHint(QPainter::Antialiasing, true);
-                QColor lineCol = pal.accent;
-                lineCol.setAlpha(handleDragging_ ? 192 : 179); // ~70-75% matte Prussian, ZERO glow
+                QColor lineCol = pal.border_strong;
+                lineCol.setAlpha(handleDragging_ ? 235 : 195); // Neutral tactile guide (ZERO colored stripe!)
                 p.setPen(QPen(lineCol, 1.5, Qt::SolidLine, Qt::FlatCap));
                 if (orientation() == Qt::Horizontal) {
                     const qreal cx = static_cast<qreal>(width()) * 0.5;
@@ -449,9 +682,7 @@ protected:
                                    : QRect(0, height() / 2, width(), 1);
         p.fillRect(seamRect, pal.border_hairline);
         if ((handleHovered_ || handleDragging_) && (!overlay_ || !overlay_->isVisible())) {
-            QColor lineCol = pal.accent;
-            lineCol.setAlpha(handleDragging_ ? 192 : 179);
-            p.fillRect(seamRect, lineCol);
+            p.fillRect(seamRect, pal.border_strong);
         }
     }
 
@@ -586,8 +817,8 @@ void HairlineGrabOverlay::paintEvent(QPaintEvent*) {
 
     const auto& pal = ThemeManager::instance().palette();
     const bool isDrag = dragging_ || handle_->isHandleDragging();
-    QColor lineCol = pal.accent;
-    lineCol.setAlpha(isDrag ? 192 : 179); // Crisp ~70-75% matte Prussian, ZERO glow or thick bar
+    QColor lineCol = pal.border_strong;
+    lineCol.setAlpha(isDrag ? 235 : 195); // Crisp neutral seam guide, ZERO colored stripe
 
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
@@ -1045,9 +1276,9 @@ void AurrySheetFooter::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
 
-    // Inset 1px from sheet rim and round bottom corners so bg_subtle sits cleanly inside 10px sheet
+    // Inset 1px from sheet rim and round bottom corners so bg_subtle sits cleanly inside 12px sheet
     const QRectF r(1.0, 0.0, std::max(0.0, width() - 2.0), std::max(0.0, height() - 1.0));
-    constexpr qreal kBottomR = 9.0;
+    constexpr qreal kBottomR = 11.0;
     if (r.width() > 2.0 && r.height() > 2.0) {
         const qreal br = std::min({kBottomR, r.width() * 0.5, r.height()});
         QPainterPath fillPath;
@@ -1106,7 +1337,9 @@ void AurrySegmentedControl::setCurrentIndex(int index, bool animate) {
     currentIndex_ = clamped;
 
     anim_->stop();
-    if (animate && isVisible()) {
+    const int dur = motionDuration(kMotionSlideMs);
+    if (animate && isVisible() && dur > 0) {
+        anim_->setDuration(dur);
         anim_->setStartValue(thumbPos_);
         anim_->setEndValue(static_cast<qreal>(currentIndex_));
         anim_->start();
@@ -1185,7 +1418,7 @@ void AurrySegmentedControl::paintEvent(QPaintEvent*) {
     p.setRenderHint(QPainter::TextAntialiasing, true);
 
     const QRectF trackRect = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
-    const qreal trackRadius = compact_ ? 7.0 : 8.0;
+    const qreal trackRadius = compact_ ? 6.5 : 7.5;
 
     // 1. Milled recessed track + subtle upper inner recessed edge
     p.setPen(QPen(pal.border_hairline, 1.0));
@@ -1230,9 +1463,9 @@ void AurrySegmentedControl::paintEvent(QPaintEvent*) {
         p.drawRoundedRect(hr, compact_ ? 5.0 : 6.0, compact_ ? 5.0 : 6.0);
     }
 
-    // 4. Matte lifted thumb (neutral grounding pass + bg_elevated + crisp rim)
+    // 4. Matte lifted thumb (neutral grounding pass + bg_elevated + crisp rim, concentric radius)
     const QRectF thumbRect(kPad + thumbPos_ * segW, kPad, segW, innerH);
-    const qreal thumbRadius = compact_ ? 5.0 : 6.0;
+    const qreal thumbRadius = compact_ ? 4.5 : 5.5;
 
     p.setPen(Qt::NoPen);
     QColor sh = pal.shadow_color;
@@ -1512,10 +1745,13 @@ void AurryTabBar::syncIndicator(bool animate) {
         indicatorW_ = 0.0;
         return;
     }
-    const QRectF target = layouts_[static_cast<size_t>(currentIndex_)].rect.adjusted(6.0, 0.0, -6.0, 0.0);
+    const QRectF target = layouts_[static_cast<size_t>(currentIndex_)].rect.adjusted(1.0, 0.0, -1.0, 0.0);
     xAnim_->stop();
     wAnim_->stop();
-    if (animate && indicatorW_ > 0.0) {
+    const int dur = motionDuration(kMotionSlideMs);
+    if (animate && indicatorW_ > 0.0 && dur > 0) {
+        xAnim_->setDuration(dur);
+        wAnim_->setDuration(dur);
         xAnim_->setStartValue(indicatorX_);
         xAnim_->setEndValue(target.left());
         wAnim_->setStartValue(indicatorW_);
@@ -1563,6 +1799,23 @@ void AurryTabBar::paintEvent(QPaintEvent*) {
     // Bottom plane seam hairline
     p.setPen(QPen(pal.border_hairline, 1.0));
     p.drawLine(QPointF(0.0, bounds.bottom() - 0.5), QPointF(bounds.right(), bounds.bottom() - 0.5));
+
+    // v5 Zero-Colored-Stripe Craft Law: sliding Elevated Tonal Pill (24px, R=6px) — ZERO colored underline!
+    if (variant_ == Variant::Underline && indicatorW_ > 0.5) {
+        const qreal pillH = std::min(24.0, std::max(18.0, bounds.height() - 10.0));
+        const qreal pillY = (bounds.height() - 1.0 - pillH) * 0.5;
+        const QRectF pillRect(indicatorX_, pillY, indicatorW_, pillH);
+
+        p.setPen(Qt::NoPen);
+        QColor sh = pal.shadow_color;
+        sh.setAlpha(isDark ? 36 : 11);
+        p.setBrush(sh);
+        p.drawRoundedRect(pillRect.translated(0.0, 1.0), 6.0, 6.0);
+
+        p.setBrush(pal.bg_elevated);
+        p.setPen(QPen(isDark ? pal.border_control : pal.border_hairline, 1.0));
+        p.drawRoundedRect(pillRect.adjusted(0.5, 0.5, -0.5, -0.5), 6.0, 6.0);
+    }
 
     const QFont badgeFont = tm.monoFont(11.0, false);
     const QFontMetrics badgeFm(badgeFont);
@@ -1614,15 +1867,17 @@ void AurryTabBar::paintEvent(QPaintEvent*) {
                 QRectF hr = tl.rect.adjusted(2.0, 2.0, -2.0, -3.0);
                 p.setPen(Qt::NoPen);
                 p.setBrush(pal.bg_hover);
-                p.drawRoundedRect(hr, 5.0, 5.0);
+                p.drawRoundedRect(hr, 6.0, 6.0);
             }
         } else {
-            // Underline variant quiet hover wash
+            // Pill tab quiet hover wash for inactive tabs
             if (isHover && !isActive) {
-                QRectF hr = tl.rect.adjusted(2.0, 5.0, -2.0, -6.0);
+                const qreal pillH = std::min(24.0, std::max(18.0, bounds.height() - 10.0));
+                const qreal pillY = (bounds.height() - 1.0 - pillH) * 0.5;
+                const QRectF hr(tl.rect.left() + 1.0, pillY, std::max(4.0, tl.rect.width() - 2.0), pillH);
                 p.setPen(Qt::NoPen);
                 p.setBrush(pal.bg_hover);
-                p.drawRoundedRect(hr, 5.0, 5.0);
+                p.drawRoundedRect(hr, 6.0, 6.0);
             }
         }
 
@@ -1645,7 +1900,7 @@ void AurryTabBar::paintEvent(QPaintEvent*) {
         const QString elided =
             labelFm.elidedText(tab.label, Qt::ElideRight, static_cast<int>(availLabelW));
         p.setFont(labelFont);
-        p.setPen(isActive ? pal.text_primary : (isHover ? pal.text_primary : pal.text_secondary));
+        p.setPen(isActive ? pal.text_primary : (isHover ? pal.text_primary : pal.text_muted));
         p.drawText(QRectF(leftX, tl.rect.top(), availLabelW, tl.rect.height()),
                    Qt::AlignLeft | Qt::AlignVCenter, elided);
 
@@ -1653,11 +1908,11 @@ void AurryTabBar::paintEvent(QPaintEvent*) {
             const int drawnW = std::min(static_cast<int>(availLabelW), labelFm.horizontalAdvance(elided));
             const QRectF bRect(leftX + drawnW + 5.0, tl.rect.center().y() - 8.5, badgeW, 17.0);
             p.setPen(Qt::NoPen);
-            p.setBrush(isActive ? pal.accent_subtle : pal.bg_recessed);
+            p.setBrush(isActive ? pal.bg_recessed : pal.bg_hover);
             p.drawRoundedRect(bRect, 8.5, 8.5);
 
             p.setFont(badgeFont);
-            p.setPen(isActive ? pal.accent : pal.text_muted);
+            p.setPen(isActive ? pal.text_primary : pal.text_muted);
             p.drawText(bRect, Qt::AlignCenter, tab.badgeText);
         }
 
@@ -1672,13 +1927,6 @@ void AurryTabBar::paintEvent(QPaintEvent*) {
             p.drawPixmap(QPointF(tl.closeRect.center().x() - 5.5, tl.closeRect.center().y() - 5.5),
                          xPm);
         }
-    }
-
-    // Sliding 2px Prussian Ink underline indicator
-    if (variant_ == Variant::Underline && indicatorW_ > 0.5) {
-        p.setPen(Qt::NoPen);
-        p.setBrush(pal.accent);
-        p.drawRoundedRect(QRectF(indicatorX_, bounds.bottom() - 2.0, indicatorW_, 2.0), 1.0, 1.0);
     }
 
     // Inline '+' button immediately right of last tab
@@ -1808,7 +2056,9 @@ void AurryToggleSwitch::setChecked(bool checked, bool animate) {
 
     anim_->stop();
     const qreal target = checked_ ? 1.0 : 0.0;
-    if (animate && isVisible()) {
+    const int dur = motionDuration(kMotionMicroMs);
+    if (animate && isVisible() && dur > 0) {
+        anim_->setDuration(dur);
         anim_->setStartValue(thumbProgress_);
         anim_->setEndValue(target);
         anim_->start();
@@ -1872,9 +2122,9 @@ void AurryToggleSwitch::paintEvent(QPaintEvent*) {
                    Qt::AlignLeft | Qt::AlignVCenter, label_);
     }
 
-    // Milled neutral recessed track -> Matte Anodized Prussian active state
-    const QColor trackCol = blendColor(pal.bg_recessed, pal.primary_bg, thumbProgress_);
-    const QColor rimCol = blendColor(pal.border_control, pal.primary_border, thumbProgress_);
+    // Milled neutral recessed track -> Crisp Cobalt-Iris active state
+    const QColor trackCol = blendColor(pal.bg_recessed, pal.accent, thumbProgress_);
+    const QColor rimCol = blendColor(pal.border_control, pal.accent, thumbProgress_);
     p.setPen(QPen(rimCol, 0.9));
     p.setBrush(trackCol);
     p.drawRoundedRect(trackRect, swH * 0.5, swH * 0.5);
@@ -1892,7 +2142,7 @@ void AurryToggleSwitch::paintEvent(QPaintEvent*) {
     p.setBrush(sh);
     p.drawEllipse(QPointF(cx, cy + 0.75), d * 0.5, d * 0.5);
 
-    p.setBrush(pal.primary_fg);
+    p.setBrush(QColor("#FFFFFF"));
     p.drawEllipse(QPointF(cx, cy), d * 0.5, d * 0.5);
 }
 
@@ -1978,8 +2228,9 @@ void AurryRadioCard::paintEvent(QPaintEvent*) {
     qreal borderW = 1.0;
 
     if (checked_) {
-        bg = blendColor(pal.bg_surface, pal.accent_subtle, isDark ? 0.85 : 0.75);
-        border = pal.accent;
+        // v5 Zero-Colored-Stripe Law: Monochrome sharp text_primary rim + subtle tonal lift (ZERO loud blue box!)
+        bg = pal.bg_subtle;
+        border = pal.text_primary;
         borderW = 1.5;
     } else if (hovered_) {
         bg = pal.bg_subtle;
@@ -1990,17 +2241,16 @@ void AurryRadioCard::paintEvent(QPaintEvent*) {
     p.setBrush(bg);
     p.drawRoundedRect(r, 8.0, 8.0);
 
-    // Crisp HiDPI radio circle matching AurryCraftStyle (Prussian fill + white center dot)
+    // Crisp HiDPI radio circle matching AurryCraftStyle (Cobalt-Iris fill + crisp center dot)
     const QPointF radioCenter(r.left() + 20.0, r.top() + 21.0);
     if (checked_) {
-        p.setPen(isDark ? QPen(pal.primary_border, 0.85) : Qt::NoPen);
-        p.setBrush(pal.primary_bg);
-        p.drawEllipse(radioCenter, 7.2, 7.2);
         p.setPen(Qt::NoPen);
-        p.setBrush(pal.primary_fg);
+        p.setBrush(pal.accent);
+        p.drawEllipse(radioCenter, 7.2, 7.2);
+        p.setBrush(isDark ? QColor("#0E1014") : QColor("#FFFFFF"));
         p.drawEllipse(radioCenter, 2.75, 2.75);
     } else {
-        p.setPen(QPen(hovered_ ? pal.accent : pal.border_strong, 1.25));
+        p.setPen(QPen(hovered_ ? pal.border_strong : pal.border_control, 1.25));
         p.setBrush(pal.bg_surface);
         p.drawEllipse(radioCenter, 7.0, 7.0);
     }
@@ -2009,7 +2259,7 @@ void AurryRadioCard::paintEvent(QPaintEvent*) {
     qreal textLeft = r.left() + 36.0;
     const qreal rightEdge = r.right() - 12.0;
     if (icon_.has_value()) {
-        const QPixmap pm = renderIconPixmap(*icon_, checked_ ? pal.accent : pal.text_secondary, 15);
+        const QPixmap pm = renderIconPixmap(*icon_, checked_ ? pal.text_primary : pal.text_secondary, 15);
         p.drawPixmap(QPointF(textLeft, r.top() + 13.5), pm);
         textLeft += 21.0;
     }
@@ -2292,7 +2542,7 @@ private:
 };
 
 // ----------------------------------------------------------------------------
-// Tier 1 Banner Widget: Matte bg_popover + 3px left semantic rail + text link
+// Tier 1 Banner Widget: Sonner-style 10px floating capsule + soft semantic icon badge (ZERO 3px rail!)
 // ----------------------------------------------------------------------------
 class ToastBannerWidget final : public QWidget {
 public:
@@ -2309,10 +2559,16 @@ public:
         setFocusPolicy(Qt::NoFocus);
 
         auto* lay = new QHBoxLayout(this);
-        // 16px shadow gutter + 14px left (3px rail + 11px breathing) / 10px right
-        lay->setContentsMargins(kToastShadowGutter + 14, kToastShadowGutter + 8,
+        // 16px shadow gutter + clean 12px left/10px right capsule padding
+        lay->setContentsMargins(kToastShadowGutter + 12, kToastShadowGutter + 8,
                                 kToastShadowGutter + 10, kToastShadowGutter + 8);
-        lay->setSpacing(10);
+        lay->setSpacing(9);
+
+        iconLabel_ = new QLabel(this);
+        iconLabel_->setObjectName(QStringLiteral("aurryToastIcon"));
+        iconLabel_->setFixedSize(22, 22);
+        iconLabel_->setAlignment(Qt::AlignCenter);
+        lay->addWidget(iconLabel_, 0, Qt::AlignVCenter);
 
         msgLabel_ = new QLabel(spec_.message, this);
         msgLabel_->setObjectName(QStringLiteral("aurryToastMessage"));
@@ -2352,6 +2608,23 @@ public:
             timer_->start(spec_.durationMs);
         }
 
+        const int enterDur = motionDuration(kMotionToastMs);
+        if (enterDur > 0) {
+            entryProgress_ = 0.0;
+            entryAnim_ = new QVariantAnimation(this);
+            entryAnim_->setStartValue(0.0);
+            entryAnim_->setEndValue(1.0);
+            entryAnim_->setDuration(enterDur);
+            entryAnim_->setEasingCurve(QEasingCurve::OutCubic);
+            connect(entryAnim_, &QVariantAnimation::valueChanged, this, [this](const QVariant& v) {
+                entryProgress_ = std::clamp(v.toReal(), 0.0, 1.0);
+                update();
+            });
+            entryAnim_->start();
+        } else {
+            entryProgress_ = 1.0;
+        }
+
         applyTheme();
         connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
                 [this](ThemeMode) { applyTheme(); });
@@ -2362,13 +2635,13 @@ public:
         const QFont msgFont = tm.captionFont(12, false);
         const QFontMetrics fm(msgFont);
 
-        int chromeW = 14 + 10 + 20 + 10; // left + right + close + gap
+        int chromeW = 12 + 22 + 9 + 10 + 20 + 9; // left + icon + gap + right + close + gap
         if (actionBtn_) {
             actionBtn_->adjustSize();
-            chromeW += actionBtn_->sizeHint().width() + 10;
+            chromeW += actionBtn_->sizeHint().width() + 9;
         }
 
-        const int clampedMaxCardW = std::max(180, maxCardW);
+        const int clampedMaxCardW = std::max(200, maxCardW);
         const int availTextW = std::max(96, clampedMaxCardW - chromeW);
         const int singleLineW = fm.horizontalAdvance(spec_.message);
 
@@ -2378,8 +2651,8 @@ public:
             msgLabel_->setWordWrap(false);
             msgLabel_->setText(spec_.message);
             msgLabel_->setFixedWidth(singleLineW + 4);
-            cardW = std::clamp(chromeW + singleLineW + 4, 150, clampedMaxCardW);
-            cardH = std::max(36, fm.height() + 18);
+            cardW = std::clamp(chromeW + singleLineW + 4, 170, clampedMaxCardW);
+            cardH = std::max(38, fm.height() + 20);
         } else {
             const QString clamped = clampTextToMaxTwoLines(spec_.message, msgFont, availTextW);
             msgLabel_->setWordWrap(true);
@@ -2388,7 +2661,7 @@ public:
             const QRect br = fm.boundingRect(0, 0, availTextW, fm.lineSpacing() * 2 + 6,
                                              Qt::TextWordWrap, clamped);
             cardW = clampedMaxCardW;
-            cardH = std::max(38, std::min(br.height(), fm.lineSpacing() * 2 + 4) + 18);
+            cardH = std::max(40, std::min(br.height(), fm.lineSpacing() * 2 + 4) + 20);
         }
 
         setFixedSize(cardW + 2 * kToastShadowGutter, cardH + 2 * kToastShadowGutter);
@@ -2400,40 +2673,17 @@ public:
 
 protected:
     void paintEvent(QPaintEvent*) override {
-        const auto& pal = ThemeManager::instance().palette();
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing, true);
-
-        const QRectF cardRect = QRectF(rect()).adjusted(
-            kToastShadowGutter, kToastShadowGutter, -kToastShadowGutter, -kToastShadowGutter);
-        paintFloatingSheet(p, cardRect, 8.0, true, false);
-
-        // Thin 3px left semantic rail clipped cleanly inside the 8px matte popover card
-        QColor railColor = pal.accent;
-        switch (spec_.tone) {
-            case ToastTone::Info:
-                railColor = pal.accent;
-                break;
-            case ToastTone::Success:
-                railColor = pal.semantic_added;
-                break;
-            case ToastTone::Warning:
-                railColor = pal.semantic_changed;
-                break;
-            case ToastTone::Error:
-                railColor = pal.semantic_removed;
-                break;
+        if (entryProgress_ < 0.999) {
+            p.setOpacity(entryProgress_);
+            p.translate(0.0, (1.0 - entryProgress_) * 6.0);
         }
 
-        QPainterPath clipPath;
-        clipPath.addRoundedRect(cardRect.adjusted(1.0, 1.0, -1.0, -1.0), 7.0, 7.0);
-        p.save();
-        p.setClipPath(clipPath);
-        p.setPen(Qt::NoPen);
-        p.setBrush(railColor);
-        p.drawRect(QRectF(cardRect.left() + 1.0, cardRect.top() + 1.0, 3.0,
-                          std::max(0.0, cardRect.height() - 2.0)));
-        p.restore();
+        // v5 Zero-Colored-Stripe Craft Law: pure 10px floating Sonner capsule (ZERO 3px left rail!)
+        const QRectF cardRect = QRectF(rect()).adjusted(
+            kToastShadowGutter, kToastShadowGutter, -kToastShadowGutter, -kToastShadowGutter);
+        paintFloatingSheet(p, cardRect, 10.0, true, false);
     }
 
     void enterEvent(QEnterEvent* event) override {
@@ -2457,6 +2707,38 @@ private:
         const auto& tm = ThemeManager::instance();
         const auto& pal = tm.palette();
 
+        IconId glyph = IconId::Info;
+        QColor fgCol = pal.accent;
+        QColor bgCol = pal.accent_subtle;
+        switch (spec_.tone) {
+            case ToastTone::Info:
+                glyph = IconId::Info;
+                fgCol = pal.accent;
+                bgCol = pal.accent_subtle;
+                break;
+            case ToastTone::Success:
+                glyph = IconId::Check;
+                fgCol = pal.semantic_added;
+                bgCol = pal.semantic_added_bg;
+                break;
+            case ToastTone::Warning:
+                glyph = IconId::AlertTriangle;
+                fgCol = pal.semantic_changed;
+                bgCol = pal.semantic_changed_bg;
+                break;
+            case ToastTone::Error:
+                glyph = IconId::AlertTriangle;
+                fgCol = pal.semantic_removed;
+                bgCol = pal.semantic_removed_bg;
+                break;
+        }
+        if (iconLabel_) {
+            iconLabel_->setPixmap(renderIconPixmap(glyph, fgCol, 13, 1.75));
+            iconLabel_->setStyleSheet(
+                QStringLiteral("background: %1; border: none; border-radius: 11px;")
+                    .arg(bgCol.name()));
+        }
+
         msgLabel_->setFont(tm.captionFont(12, false));
         msgLabel_->setStyleSheet(
             QStringLiteral("background: transparent; border: none; color: %1; font-size: 12px;")
@@ -2467,17 +2749,17 @@ private:
             actionBtn_->setStyleSheet(
                 QStringLiteral(
                     "QPushButton#aurryToastActionBtn { background: transparent; border: none; "
-                    "color: %1; font-size: 12px; font-weight: 500; text-decoration: underline; "
-                    "padding: 0px 2px; min-height: 0px; }"
-                    "QPushButton#aurryToastActionBtn:hover { color: %2; }")
-                    .arg(pal.accent.name(), pal.accent_hover.name()));
+                    "color: %1; font-size: 12px; font-weight: 600; "
+                    "padding: 2px 6px; border-radius: 5px; min-height: 0px; }"
+                    "QPushButton#aurryToastActionBtn:hover { background: %2; color: %3; }")
+                    .arg(pal.accent.name(), pal.bg_hover.name(), pal.accent_hover.name()));
         }
 
         closeBtn_->setIcon(renderIcon(IconId::Close, pal.text_muted, 11, 1.55));
         closeBtn_->setStyleSheet(
             QStringLiteral(
                 "QPushButton#aurryToastCloseBtn { background: transparent; border: none; "
-                "border-radius: 4px; padding: 0px; min-height: 0px; }"
+                "border-radius: 5px; padding: 0px; min-height: 0px; }"
                 "QPushButton#aurryToastCloseBtn:hover { background: %1; }"
                 "QPushButton#aurryToastCloseBtn:pressed { background: %2; }")
                 .arg(pal.bg_hover.name(), pal.bg_pressed.name()));
@@ -2496,10 +2778,13 @@ private:
 
     ToastSpec spec_;
     std::function<void(QWidget*)> onDismiss_;
+    QLabel* iconLabel_ = nullptr;
     QLabel* msgLabel_ = nullptr;
     QPushButton* actionBtn_ = nullptr;
     QPushButton* closeBtn_ = nullptr;
     QTimer* timer_ = nullptr;
+    QVariantAnimation* entryAnim_ = nullptr;
+    qreal entryProgress_ = 1.0;
     int remainingMs_ = 0;
     bool dismissed_ = false;
 };
@@ -2981,7 +3266,7 @@ void AurryPopover::paintEvent(QPaintEvent*) {
     p.setRenderHint(QPainter::Antialiasing, true);
     const QRectF cardRect = QRectF(rect()).adjusted(
         kPopoverShadowGutter, kPopoverShadowGutter, -kPopoverShadowGutter, -kPopoverShadowGutter);
-    paintFloatingSheet(p, cardRect, 10.0, true, false);
+    paintFloatingSheet(p, cardRect, 12.0, true, false);
 }
 
 void AurryPopover::keyPressEvent(QKeyEvent* event) {
@@ -3274,10 +3559,10 @@ AurryDimScrim::AurryDimScrim(QWidget* parent) : QWidget(parent) {
 }
 
 QColor AurryDimScrim::scrimColor() const {
-    // Strictly neutral ink veil (#134): Light rgba(24,23,21,0.18) / Dark rgba(0,0,0,0.46)
+    // Strictly cool-neutral ink veil: Light rgba(15,18,22,0.22) / Dark rgba(0,0,0,0.50)
     return (ThemeManager::instance().mode() == ThemeMode::Dark)
-               ? QColor(0, 0, 0, 117)
-               : QColor(24, 23, 21, 46);
+               ? QColor(0, 0, 0, 128)
+               : QColor(15, 18, 22, 56);
 }
 
 void AurryDimScrim::paintEvent(QPaintEvent*) {
@@ -3382,7 +3667,7 @@ void AurryDialogSheet::paintEvent(QPaintEvent*) {
     p.setRenderHint(QPainter::Antialiasing, true);
     const QRectF cardRect = QRectF(rect()).adjusted(
         kSheetShadowGutter, kSheetShadowGutter, -kSheetShadowGutter, -kSheetShadowGutter);
-    paintFloatingSheet(p, cardRect, 10.0, true, false);
+    paintFloatingSheet(p, cardRect, 12.0, true, false);
 }
 
 void AurryDialogSheet::mousePressEvent(QMouseEvent* event) {

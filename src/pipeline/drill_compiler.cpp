@@ -56,10 +56,8 @@ bool is_rollup_placeholder_text(std::string_view text) noexcept {
     return text == "(小计)" || text == "(总计)" || text == "小计" || text == "总计";
 }
 
-} // namespace
-
-Result<std::string> DrillCompiler::compile_drill_through(const PipelineDef& pipeline,
-                                                         const DrillThroughRequest& req) {
+Result<std::vector<std::string>> build_drill_through_predicates(
+    const PipelineDef& pipeline, const DrillThroughRequest& req) {
     if (req.agg_step_index < 0 ||
         static_cast<size_t>(req.agg_step_index) >= pipeline.steps.size()) {
         return Error::make(ErrorCode::InvalidArgument, "穿透明细指定的聚合步骤下标越界");
@@ -74,10 +72,8 @@ Result<std::string> DrillCompiler::compile_drill_through(const PipelineDef& pipe
         return Error::make(ErrorCode::InvalidArgument, "聚合步骤规格数据无效");
     }
 
-    // 编译聚合步骤之前的全部前缀 CTE
-    AURRY_TRY(prefix, pipeline::compile_prefix_ctes(pipeline, req.agg_step_index - 1));
-
-    // 判断 ROLLUP 中哪些维度处于上卷小计/总计状态，避免误把上卷 NULL 当作数据真实 NULL
+    // 判断 ROLLUP / CUBE / GROUPING SETS 中哪些维度处于上卷小计/总计状态，
+    // 避免误把上卷 NULL 当作数据真实 NULL
     std::unordered_set<std::string> rolled_up_cols;
     std::optional<uint64_t> rollup_mask;
     for (const auto& [col, val] : req.group_filters) {
@@ -86,7 +82,7 @@ Result<std::string> DrillCompiler::compile_drill_through(const PipelineDef& pipe
         }
     }
 
-    if (agg_spec->mode == AggregateMode::GroupBy && agg_spec->rollup && !agg_spec->group_by.empty()) {
+    if (agg_spec->mode == AggregateMode::GroupBy && !agg_spec->group_by.empty()) {
         const size_t k = agg_spec->group_by.size();
         if (rollup_mask.has_value()) {
             // DuckDB GROUPING_ID(g0, g1, ..., g_{k-1}): 高位对应 g0，低位对应 g_{k-1}
@@ -96,7 +92,7 @@ Result<std::string> DrillCompiler::compile_drill_through(const PipelineDef& pipe
                     rolled_up_cols.insert(agg_spec->group_by[j]);
                 }
             }
-        } else {
+        } else if (agg_spec->rollup) {
             // 未传入 _rollup_level 时，按 ROLLUP 后缀上卷语义优雅跳过尾随 NULL 或小计/总计占位符
             std::unordered_map<std::string, const CellValue*> filter_map;
             for (const auto& [col, val] : req.group_filters) {
@@ -135,6 +131,17 @@ Result<std::string> DrillCompiler::compile_drill_through(const PipelineDef& pipe
         predicates.push_back("(CAST(" + quote_ident(req.pivot_filter->first) +
                              " AS VARCHAR) = " + quote_literal(req.pivot_filter->second) + ")");
     }
+    return predicates;
+}
+
+} // namespace
+
+Result<std::string> DrillCompiler::compile_drill_through(const PipelineDef& pipeline,
+                                                         const DrillThroughRequest& req) {
+    AURRY_TRY(predicates, build_drill_through_predicates(pipeline, req));
+
+    // 编译聚合步骤之前的全部前缀 CTE
+    AURRY_TRY(prefix, pipeline::compile_prefix_ctes(pipeline, req.agg_step_index - 1));
 
     std::string sql = "WITH\n";
     for (size_t i = 0; i < prefix.cte_blocks.size(); ++i) {
@@ -143,6 +150,34 @@ Result<std::string> DrillCompiler::compile_drill_through(const PipelineDef& pipe
     }
     sql += ",\n-- 聚合前明细数据源\n_pre_agg AS (\n    SELECT *\n    FROM " + prefix.last_cte + "\n)";
     sql += "\nSELECT *\nFROM _pre_agg";
+    if (!predicates.empty()) {
+        sql += "\nWHERE ";
+        for (size_t i = 0; i < predicates.size(); ++i) {
+            if (i > 0) sql += "\n    AND ";
+            sql += predicates[i];
+        }
+    }
+    return sql;
+}
+
+Result<std::string> DrillCompiler::compile_drill_through_from_memo(
+    const PipelineDef& pipeline,
+    const DrillThroughRequest& req,
+    std::string_view pre_agg_memo_relation) {
+    if (pre_agg_memo_relation.empty()) {
+        return compile_drill_through(pipeline, req);
+    }
+    AURRY_TRY(predicates, build_drill_through_predicates(pipeline, req));
+
+    std::string sql =
+        "WITH\n"
+        "-- 记忆化聚合前明细数据源\n"
+        "_pre_agg AS (\n"
+        "    SELECT *\n"
+        "    FROM " + pipeline::quote_relation(pre_agg_memo_relation) + "\n"
+        ")\n"
+        "SELECT *\n"
+        "FROM _pre_agg";
     if (!predicates.empty()) {
         sql += "\nWHERE ";
         for (size_t i = 0; i < predicates.size(); ++i) {

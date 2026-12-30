@@ -304,7 +304,18 @@ void testAllEightStepEditors(IQueryEngine* engine, IPipelineCompiler* compiler) 
 
         PipelineStep init{"stp_2", StepKind::Filter, "组合筛选", true, spec};
         FilterStepDialog dlg(ctx, &init);
-        // 验证 v4 底部实时人类可读筛选摘要条
+        // 验证 v5 draftChanged 信号用于 LivePreviewController 防抖触发
+        int draftSignals = 0;
+        if (auto* ed = dlg.editorWidget()) {
+            QObject::connect(ed, &StepEditorWidget::draftChanged, ed, [&]() { ++draftSignals; });
+            if (auto* valEdit = ed->findChild<QLineEdit*>()) {
+                valEdit->setText(QStringLiteral("999"));
+            }
+        }
+        AURRY_EXPECT_TRUE(draftSignals >= 1);
+        // 恢复原 spec 校验往返
+        dlg.setSpec(spec);
+        // 验证 v4/v5 实时人类可读筛选摘要条
         const QString liveSum = dlg.liveSummaryText();
         AURRY_EXPECT_TRUE(liveSum.contains(QStringLiteral("amount")));
         AURRY_EXPECT_TRUE(liveSum.contains(QStringLiteral("budget")));
@@ -390,9 +401,21 @@ void testAllEightStepEditors(IQueryEngine* engine, IPipelineCompiler* compiler) 
         PipelineStep out = dlg.buildStep();
         const auto& as = std::get<AggregatePivotSpec>(out.spec);
         AURRY_EXPECT_TRUE(as.rollup);
+        AURRY_EXPECT_TRUE(as.grouping_mode == GroupingMode::Rollup);
         AURRY_EXPECT_EQ(as.group_by.size(), 2u);
         AURRY_EXPECT_EQ(as.aggregations.size(), 3u);
         AURRY_EXPECT_TRUE(as.having.has_value());
+
+        // v5 D11: CUBE 全维交叉小计 3 态下拉往返校验
+        AggregatePivotSpec cubeSpec = spec;
+        cubeSpec.rollup = false;
+        cubeSpec.grouping_mode = GroupingMode::Cube;
+        AggregatePivotStepDialog cubeDlg(ctx);
+        cubeDlg.setSpec(cubeSpec);
+        const PipelineStep cubeStepOut = cubeDlg.buildStep();
+        const auto& cubeOut = std::get<AggregatePivotSpec>(cubeStepOut.spec);
+        AURRY_EXPECT_TRUE(cubeOut.grouping_mode == GroupingMode::Cube);
+        AURRY_EXPECT_FALSE(cubeOut.rollup);
     }
 
     // 5. JoinSetOpStepDialog + 真实异步关联匹配率与扇出膨胀预检！
@@ -466,6 +489,19 @@ void testAllEightStepEditors(IQueryEngine* engine, IPipelineCompiler* compiler) 
             AURRY_EXPECT_FALSE(neOut.keys[0].null_safe);
             AURRY_EXPECT_TRUE(neOut.keys[1].op == JoinOp::Neq);
         }
+
+        // v5 D11: ASOF LEFT JOIN 往返校验
+        JoinSetOpSpec asofSpec;
+        asofSpec.mode = JoinSetMode::Join;
+        asofSpec.right_source = "dim_region";
+        asofSpec.join_type = JoinType::AsofLeft;
+        asofSpec.keys = {JoinKeyPair{"region", "region", false, JoinOp::Gte}};
+        JoinSetOpStepDialog asofDlg(ctx);
+        asofDlg.setSpec(asofSpec);
+        const PipelineStep asofStepOut = asofDlg.buildStep();
+        const auto& asofOut = std::get<JoinSetOpSpec>(asofStepOut.spec);
+        AURRY_EXPECT_TRUE(asofOut.join_type == JoinType::AsofLeft);
+        AURRY_EXPECT_EQ(asofOut.keys.size(), 1u);
     }
 
     // 6. DedupeSampleStepDialog
@@ -1458,15 +1494,27 @@ void testHarmonyInvariantsAndShowcase(IQueryEngine* engine,
     }
 
     auto* topBar = win.findChild<QWidget*>(QStringLiteral("studioTopBar"));
+    auto* topLeftZone = win.findChild<QWidget*>(QStringLiteral("topBarLeftZone"));
     auto* topRightZone = win.findChild<QWidget*>(QStringLiteral("topBarRightZone"));
     auto* viewModeSeg = topBar ? topBar->findChild<AurrySegmentedControl*>() : nullptr;
     auto* cmdPaletteBtn = topBar ? topBar->findChild<QPushButton*>(QStringLiteral("cmdPalettePill"))
                                  : nullptr;
     QPushButton* importBtn = nullptr;
+    QPushButton* catalogToggleBtn = nullptr;
     if (topRightZone) {
         for (auto* b : topRightZone->findChildren<QPushButton*>()) {
             if (b->text() == QStringLiteral("导入")) {
                 importBtn = b;
+            } else if (b->toolTip().contains(QStringLiteral("数据目录"))) {
+                catalogToggleBtn = b;
+            }
+        }
+    }
+    QLabel* brandLogoLbl = nullptr;
+    if (topLeftZone) {
+        for (auto* l : topLeftZone->findChildren<QLabel*>()) {
+            if (!l->pixmap().isNull()) {
+                brandLogoLbl = l;
                 break;
             }
         }
@@ -1475,6 +1523,16 @@ void testHarmonyInvariantsAndShowcase(IQueryEngine* engine,
     auto* statusMetrics = win.findChild<QLabel*>(QStringLiteral("statusMetricsLabel"));
 
     AURRY_EXPECT_TRUE(topBar != nullptr);
+    AURRY_EXPECT_TRUE(topLeftZone != nullptr);
+    AURRY_EXPECT_TRUE(brandLogoLbl != nullptr);
+    AURRY_EXPECT_TRUE(catalogToggleBtn != nullptr);
+    // v5 D1: 最左上角 BrandMark 绝对主权（位于极左，且严格位于右侧目录切换键左侧）
+    if (brandLogoLbl && catalogToggleBtn) {
+        const int logoX = brandLogoLbl->mapTo(topBar, QPoint(0, 0)).x();
+        const int toggleX = catalogToggleBtn->mapTo(topBar, QPoint(0, 0)).x();
+        AURRY_EXPECT_TRUE(logoX <= 20);
+        AURRY_EXPECT_TRUE(logoX < toggleX);
+    }
     AURRY_EXPECT_TRUE(viewModeSeg != nullptr);
     AURRY_EXPECT_TRUE(cmdPaletteBtn != nullptr);
     AURRY_EXPECT_TRUE(importBtn != nullptr);
@@ -1656,6 +1714,14 @@ void testHarmonyInvariantsAndShowcase(IQueryEngine* engine,
     const QString diffModeStatus = statusMetrics->text();
     AURRY_EXPECT_TRUE(diffModeStatus.contains(QStringLiteral("orders_snapshot_a")));
     AURRY_EXPECT_FALSE(diffModeStatus.contains(QStringLiteral("新增"))); // 不重复 4 项 KPI 计数
+    // v5 D7: 验证 TableDiffView 自动启用 34px 紧凑表头模式
+    if (diffView) {
+        auto* diffHdr = diffView->findChild<ProfileHeaderView*>();
+        AURRY_EXPECT_TRUE(diffHdr != nullptr);
+        if (diffHdr) {
+            AURRY_EXPECT_EQ(diffHdr->height(), 34);
+        }
+    }
 
     // Showcase 09: Table Diff Light (40px command bar + 50px ledger KPI + 4px composition bar)
     if (saveShowcase) {
@@ -1879,11 +1945,11 @@ void testHarmonyInvariantsAndShowcase(IQueryEngine* engine,
         AURRY_EXPECT_TRUE(win.grab().save(
             showcaseDir.filePath(QStringLiteral("05_analysis_chart_light.png"))));
 
-        // 06: Non-Modal Step Drawer Light (Filter step beside live DataGridView, zero scrim)
+        // 06: Non-Modal Step Drawer Light (1440px 自动收起左目录释放宽幅实时网格 + 无彩条抽屉 + 实时预览读数)
         win.setActiveSheetChartVisible(false);
         win.setInspectorVisible(false);
         win.openStepEditorDrawer(StepKind::Filter, 0);
-        pumpEventsMs(260);
+        pumpEventsMs(320);
         AURRY_EXPECT_TRUE(win.grab().save(
             showcaseDir.filePath(QStringLiteral("06_nonmodal_drawer_light.png"))));
         win.closeStepEditorDrawer(false);

@@ -1,6 +1,9 @@
 #include "ui/studio/sql_workbench.hpp"
 
 #include "core/sql_utils.hpp"
+#include "ui/common/fast_format.hpp"
+#include "ui/common/hidpi_paint.hpp"
+#include "ui/common/motion.hpp"
 #include "ui/grid/data_grid_view.hpp"
 #include "ui/studio/export_dialog.hpp"
 #include "ui/studio/studio_helpers.hpp"
@@ -18,16 +21,20 @@
 #include <QHeaderView>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QListView>
 #include <QMenu>
 #include <QMetaObject>
+#include <QModelIndex>
 #include <QPainter>
 #include <QPointer>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollBar>
 #include <QSet>
+#include <QSignalBlocker>
 #include <QStackedWidget>
-#include <QStringListModel>
+#include <QStandardItem>
+#include <QStandardItemModel>
 #include <QStyle>
 #include <QStyleOptionViewItem>
 #include <QStyledItemDelegate>
@@ -35,12 +42,16 @@
 #include <QTextBlock>
 #include <QTextBlockFormat>
 #include <QTextCursor>
+#include <QTimer>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <functional>
+#include <utility>
 
 namespace aurry::ui {
 
@@ -53,7 +64,11 @@ constexpr int kExplainRoleCardRatio = Qt::UserRole + 4;
 constexpr int kExplainRoleCardText = Qt::UserRole + 5;
 constexpr int kExplainRowHeight = 34;
 
-const QStringList& duckDbKeywords() {
+constexpr int kCompletionRoleType = Qt::UserRole + 1;
+constexpr int kCompletionRoleStartPos = Qt::UserRole + 2;
+constexpr int kCompletionRowHeight = 28;
+
+const QStringList& builtinDuckDbKeywords() {
     static const QStringList kWords = {
         QStringLiteral("SELECT"),     QStringLiteral("FROM"),       QStringLiteral("WHERE"),
         QStringLiteral("GROUP"),      QStringLiteral("BY"),         QStringLiteral("ORDER"),
@@ -62,6 +77,7 @@ const QStringList& duckDbKeywords() {
         QStringLiteral("JOIN"),       QStringLiteral("LEFT"),       QStringLiteral("RIGHT"),
         QStringLiteral("INNER"),      QStringLiteral("OUTER"),      QStringLiteral("FULL"),
         QStringLiteral("CROSS"),      QStringLiteral("SEMI"),       QStringLiteral("ANTI"),
+        QStringLiteral("ASOF"),       QStringLiteral("POSITIONAL"), QStringLiteral("NATURAL"),
         QStringLiteral("ON"),         QStringLiteral("USING"),      QStringLiteral("UNION"),
         QStringLiteral("ALL"),        QStringLiteral("INTERSECT"),  QStringLiteral("EXCEPT"),
         QStringLiteral("DISTINCT"),   QStringLiteral("CASE"),       QStringLiteral("WHEN"),
@@ -71,15 +87,21 @@ const QStringList& duckDbKeywords() {
         QStringLiteral("TRUE"),       QStringLiteral("FALSE"),      QStringLiteral("BETWEEN"),
         QStringLiteral("LIKE"),       QStringLiteral("ILIKE"),      QStringLiteral("OVER"),
         QStringLiteral("PARTITION"),  QStringLiteral("WINDOW"),     QStringLiteral("FILTER"),
-        QStringLiteral("ROWS"),       QStringLiteral("RANGE"),      QStringLiteral("UNBOUNDED"),
-        QStringLiteral("PRECEDING"),  QStringLiteral("FOLLOWING"),  QStringLiteral("CURRENT"),
-        QStringLiteral("ROW"),        QStringLiteral("QUALIFY"),    QStringLiteral("PIVOT"),
-        QStringLiteral("UNPIVOT"),    QStringLiteral("ROLLUP"),     QStringLiteral("CUBE"),
-        QStringLiteral("EXCLUDE"),    QStringLiteral("REPLACE"),    QStringLiteral("SAMPLE"),
-        QStringLiteral("REPEATABLE"), QStringLiteral("CREATE"),     QStringLiteral("TABLE"),
-        QStringLiteral("VIEW"),       QStringLiteral("DROP"),       QStringLiteral("INSERT"),
+        QStringLiteral("ROWS"),       QStringLiteral("RANGE"),      QStringLiteral("GROUPS"),
+        QStringLiteral("UNBOUNDED"),  QStringLiteral("PRECEDING"),  QStringLiteral("FOLLOWING"),
+        QStringLiteral("CURRENT"),    QStringLiteral("ROW"),        QStringLiteral("QUALIFY"),
+        QStringLiteral("PIVOT"),      QStringLiteral("UNPIVOT"),    QStringLiteral("ROLLUP"),
+        QStringLiteral("CUBE"),       QStringLiteral("GROUPING"),   QStringLiteral("SETS"),
+        QStringLiteral("EXCLUDE"),    QStringLiteral("REPLACE"),    QStringLiteral("COLUMNS"),
+        QStringLiteral("SAMPLE"),     QStringLiteral("RESERVOIR"),  QStringLiteral("REPEATABLE"),
+        QStringLiteral("CREATE"),     QStringLiteral("TABLE"),      QStringLiteral("VIEW"),
+        QStringLiteral("TEMP"),       QStringLiteral("TEMPORARY"),  QStringLiteral("MACRO"),
+        QStringLiteral("DROP"),       QStringLiteral("ALTER"),      QStringLiteral("INSERT"),
         QStringLiteral("INTO"),       QStringLiteral("VALUES"),     QStringLiteral("UPDATE"),
-        QStringLiteral("SET"),        QStringLiteral("DELETE"),     QStringLiteral("EXPLAIN"),
+        QStringLiteral("SET"),        QStringLiteral("DELETE"),     QStringLiteral("COPY"),
+        QStringLiteral("TO"),         QStringLiteral("ATTACH"),     QStringLiteral("DETACH"),
+        QStringLiteral("CHECKPOINT"), QStringLiteral("PRAGMA"),     QStringLiteral("SUMMARIZE"),
+        QStringLiteral("DESCRIBE"),   QStringLiteral("SHOW"),       QStringLiteral("EXPLAIN"),
         QStringLiteral("ANALYZE"),    QStringLiteral("ASC"),        QStringLiteral("DESC"),
         QStringLiteral("NULLS"),      QStringLiteral("FIRST"),      QStringLiteral("LAST"),
         QStringLiteral("CAST"),       QStringLiteral("TRY_CAST"),   QStringLiteral("NAME"),
@@ -88,39 +110,227 @@ const QStringList& duckDbKeywords() {
     return kWords;
 }
 
-const QStringList& duckDbFunctions() {
+const QStringList& builtinDuckDbFunctions() {
     static const QStringList kFuncs = {
-        QStringLiteral("COUNT"),          QStringLiteral("SUM"),
-        QStringLiteral("AVG"),            QStringLiteral("MIN"),
-        QStringLiteral("MAX"),            QStringLiteral("MEDIAN"),
-        QStringLiteral("STDDEV"),         QStringLiteral("QUANTILE_CONT"),
-        QStringLiteral("STRING_AGG"),     QStringLiteral("COALESCE"),
-        QStringLiteral("NULLIF"),         QStringLiteral("ROW_NUMBER"),
-        QStringLiteral("RANK"),           QStringLiteral("DENSE_RANK"),
-        QStringLiteral("NTILE"),          QStringLiteral("LAG"),
-        QStringLiteral("LEAD"),           QStringLiteral("FIRST_VALUE"),
-        QStringLiteral("LAST_VALUE"),     QStringLiteral("TRIM"),
-        QStringLiteral("LTRIM"),          QStringLiteral("RTRIM"),
-        QStringLiteral("UPPER"),          QStringLiteral("LOWER"),
-        QStringLiteral("LENGTH"),         QStringLiteral("SUBSTR"),
-        QStringLiteral("SPLIT_PART"),     QStringLiteral("REGEXP_MATCHES"),
-        QStringLiteral("REGEXP_REPLACE"), QStringLiteral("STRFTIME"),
-        QStringLiteral("DATE_TRUNC"),     QStringLiteral("DATE_PART"),
-        QStringLiteral("QUARTER"),        QStringLiteral("YEAR"),
-        QStringLiteral("MONTH"),          QStringLiteral("DAY"),
-        QStringLiteral("ABS"),            QStringLiteral("ROUND"),
-        QStringLiteral("CEIL"),           QStringLiteral("FLOOR"),
-        QStringLiteral("HASH"),           QStringLiteral("CONCAT_WS"),
-        QStringLiteral("LIST_FILTER"),    QStringLiteral("ARRAY_TO_STRING"),
-        QStringLiteral("GROUPING_ID"),    QStringLiteral("GREATEST"),
-        QStringLiteral("LEAST"),          QStringLiteral("READ_CSV"),
-        QStringLiteral("READ_PARQUET"),   QStringLiteral("READ_JSON"),
+        QStringLiteral("COUNT"),                 QStringLiteral("SUM"),
+        QStringLiteral("AVG"),                   QStringLiteral("MIN"),
+        QStringLiteral("MAX"),                   QStringLiteral("MEDIAN"),
+        QStringLiteral("STDDEV"),                QStringLiteral("QUANTILE_CONT"),
+        QStringLiteral("APPROX_COUNT_DISTINCT"), QStringLiteral("APPROX_QUANTILE"),
+        QStringLiteral("APPROX_TOP_K"),          QStringLiteral("HISTOGRAM"),
+        QStringLiteral("STRING_AGG"),            QStringLiteral("COALESCE"),
+        QStringLiteral("NULLIF"),                QStringLiteral("ROW_NUMBER"),
+        QStringLiteral("RANK"),                  QStringLiteral("DENSE_RANK"),
+        QStringLiteral("NTILE"),                 QStringLiteral("LAG"),
+        QStringLiteral("LEAD"),                  QStringLiteral("FIRST_VALUE"),
+        QStringLiteral("LAST_VALUE"),            QStringLiteral("TRIM"),
+        QStringLiteral("LTRIM"),                 QStringLiteral("RTRIM"),
+        QStringLiteral("UPPER"),                 QStringLiteral("LOWER"),
+        QStringLiteral("LENGTH"),                QStringLiteral("SUBSTR"),
+        QStringLiteral("SPLIT_PART"),            QStringLiteral("REGEXP_MATCHES"),
+        QStringLiteral("REGEXP_REPLACE"),        QStringLiteral("STRFTIME"),
+        QStringLiteral("DATE_TRUNC"),            QStringLiteral("DATE_PART"),
+        QStringLiteral("QUARTER"),               QStringLiteral("YEAR"),
+        QStringLiteral("MONTH"),                 QStringLiteral("DAY"),
+        QStringLiteral("ABS"),                   QStringLiteral("ROUND"),
+        QStringLiteral("CEIL"),                  QStringLiteral("FLOOR"),
+        QStringLiteral("HASH"),                  QStringLiteral("CONCAT_WS"),
+        QStringLiteral("LIST_FILTER"),           QStringLiteral("ARRAY_TO_STRING"),
+        QStringLiteral("GROUPING_ID"),           QStringLiteral("GREATEST"),
+        QStringLiteral("LEAST"),                 QStringLiteral("READ_CSV"),
+        QStringLiteral("READ_PARQUET"),          QStringLiteral("READ_JSON"),
+        QStringLiteral("READ_JSON_AUTO"),        QStringLiteral("PARQUET_FILE_METADATA"),
+        QStringLiteral("SQL_AUTO_COMPLETE"),     QStringLiteral("DUCKDB_MEMORY"),
     };
     return kFuncs;
 }
 
+std::string toUpperAscii(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (char ch : sv) {
+        if (ch >= 'a' && ch <= 'z') {
+            out.push_back(static_cast<char>(ch - 'a' + 'A'));
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+QString completionTypeLabelZh(std::string_view typeTag) {
+    if (typeTag == "table") return QStringLiteral("表");
+    if (typeTag == "column") return QStringLiteral("列");
+    if (typeTag == "scalar_function" || typeTag == "table_function" || typeTag == "function") {
+        return QStringLiteral("函数");
+    }
+    if (typeTag == "keyword") return QStringLiteral("关键字");
+    if (typeTag == "type") return QStringLiteral("类型");
+    if (typeTag == "schema" || typeTag == "database") return QStringLiteral("模式");
+    if (typeTag == "setting") return QStringLiteral("配置");
+    return {};
+}
+
+// 查找当前光标所在语句在文档中的起始字符索引（跳过引号与注释，确保多语句标签页中 autocomplete 精准聚焦当前语句）
+int findCurrentStatementStartPos(const QString& doc, int cursorPos) {
+    const int limit = std::clamp(cursorPos, 0, static_cast<int>(doc.size()));
+    int stmtStart = 0;
+    int i = 0;
+    while (i < limit) {
+        const QChar c = doc[i];
+        if (c == QLatin1Char('-') && i + 1 < limit && doc[i + 1] == QLatin1Char('-')) {
+            i += 2;
+            while (i < limit && doc[i] != QLatin1Char('\n')) ++i;
+            continue;
+        }
+        if (c == QLatin1Char('/') && i + 1 < limit && doc[i + 1] == QLatin1Char('*')) {
+            i += 2;
+            while (i + 1 < limit && !(doc[i] == QLatin1Char('*') && doc[i + 1] == QLatin1Char('/'))) {
+                ++i;
+            }
+            if (i + 1 < limit) i += 2;
+            else break;
+            continue;
+        }
+        if (c == QLatin1Char('\'') || c == QLatin1Char('"')) {
+            const QChar quote = c;
+            ++i;
+            while (i < limit) {
+                if (doc[i] == quote) {
+                    if (i + 1 < limit && doc[i + 1] == quote) {
+                        i += 2;
+                    } else {
+                        ++i;
+                        break;
+                    }
+                } else {
+                    ++i;
+                }
+            }
+            continue;
+        }
+        if (c == QLatin1Char(';')) {
+            stmtStart = i + 1;
+        }
+        ++i;
+    }
+    while (stmtStart < limit && doc[stmtStart].isSpace()) {
+        ++stmtStart;
+    }
+    return stmtStart;
+}
+
+// 从 DuckDB ExtraInfo["candidates"] 解析首个 Did-You-Mean 候选（无 qualifier 错词自动剥离表前缀）
+QString extractFirstDidYouMeanCandidate(const QString& candidatesRaw, const QString& offending) {
+    const QString trimmed = candidatesRaw.trimmed();
+    if (trimmed.isEmpty()) return {};
+
+    QString first;
+    for (int i = 0; i < trimmed.size(); ++i) {
+        const QChar ch = trimmed[i];
+        if (ch == QLatin1Char(',') || ch == QLatin1Char('\n') || ch == QLatin1Char(';')) {
+            break;
+        }
+        first.append(ch);
+    }
+    first = first.trimmed();
+    if (first.isEmpty()) return {};
+
+    // 去除外层引号以便比较，若原错词不含点号则去掉候选中的 "table." 限定前缀
+    auto stripQuotes = [](QString s) {
+        if (s.size() >= 2 && s.front() == QLatin1Char('"') && s.back() == QLatin1Char('"')) {
+            s = s.mid(1, s.size() - 2);
+        }
+        return s;
+    };
+
+    const bool offendingQualified = offending.contains(QLatin1Char('.'));
+    if (!offendingQualified) {
+        const qsizetype lastDot = first.lastIndexOf(QLatin1Char('.'));
+        if (lastDot >= 0 && lastDot + 1 < first.size()) {
+            first = first.mid(lastDot + 1).trimmed();
+        }
+    }
+    return stripQuotes(first);
+}
+
 // ============================================================================
-// LineNumberGutter + Editorial 22px Line-Height Keeper for SqlCodeEditor
+// SqlCompletionPopupDelegate — D13 10px Rounded Popover, Neutral Pill Selection, Zero Colored Boxes
+// ============================================================================
+
+class SqlCompletionPopupDelegate final : public QStyledItemDelegate {
+public:
+    explicit SqlCompletionPopupDelegate(QObject* parent = nullptr) : QStyledItemDelegate(parent) {}
+
+    QSize sizeHint(const QStyleOptionViewItem& /*option*/,
+                   const QModelIndex& index) const override {
+        const auto& tm = ThemeManager::instance();
+        const QString text = index.data(Qt::DisplayRole).toString();
+        const QString typeTag = index.data(kCompletionRoleType).toString();
+        const int textW = QFontMetrics(tm.codeFont(13, true)).horizontalAdvance(text);
+        const int tagW =
+            typeTag.isEmpty() ? 0 : (14 + QFontMetrics(tm.captionFont(11, false)).horizontalAdvance(typeTag));
+        return QSize(std::clamp(textW + tagW + 28, 220, 380), kCompletionRowHeight);
+    }
+
+    void paint(QPainter* painter, const QStyleOptionViewItem& option,
+               const QModelIndex& index) const override {
+        const auto& tm = ThemeManager::instance();
+        const auto& p = tm.palette();
+        const bool isDark = (tm.mode() == ThemeMode::Dark);
+        const bool isSelected = (option.state & QStyle::State_Selected) != 0;
+        const bool isHover = (option.state & QStyle::State_MouseOver) != 0;
+
+        painter->save();
+        painter->fillRect(option.rect, p.bg_popover);
+        painter->setRenderHint(QPainter::Antialiasing, true);
+        painter->setRenderHint(QPainter::TextAntialiasing, true);
+
+        const QRectF pillRect = QRectF(option.rect).adjusted(4.0, 1.5, -4.0, -1.5);
+        if (isSelected) {
+            // D13: 中性抬升胶囊选中态（严禁 2px 左侧蓝竖条！）
+            painter->setBrush(isDark ? p.bg_elevated : p.bg_hover);
+            painter->setPen(QPen(p.border_hairline, 1.0));
+            painter->drawRoundedRect(snapStrokeRect(pillRect, painterDpr(*painter), 1.0), 6.0, 6.0);
+        } else if (isHover) {
+            QColor hoverWash = p.bg_hover;
+            hoverWash.setAlpha(isDark ? 165 : 170);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(hoverWash);
+            painter->drawRoundedRect(pillRect, 6.0, 6.0);
+        }
+
+        const QString text = index.data(Qt::DisplayRole).toString();
+        const QString typeTag = index.data(kCompletionRoleType).toString();
+
+        const QFont tagFont = tm.captionFont(11, false);
+        const QFontMetrics tagFm(tagFont);
+        const int tagW = typeTag.isEmpty() ? 0 : (tagFm.horizontalAdvance(typeTag) + 12);
+
+        const QFont textFont = tm.codeFont(13, isSelected);
+        const QFontMetrics textFm(textFont);
+        const QRect textRect(option.rect.left() + 12, option.rect.top(),
+                             std::max(20, option.rect.width() - 24 - tagW), option.rect.height());
+
+        painter->setFont(textFont);
+        painter->setPen(p.text_primary);
+        painter->drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter,
+                          textFm.elidedText(text, Qt::ElideRight, textRect.width()));
+
+        if (!typeTag.isEmpty()) {
+            const QRect tagRect(option.rect.right() - tagW - 8, option.rect.top(), tagW,
+                                option.rect.height());
+            painter->setFont(tagFont);
+            painter->setPen(p.text_muted);
+            painter->drawText(tagRect, Qt::AlignRight | Qt::AlignVCenter, typeTag);
+        }
+
+        painter->restore();
+    }
+};
+
+// ============================================================================
+// LineNumberGutter + Editorial 21px Line-Height Keeper for SqlCodeEditor
 // ============================================================================
 
 class LineNumberGutter : public QWidget {
@@ -134,9 +344,8 @@ public:
         if (!doc) return;
 
         const int startPos = std::clamp(position, 0, std::max(0, doc->characterCount() - 1));
-        const int endPos =
-            std::clamp(position + std::max(0, charsAdded), startPos,
-                       std::max(0, doc->characterCount() - 1));
+        const int endPos = std::clamp(position + std::max(0, charsAdded), startPos,
+                                      std::max(0, doc->characterCount() - 1));
         QTextBlock firstBlk = doc->findBlock(startPos);
         QTextBlock lastBlk = doc->findBlock(endPos);
 
@@ -231,7 +440,6 @@ QString explainOperatorLabelZh(const QString& upperOp) {
     return {};
 }
 
-// 过滤纯内部位置编号 (#0, #1, #2...)，保留真实列名与人类可读表达式
 QString stripInternalIndexTokens(const QString& listText) {
     static const QRegularExpression kPureIndexRe(QStringLiteral("^#\\d+$"));
     QStringList kept;
@@ -262,7 +470,6 @@ QString stripInternalIndexTokens(const QString& listText) {
     return kept.join(QStringLiteral(", "));
 }
 
-// 清洗 DuckDB EXPLAIN 内部噪声：剥离 Estimated Cardinality 与纯 #0,#1 投影，保留可读表达式
 QString cleanExplainExtraInfo(const QString& raw, const QString& upperOp) {
     if (raw.trimmed().isEmpty()) {
         return QStringLiteral("—");
@@ -278,7 +485,6 @@ QString cleanExplainExtraInfo(const QString& raw, const QString& upperOp) {
     s.replace(QStringLiteral("count_star()"), QStringLiteral("COUNT(*)"), Qt::CaseInsensitive);
     s.replace(QStringLiteral("sum_no_overflow("), QStringLiteral("SUM("), Qt::CaseInsensitive);
 
-    // 按顶层 ';' 或 '\n' 切分 Key: Value 片段
     QStringList rawSegments;
     int depth = 0;
     QString cur;
@@ -311,7 +517,6 @@ QString cleanExplainExtraInfo(const QString& raw, const QString& upperOp) {
         const QString keyLower = key.toLower();
         QString val = seg.mid(colon + 1).trimmed();
 
-        // 彻底剔除估算基数与冗余扫描类型噪声（原始全量保留在 tooltip）
         if (keyLower.contains(QLatin1String("estimated cardinality")) ||
             keyLower == QLatin1String("cardinality")) {
             continue;
@@ -339,9 +544,10 @@ QString cleanExplainExtraInfo(const QString& raw, const QString& upperOp) {
             continue;
         }
         if (keyLower == QLatin1String("table")) {
-            if (val.startsWith(QLatin1String("memory.main."), Qt::CaseInsensitive)) {
-                val = val.mid(12);
-            } else if (val.startsWith(QLatin1String("main."), Qt::CaseInsensitive)) {
+            static const QRegularExpression kDbMainRe(
+                QStringLiteral("^[a-zA-Z0-9_]+\\.main\\."), QRegularExpression::CaseInsensitiveOption);
+            val.remove(kDbMainRe);
+            if (val.startsWith(QLatin1String("main."), Qt::CaseInsensitive)) {
                 val = val.mid(5);
             }
             if (!val.isEmpty()) meaningful.prepend(val);
@@ -371,11 +577,8 @@ QString cleanExplainExtraInfo(const QString& raw, const QString& upperOp) {
         }
     }
 
-    QString out = meaningful.join(QStringLiteral(" · ")).simplified();
-    if (out.isEmpty()) {
-        return QStringLiteral("—");
-    }
-    return out;
+    const QString out = meaningful.join(QStringLiteral(" · ")).simplified();
+    return out.isEmpty() ? QStringLiteral("—") : out;
 }
 
 double sumExplainTiming(const ExplainNode& node) {
@@ -404,7 +607,6 @@ void findHotspotExplainNode(const ExplainNode& node, QString& outOp, double& out
     }
 }
 
-// 递归无损折叠耗时占比 < 1.5% 的单子内部 PROJECTION 节点（保留 100% 原始总耗时并保证至少 1 个顶层节点）
 ExplainNode foldTrivialProjections(const ExplainNode& node, double totalMs, int& foldedCount) {
     std::vector<ExplainNode> foldedChildren;
     foldedChildren.reserve(node.children.size());
@@ -440,12 +642,13 @@ void paintExplainRowBackground(QPainter* painter, const QStyleOptionViewItem& op
         bg = p.bg_hover;
     }
     painter->fillRect(option.rect, bg);
-    painter->setPen(QPen(p.grid_line, 1.0));
-    painter->drawLine(option.rect.bottomLeft(), option.rect.bottomRight());
+    painter->setRenderHint(QPainter::Antialiasing, false);
+    drawSnappedHorizontalRule(*painter, option.rect.left(), option.rect.right() + 1,
+                              option.rect.bottom(), p.grid_line);
 }
 
 // ============================================================================
-// ExplainOperatorDelegate — 1px Orthogonal Tree Connectors + Bare Bilingual Labels
+// ExplainOperatorDelegate — HiDPI-Snapped 1px Orthogonal Tree Connectors + Bilingual Labels
 // ============================================================================
 
 class ExplainOperatorDelegate final : public QStyledItemDelegate {
@@ -485,7 +688,6 @@ public:
         constexpr int kLeftPad = 14;
         constexpr int kIndentStep = 18;
 
-        // 收集从根到当前节点的祖先链，用于精确绘制 1px 正交树线 (│, ├─, └─)
         std::vector<QModelIndex> chain;
         for (QModelIndex cur = index; cur.isValid(); cur = cur.parent()) {
             chain.push_back(cur);
@@ -493,45 +695,35 @@ public:
         std::reverse(chain.begin(), chain.end());
         const int depth = std::max(0, static_cast<int>(chain.size()) - 1);
 
-        const int topY = option.rect.top();
-        const int botY = option.rect.bottom();
-        const int midY = option.rect.top() + option.rect.height() / 2;
+        const qreal topY = option.rect.top();
+        const qreal botY = option.rect.bottom() + 1;
+        const qreal midY = option.rect.top() + option.rect.height() * 0.5;
 
-        painter->setRenderHint(QPainter::Antialiasing, false);
-        painter->setPen(QPen(p.border_control, 1.0));
-
-        // 1px orthogonal tree connectors (│, ├─, └─) aligned cleanly to the operator text baseline
-        const auto lineX = [&](int lvl) {
-            return option.rect.left() + kLeftPad + (lvl - 1) * kIndentStep + 6;
+        const auto lineX = [&](int lvl) -> qreal {
+            return static_cast<qreal>(option.rect.left() + kLeftPad + (lvl - 1) * kIndentStep + 6);
         };
 
-        // 祖先垂直延展线 │
+        painter->setRenderHint(QPainter::Antialiasing, false);
         for (int level = 1; level < depth; ++level) {
             const QModelIndex& anc = chain[static_cast<size_t>(level)];
-            const bool ancHasNext =
-                model && (anc.row() + 1 < model->rowCount(anc.parent()));
+            const bool ancHasNext = model && (anc.row() + 1 < model->rowCount(anc.parent()));
             if (ancHasNext) {
-                const int x = lineX(level);
-                painter->drawLine(x, topY, x, botY);
+                drawSnappedVerticalRule(*painter, lineX(level), topY, botY, p.border_control);
             }
         }
 
-        // 当前节点分支肘线 ├─ / └─
         if (depth >= 1) {
-            const bool hasNext =
-                model && (index.row() + 1 < model->rowCount(index.parent()));
-            const int x = lineX(depth);
-            painter->drawLine(x, topY, x, hasNext ? botY : midY);
-            painter->drawLine(x, midY, x + 12, midY);
+            const bool hasNext = model && (index.row() + 1 < model->rowCount(index.parent()));
+            const qreal x = lineX(depth);
+            drawSnappedVerticalRule(*painter, x, topY, hasNext ? botY : midY, p.border_control);
+            drawSnappedHorizontalRule(*painter, x, x + 12.0, midY, p.border_control);
         }
 
-        // 若当前节点拥有子节点，向下延展至底边与子节点垂直线精准衔接
         if (model && model->rowCount(index) > 0) {
-            const int childX = lineX(depth + 1);
-            painter->drawLine(childX, midY + 11, childX, botY);
+            const qreal childX = lineX(depth + 1);
+            drawSnappedVerticalRule(*painter, childX, midY + 11.0, botY, p.border_control);
         }
 
-        // 纯净双语算子标签（ZERO 彩虹分类圆点！）
         const QString zh = index.data(kExplainRoleOpZh).toString();
         const QString raw = index.data(kExplainRoleOpRaw).toString();
         const double ratio = index.data(kExplainRoleTimingRatio).toDouble();
@@ -581,7 +773,7 @@ private:
 };
 
 // ============================================================================
-// ExplainWaterfallDelegate — Clean 8px Architectural Timing Waterfall (220px col)
+// ExplainWaterfallDelegate — D7 Precision 5px Mineral Timing Bar (R=2.5px)
 // ============================================================================
 
 class ExplainWaterfallDelegate final : public QStyledItemDelegate {
@@ -608,31 +800,30 @@ public:
         constexpr int kRightMargin = 12;
         constexpr int kTextSlotW = 84;
         constexpr int kGap = 10;
-        constexpr int kBarH = 8;
+        constexpr qreal kBarH = 5.0;
 
-        const int barW = std::max(36, option.rect.width() - kLeftMargin - kRightMargin - kTextSlotW - kGap);
-        const int barY = option.rect.top() + (option.rect.height() - kBarH) / 2;
-        const QRectF trackRect(option.rect.left() + kLeftMargin, barY, barW, kBarH);
+        const qreal dpr = painterDpr(*painter);
+        const qreal barW =
+            std::max<qreal>(36.0, option.rect.width() - kLeftMargin - kRightMargin - kTextSlotW - kGap);
+        const qreal barY = snapToDevicePixel(option.rect.top() + (option.rect.height() - kBarH) * 0.5, dpr);
+        const QRectF trackRect(snapToDevicePixel(option.rect.left() + kLeftMargin, dpr), barY, barW, kBarH);
 
-        // 平滑无光泽背景轨
         painter->setPen(Qt::NoPen);
         painter->setBrush(p.bg_recessed);
-        painter->drawRoundedRect(trackRect, 2.0, 2.0);
+        painter->drawRoundedRect(trackRect, 2.5, 2.5);
 
-        // 三段克制矿物色：<15% 石墨灰 / 15-49% 矿物赭 / >=50% 朱砂热点（ZERO 霓虹火焰渐变）
         QColor barColor = p.sparkline_bar;
         if (isHotspot) barColor = p.semantic_removed;
         else if (isWarm) barColor = p.semantic_changed;
 
-        const int fillW =
-            (ratio > 0.0005) ? std::max(3, static_cast<int>(std::round(barW * ratio))) : 0;
-        if (fillW > 0) {
-            const QRectF fillRect(trackRect.left(), trackRect.top(), fillW, kBarH);
+        const qreal fillW =
+            (ratio > 0.0005) ? std::max<qreal>(3.0, snapToDevicePixel(barW * ratio, dpr)) : 0.0;
+        if (fillW > 0.0) {
+            const QRectF fillRect(trackRect.left(), trackRect.top(), std::min(fillW, barW), kBarH);
             painter->setBrush(barColor);
-            painter->drawRoundedRect(fillRect, 2.0, 2.0);
+            painter->drawRoundedRect(fillRect, 2.5, 2.5);
         }
 
-        // 右侧百分比与静谧「热点」字标
         const QString pctText = QStringLiteral("%1%").arg(ratio * 100.0, 0, 'f', 1);
         const QFont pctFont = ThemeManager::instance().monoFont(12.0, isHotspot || isWarm);
         const QFontMetrics pctFm(pctFont);
@@ -665,7 +856,7 @@ public:
 };
 
 // ============================================================================
-// ExplainCardinalityDelegate — Subtle 6% Neutral Proportion Bar behind 13px Mono
+// ExplainCardinalityDelegate — D7 Bottom-Anchored 2.5px Neutral Baseline Micro-Bar
 // ============================================================================
 
 class ExplainCardinalityDelegate final : public QStyledItemDelegate {
@@ -691,30 +882,30 @@ public:
         painter->setRenderHint(QPainter::Antialiasing, true);
 
         if (ratio > 0.001) {
-            const int padX = 8;
-            const int maxW = std::max(0, option.rect.width() - padX * 2);
-            const int barW = std::max(3, static_cast<int>(std::round(maxW * ratio)));
-            const int barH = std::max(12, option.rect.height() - 10);
-            const int barY = option.rect.top() + (option.rect.height() - barH) / 2;
-            const QRectF barRect(option.rect.right() - padX - barW, barY, barW, barH);
+            constexpr qreal kPadX = 12.0;
+            constexpr qreal kBarH = 2.5;
+            const qreal dpr = painterDpr(*painter);
+            const qreal maxW = std::max<qreal>(0.0, option.rect.width() - kPadX * 2.0);
+            const qreal barW = std::max<qreal>(3.0, snapToDevicePixel(maxW * ratio, dpr));
+            const qreal barY = snapToDevicePixel(option.rect.bottom() - kBarH - 2.0, dpr);
+            const qreal barX = snapToDevicePixel(option.rect.right() - kPadX - barW, dpr);
+            const QRectF barRect(barX, barY, barW, kBarH);
 
-            QColor wash = p.text_primary;
-            wash.setAlphaF(tm.mode() == ThemeMode::Dark ? 0.08 : 0.06);
             painter->setPen(Qt::NoPen);
-            painter->setBrush(wash);
-            painter->drawRoundedRect(barRect, 2.0, 2.0);
+            painter->setBrush(p.data_bar_neutral);
+            painter->drawRoundedRect(barRect, 1.25, 1.25);
         }
 
         painter->setFont(tm.monoFont(13.0, false));
         painter->setPen(p.text_primary);
-        painter->drawText(option.rect.adjusted(8, 0, -12, 0), Qt::AlignRight | Qt::AlignVCenter,
+        painter->drawText(option.rect.adjusted(8, -1, -12, -3), Qt::AlignRight | Qt::AlignVCenter,
                           text);
         painter->restore();
     }
 };
 
 // ============================================================================
-// ExplainTextCellDelegate — Clean Timing (col 2) & Summary (col 4) Row Hairline
+// ExplainTextCellDelegate — Clean Timing (col 2) & Summary (col 4)
 // ============================================================================
 
 class ExplainTextCellDelegate final : public QStyledItemDelegate {
@@ -779,29 +970,23 @@ void buildExplainTreeItems(const ExplainNode& node, double totalMs, int64_t maxC
                                    0.0, 1.0)
                       : 0.0;
 
-    // Column 0: Bilingual operator metadata (rendered by ExplainOperatorDelegate)
     item->setData(0, kExplainRoleOpZh, zhOp);
     item->setData(0, kExplainRoleOpRaw, upperOp);
     item->setData(0, kExplainRoleTimingRatio, ratio);
     item->setToolTip(0, zhOp.isEmpty() ? upperOp : QStringLiteral("%1 (%2)").arg(zhOp, upperOp));
 
-    // Column 1: Waterfall bar (rendered by ExplainWaterfallDelegate)
     item->setData(1, kExplainRoleTimingRatio, ratio);
-    item->setToolTip(
-        1, QStringLiteral("耗时占比 %1% (%2 ms)")
-               .arg(ratio * 100.0, 0, 'f', 1)
-               .arg(node.timing_ms, 0, 'f', 2));
+    item->setToolTip(1, QStringLiteral("耗时占比 %1% (%2 ms)")
+                            .arg(ratio * 100.0, 0, 'f', 1)
+                            .arg(node.timing_ms, 0, 'f', 2));
 
-    // Column 2: Timing (ms)
     item->setText(2, QStringLiteral("%1 ms").arg(node.timing_ms, 0, 'f', 2));
     item->setData(2, kExplainRoleTimingRatio, ratio);
 
-    // Column 3: Output cardinality + subtle neutral proportion bar
-    const QString cardText = studio::formatGroupedInt(node.cardinality);
+    const QString cardText = formatIntGroupedQ(node.cardinality);
     item->setData(3, kExplainRoleCardRatio, cardRatio);
     item->setData(3, kExplainRoleCardText, cardText);
 
-    // Column 4: Cleaned human-readable operator summary (raw DuckDB details preserved in tooltip)
     const QString rawExtra = studio::toQ(node.extra_info).trimmed();
     item->setText(4, cleanExplainExtraInfo(rawExtra, upperOp));
     item->setData(4, kExplainRoleTimingRatio, ratio);
@@ -814,8 +999,7 @@ void buildExplainTreeItems(const ExplainNode& node, double totalMs, int64_t maxC
     }
 }
 
-// 34px 底部标签栏容器：仅在底边绘制单像素 1px border_hairline（避免 QSS border-bottom 缩减
-// contentsRect 导致与 AurryTabBar 底线叠成 2px 粗线，同时延续右侧按钮区底线）
+// 34px 底部标签栏容器：bg_subtle 背景 + 单像素设备像素对齐底细线（与 Elevated Tonal Pill 严丝合缝）
 class BottomTabStripWidget final : public QWidget {
 public:
     explicit BottomTabStripWidget(QWidget* parent = nullptr) : QWidget(parent) {}
@@ -824,78 +1008,271 @@ protected:
     void paintEvent(QPaintEvent* /*event*/) override {
         const auto& p = ThemeManager::instance().palette();
         QPainter painter(this);
-        painter.fillRect(rect(), p.bg_chrome);
+        painter.fillRect(rect(), p.bg_subtle);
         painter.setRenderHint(QPainter::Antialiasing, false);
-        painter.setPen(QPen(p.border_hairline, 1.0));
-        painter.drawLine(0, height() - 1, width() - 1, height() - 1);
+        drawSnappedHorizontalRule(painter, 0.0, width(), height() - 1.0, p.border_hairline);
     }
 };
 
 } // namespace
 
 // ============================================================================
-// DuckDbSqlHighlighter — v4 Kogei Mineral Editorial Syntax Palette
+// SqlWorkbench::StudioHeaderBar — Single-Layer 40px Merged Studio Header (Datum H1)
+// ============================================================================
+
+class SqlWorkbench::StudioHeaderBar final : public QWidget {
+public:
+    explicit StudioHeaderBar(QWidget* parent = nullptr) : QWidget(parent) {
+        setObjectName(QStringLiteral("sqlToolbar"));
+        setFixedHeight(40);
+    }
+
+protected:
+    void paintEvent(QPaintEvent* /*event*/) override {
+        const auto& p = ThemeManager::instance().palette();
+        QPainter painter(this);
+        painter.fillRect(rect(), p.bg_subtle);
+        painter.setRenderHint(QPainter::Antialiasing, false);
+        drawSnappedHorizontalRule(painter, 0.0, width(), height() - 1.0, p.border_hairline);
+    }
+};
+
+// ============================================================================
+// SqlWorkbench::SqlDiagnosticBar — D13 Silent Single-Line Bottom Error Strip (ZERO Left Stripe!)
+// ============================================================================
+
+class SqlWorkbench::SqlDiagnosticBar final : public QWidget {
+public:
+    explicit SqlDiagnosticBar(QWidget* parent = nullptr) : QWidget(parent) {
+        setObjectName(QStringLiteral("sqlDiagnosticBar"));
+        setFixedHeight(28);
+        setVisible(false);
+
+        auto* lay = new QHBoxLayout(this);
+        lay->setContentsMargins(12, 0, 8, 0);
+        lay->setSpacing(8);
+
+        iconLabel_ = new QLabel(this);
+        iconLabel_->setFixedSize(14, 14);
+        iconLabel_->setAlignment(Qt::AlignCenter);
+
+        messageLabel_ = new QLabel(this);
+        messageLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+
+        fixBtn_ = new QPushButton(this);
+        fixBtn_->setObjectName(QStringLiteral("sqlDiagFixBtn"));
+        fixBtn_->setFixedHeight(20);
+        fixBtn_->setCursor(Qt::PointingHandCursor);
+        fixBtn_->setVisible(false);
+
+        dismissBtn_ = new QPushButton(this);
+        dismissBtn_->setObjectName(QStringLiteral("iconOnlyBtn"));
+        dismissBtn_->setFixedSize(20, 20);
+        dismissBtn_->setIconSize(QSize(11, 11));
+        dismissBtn_->setCursor(Qt::PointingHandCursor);
+        dismissBtn_->setToolTip(QStringLiteral("隐藏诊断条"));
+
+        lay->addWidget(iconLabel_, 0, Qt::AlignVCenter);
+        lay->addWidget(messageLabel_, 1, Qt::AlignVCenter);
+        lay->addWidget(fixBtn_, 0, Qt::AlignVCenter);
+        lay->addWidget(dismissBtn_, 0, Qt::AlignVCenter);
+
+        connect(fixBtn_, &QPushButton::clicked, this, [this]() {
+            if (onApplyCandidate && !candidate_.isEmpty()) {
+                onApplyCandidate(candidate_);
+            }
+        });
+        connect(dismissBtn_, &QPushButton::clicked, this, [this]() { setVisible(false); });
+
+        applyTheme();
+    }
+
+    void setDiagnostic(int absLine, int column, const QString& message,
+                       const QString& offending, const QString& candidatesRaw) {
+        QString locPrefix;
+        if (absLine > 0 && column > 0) {
+            locPrefix = QStringLiteral("第 %1 行第 %2 列 · ").arg(absLine).arg(column);
+        } else if (absLine > 0) {
+            locPrefix = QStringLiteral("第 %1 行 · ").arg(absLine);
+        }
+        const QString singleLineMsg = message.simplified();
+        const QString fullText = locPrefix + singleLineMsg;
+        messageLabel_->setText(fullText);
+        messageLabel_->setToolTip(fullText);
+
+        candidate_ = extractFirstDidYouMeanCandidate(candidatesRaw, offending);
+        if (!candidate_.isEmpty()) {
+            fixBtn_->setText(QStringLiteral("替换为 %1").arg(candidate_));
+            fixBtn_->setToolTip(QStringLiteral("点击将错误标识符替换为 %1").arg(candidate_));
+            fixBtn_->setVisible(true);
+        } else {
+            fixBtn_->setVisible(false);
+        }
+        setVisible(true);
+    }
+
+    void clearDiagnostic() {
+        candidate_.clear();
+        fixBtn_->setVisible(false);
+        setVisible(false);
+    }
+
+    void applyTheme() {
+        const auto& tm = ThemeManager::instance();
+        const auto& p = tm.palette();
+        iconLabel_->setPixmap(renderIconPixmap(IconId::AlertTriangle, p.semantic_removed, 13, 1.6));
+        messageLabel_->setFont(tm.captionFont(12, false));
+        messageLabel_->setStyleSheet(
+            QStringLiteral("color:%1; background:transparent;").arg(p.text_primary.name()));
+        fixBtn_->setFont(tm.monoFont(11.5, true));
+        fixBtn_->setStyleSheet(
+            QStringLiteral("QPushButton#sqlDiagFixBtn {"
+                           "  background:%1; color:%2; border:1px solid %3; border-radius:5px;"
+                           "  padding:0px 8px; min-height:20px; }"
+                           "QPushButton#sqlDiagFixBtn:hover { background:%4; border-color:%5; }")
+                .arg(p.bg_elevated.name(), p.text_primary.name(), p.border_control.name(),
+                     p.bg_hover.name(), p.border_strong.name()));
+        dismissBtn_->setIcon(renderIcon(IconId::Close, p.text_muted, 11, 1.6));
+        update();
+    }
+
+    std::function<void(const QString&)> onApplyCandidate;
+
+protected:
+    void paintEvent(QPaintEvent* /*event*/) override {
+        const auto& p = ThemeManager::instance().palette();
+        QPainter painter(this);
+        painter.fillRect(rect(), p.bg_subtle);
+        painter.setRenderHint(QPainter::Antialiasing, false);
+        // 仅绘制顶部 1px 细线，严禁左侧红竖条！
+        drawSnappedHorizontalRule(painter, 0.0, width(), 0.0, p.border_hairline);
+    }
+
+private:
+    QLabel* iconLabel_ = nullptr;
+    QLabel* messageLabel_ = nullptr;
+    QPushButton* fixBtn_ = nullptr;
+    QPushButton* dismissBtn_ = nullptr;
+    QString candidate_;
+};
+
+// ============================================================================
+// DuckDbSqlHighlighter — Direction 2A OKLCH Palette + Dynamic DuckDB 2.0.1 Vocab
 // ============================================================================
 
 DuckDbSqlHighlighter::DuckDbSqlHighlighter(QTextDocument* parent) : QSyntaxHighlighter(parent) {
+    initDefaultVocabulary();
     refreshColors();
     connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this](ThemeMode) {
         refreshColors();
         if (auto* doc = document()) {
-            const bool wasBlocked = doc->blockSignals(true);
+            const QSignalBlocker blk(doc);
             rehighlight();
-            doc->blockSignals(wasBlocked);
         }
     });
 }
 
-void DuckDbSqlHighlighter::refreshColors() {
-    const auto& tm = ThemeManager::instance();
-    const auto& p = tm.palette();
-    const bool isDark = (tm.mode() == ThemeMode::Dark);
+void DuckDbSqlHighlighter::initDefaultVocabulary() {
+    keywords_.clear();
+    functions_.clear();
+    for (const QString& kw : builtinDuckDbKeywords()) {
+        keywords_.insert(toUpperAscii(studio::toStd(kw)));
+    }
+    for (const QString& fn : builtinDuckDbFunctions()) {
+        functions_.insert(toUpperAscii(studio::toStd(fn)));
+    }
+}
 
-    // Keywords: Mineral Prussian Ink, SemiBold
+void DuckDbSqlHighlighter::setVocabulary(const SqlVocabulary& vocab) {
+    bool changed = false;
+    for (const std::string& kw : vocab.keywords) {
+        std::string u = toUpperAscii(kw);
+        if (!u.empty() && keywords_.insert(std::move(u)).second) {
+            changed = true;
+        }
+    }
+    for (const std::string& fn : vocab.functions) {
+        std::string u = toUpperAscii(fn);
+        if (!u.empty() && functions_.insert(std::move(u)).second) {
+            changed = true;
+        }
+    }
+    if (changed) {
+        if (auto* doc = document()) {
+            const QSignalBlocker blk(doc);
+            rehighlight();
+        }
+    }
+}
+
+void DuckDbSqlHighlighter::refreshColors() {
+    const auto& p = ThemeManager::instance().palette();
+
+    // Keywords: Cobalt-Iris Focus, SemiBold
     keywordFmt_.setForeground(p.accent);
     keywordFmt_.setFontWeight(QFont::DemiBold);
 
-    // Functions: Dark Slate / Prussian-Muted (WCAG > 6.5:1 on both Light & Dark paper)
-    functionFmt_.setForeground(isDark ? QColor("#8FB3D4") : QColor("#365978"));
+    // Functions: Direction 2A OKLCH Iris-Violet (#6755A5 Light / #B2A4F1 Dark)
+    functionFmt_.setForeground(p.sql_function);
     functionFmt_.setFontWeight(QFont::Normal);
 
-    // Strings: Botanical Patina
+    // Strings: Modern Jade
     stringFmt_.setForeground(p.semantic_added);
 
-    // Quoted identifiers: True Sumi / Archival Silver-White
+    // Quoted identifiers: True primary ink
     identFmt_.setForeground(p.text_primary);
 
-    // Numbers & $params: Raw Mineral Ochre
+    // Numbers & $params: Precision Amber
     numberFmt_.setForeground(p.semantic_changed);
     paramFmt_.setForeground(p.semantic_changed);
     paramFmt_.setFontWeight(QFont::DemiBold);
 
-    // Comments: Stone-Grey / Graphite-Taupe italic
+    // Comments: Cool-zinc italic
     commentFmt_.setForeground(p.text_muted);
     commentFmt_.setFontItalic(true);
 }
 
 void DuckDbSqlHighlighter::highlightBlock(const QString& text) {
-    static const QSet<QString> kKeywordSet(duckDbKeywords().begin(), duckDbKeywords().end());
-    static const QSet<QString> kFuncSet(duckDbFunctions().begin(), duckDbFunctions().end());
-
     const int n = static_cast<int>(text.size());
     int i = 0;
     int state = previousBlockState();
     if (state < 0) state = 0;
 
+    // 续接多行块注释 /* ... */
     if (state == 1) {
-        int endIdx = text.indexOf(QStringLiteral("*/"));
+        const qsizetype endIdx = text.indexOf(QStringLiteral("*/"));
         if (endIdx < 0) {
             setFormat(0, n, commentFmt_);
             setCurrentBlockState(1);
             return;
         }
-        setFormat(0, endIdx + 2, commentFmt_);
-        i = endIdx + 2;
+        setFormat(0, static_cast<int>(endIdx) + 2, commentFmt_);
+        i = static_cast<int>(endIdx) + 2;
+        state = 0;
+    }
+
+    // 续接多行单引号字符串 '...'
+    if (state == 2) {
+        int start = 0;
+        bool closed = false;
+        while (i < n) {
+            if (text[i] == QLatin1Char('\'')) {
+                if (i + 1 < n && text[i + 1] == QLatin1Char('\'')) {
+                    i += 2;
+                } else {
+                    ++i;
+                    closed = true;
+                    break;
+                }
+            } else {
+                ++i;
+            }
+        }
+        setFormat(start, i - start, stringFmt_);
+        if (!closed) {
+            setCurrentBlockState(2);
+            return;
+        }
         state = 0;
     }
 
@@ -907,24 +1284,26 @@ void DuckDbSqlHighlighter::highlightBlock(const QString& text) {
             break;
         }
         if (c == QLatin1Char('/') && i + 1 < n && text[i + 1] == QLatin1Char('*')) {
-            int endIdx = text.indexOf(QStringLiteral("*/"), i + 2);
+            const qsizetype endIdx = text.indexOf(QStringLiteral("*/"), i + 2);
             if (endIdx < 0) {
                 setFormat(i, n - i, commentFmt_);
                 setCurrentBlockState(1);
                 return;
             }
-            setFormat(i, endIdx + 2 - i, commentFmt_);
-            i = endIdx + 2;
+            setFormat(i, static_cast<int>(endIdx) + 2 - i, commentFmt_);
+            i = static_cast<int>(endIdx) + 2;
             continue;
         }
         if (c == QLatin1Char('\'')) {
-            int start = i++;
+            const int start = i++;
+            bool closed = false;
             while (i < n) {
                 if (text[i] == QLatin1Char('\'')) {
                     if (i + 1 < n && text[i + 1] == QLatin1Char('\'')) {
                         i += 2;
                     } else {
                         ++i;
+                        closed = true;
                         break;
                     }
                 } else {
@@ -932,10 +1311,14 @@ void DuckDbSqlHighlighter::highlightBlock(const QString& text) {
                 }
             }
             setFormat(start, i - start, stringFmt_);
+            if (!closed) {
+                setCurrentBlockState(2);
+                return;
+            }
             continue;
         }
         if (c == QLatin1Char('"')) {
-            int start = i++;
+            const int start = i++;
             while (i < n) {
                 if (text[i] == QLatin1Char('"')) {
                     if (i + 1 < n && text[i + 1] == QLatin1Char('"')) {
@@ -953,25 +1336,44 @@ void DuckDbSqlHighlighter::highlightBlock(const QString& text) {
         }
         if (c == QLatin1Char('$') && i + 1 < n &&
             (text[i + 1].isLetter() || text[i + 1] == QLatin1Char('_'))) {
-            int start = i++;
+            const int start = i++;
             while (i < n && (text[i].isLetterOrNumber() || text[i] == QLatin1Char('_'))) ++i;
             setFormat(start, i - start, paramFmt_);
             continue;
         }
         if (c.isDigit()) {
-            int start = i++;
+            const int start = i++;
             while (i < n && (text[i].isDigit() || text[i] == QLatin1Char('.'))) ++i;
             setFormat(start, i - start, numberFmt_);
             continue;
         }
         if (c.isLetter() || c == QLatin1Char('_')) {
-            int start = i++;
+            const int start = i++;
             while (i < n && (text[i].isLetterOrNumber() || text[i] == QLatin1Char('_'))) ++i;
-            const QString word = text.mid(start, i - start).toUpper();
-            if (kKeywordSet.contains(word)) {
-                setFormat(start, i - start, keywordFmt_);
-            } else if (kFuncSet.contains(word)) {
-                setFormat(start, i - start, functionFmt_);
+            const int len = i - start;
+
+            // 零堆分配 ASCII 大写栈查表（覆盖全部 SQL 关键字与 DuckDB 函数名）
+            if (len > 0 && len <= 128) {
+                char upperBuf[128];
+                bool allAscii = true;
+                for (int k = 0; k < len; ++k) {
+                    const ushort u = text[start + k].unicode();
+                    if (u > 0x7F) {
+                        allAscii = false;
+                        break;
+                    }
+                    char ch = static_cast<char>(u);
+                    if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+                    upperBuf[k] = ch;
+                }
+                if (allAscii) {
+                    const std::string_view word(upperBuf, static_cast<size_t>(len));
+                    if (keywords_.contains(word)) {
+                        setFormat(start, len, keywordFmt_);
+                    } else if (functions_.contains(word)) {
+                        setFormat(start, len, functionFmt_);
+                    }
+                }
             }
             continue;
         }
@@ -982,7 +1384,7 @@ void DuckDbSqlHighlighter::highlightBlock(const QString& text) {
 }
 
 // ============================================================================
-// SqlCodeEditor — Crisp 13px JetBrains Mono (calt=0) + 22px Editorial Rhythm
+// SqlCodeEditor — Crisp 13px JetBrains Mono + Native DuckDB Autocomplete + WaveUnderline
 // ============================================================================
 
 SqlCodeEditor::SqlCodeEditor(QWidget* parent) : QPlainTextEdit(parent) {
@@ -998,19 +1400,36 @@ SqlCodeEditor::SqlCodeEditor(QWidget* parent) : QPlainTextEdit(parent) {
     lineNumberArea_ = gutter;
     highlighter_ = new DuckDbSqlHighlighter(document());
 
-    completionModel_ = new QStringListModel(this);
+    completionModel_ = new QStandardItemModel(this);
     completer_ = new QCompleter(completionModel_, this);
     completer_->setWidget(this);
-    completer_->setCompletionMode(QCompleter::PopupCompletion);
+    completer_->setCompletionMode(QCompleter::UnfilteredPopupCompletion);
     completer_->setCaseSensitivity(Qt::CaseInsensitive);
-    completer_->setFilterMode(Qt::MatchContains);
+    completer_->setMaxVisibleItems(8);
+
+    auto* popupView = new QListView();
+    popupView->setObjectName(QStringLiteral("sqlCompletionPopup"));
+    popupView->setUniformItemSizes(true);
+    popupView->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    popupView->setMouseTracking(true);
+    popupView->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    popupView->setSelectionBehavior(QAbstractItemView::SelectRows);
+    popupView->setItemDelegate(new SqlCompletionPopupDelegate(popupView));
+    completer_->setPopup(popupView);
+    completionPopup_ = popupView;
+
+    acDebounceTimer_ = new QTimer(this);
+    acDebounceTimer_->setSingleShot(true);
+    acDebounceTimer_->setInterval(40);
+    connect(acDebounceTimer_, &QTimer::timeout, this,
+            [this]() { requestNativeAutocomplete(pendingForcePopup_); });
 
     connect(document(), &QTextDocument::contentsChange, gutter,
             [gutter](int pos, int /*charsRemoved*/, int charsAdded) {
                 gutter->applyLineHeightToRange(pos, charsAdded);
             });
-    connect(completer_, QOverload<const QString&>::of(&QCompleter::activated), this,
-            &SqlCodeEditor::insertCompletion);
+    connect(completer_, QOverload<const QModelIndex&>::of(&QCompleter::activated), this,
+            &SqlCodeEditor::insertCompletionIndex);
     connect(this, &QPlainTextEdit::blockCountChanged, this,
             &SqlCodeEditor::updateLineNumberAreaWidth);
     connect(this, &QPlainTextEdit::updateRequest, this, &SqlCodeEditor::updateLineNumberArea);
@@ -1025,6 +1444,35 @@ SqlCodeEditor::SqlCodeEditor(QWidget* parent) : QPlainTextEdit(parent) {
     applyTheme();
 }
 
+SqlCodeEditor::~SqlCodeEditor() {
+    if (acDebounceTimer_) {
+        acDebounceTimer_->stop();
+    }
+    if (acScope_) {
+        acScope_->cancelAll();
+    }
+}
+
+void SqlCodeEditor::setEngine(IQueryEngine* engine) {
+    if (engine_ == engine && acScope_) return;
+    if (acScope_) {
+        acScope_->cancelAll();
+        acScope_.reset();
+    }
+    engine_ = engine;
+    if (engine_) {
+        acScope_ = std::make_unique<UiChannelScope>(
+            this, engine_, generate_id("sql_ac"));
+    }
+}
+
+void SqlCodeEditor::setVocabulary(const SqlVocabulary& vocab) {
+    vocabulary_ = vocab;
+    if (highlighter_) {
+        highlighter_->setVocabulary(vocab);
+    }
+}
+
 void SqlCodeEditor::setCatalogSchema(
     const std::vector<RelationInfo>& relations,
     const std::unordered_map<std::string, std::vector<ColumnSchema>>& tableCols) {
@@ -1033,11 +1481,25 @@ void SqlCodeEditor::setCatalogSchema(
 }
 
 void SqlCodeEditor::highlightErrorLine(int oneBasedLine) {
+    setErrorDiagnostic(oneBasedLine, 0, 0, {}, {}, {});
+}
+
+void SqlCodeEditor::setErrorDiagnostic(int oneBasedLine, int oneBasedColumn, int length,
+                                       const QString& /*message*/, const QString& offending,
+                                       const QString& /*candidates*/) {
     errorLine_ = oneBasedLine;
+    errorCol_ = std::max(0, oneBasedColumn);
+    errorLen_ = std::max(0, length);
+    errorOffending_ = offending;
+
     if (oneBasedLine >= 1) {
         QTextBlock blk = document()->findBlockByNumber(oneBasedLine - 1);
         if (blk.isValid()) {
             QTextCursor tc(blk);
+            if (errorCol_ > 1) {
+                const int offset = std::clamp(errorCol_ - 1, 0, std::max(0, blk.length() - 1));
+                tc.setPosition(blk.position() + offset);
+            }
             setTextCursor(tc);
             centerCursor();
         }
@@ -1047,16 +1509,73 @@ void SqlCodeEditor::highlightErrorLine(int oneBasedLine) {
 }
 
 void SqlCodeEditor::clearErrorLine() {
-    if (errorLine_ >= 0) {
+    if (errorLine_ >= 0 || errorCol_ > 0 || errorLen_ > 0 || !errorOffending_.isEmpty()) {
         errorLine_ = -1;
+        errorCol_ = 0;
+        errorLen_ = 0;
+        errorOffending_.clear();
         highlightCurrentLine();
         lineNumberArea_->update();
     }
 }
 
+void SqlCodeEditor::replaceErrorToken(const QString& replacement) {
+    if (replacement.isEmpty() || errorLine_ < 1) return;
+    QTextBlock blk = document()->findBlockByNumber(errorLine_ - 1);
+    if (!blk.isValid()) return;
+
+    const QString lineText = blk.text();
+    const int lineLen = static_cast<int>(lineText.size());
+    if (lineLen <= 0) return;
+
+    int startCol = -1;
+    int spanLen = 0;
+
+    if (!errorOffending_.isEmpty()) {
+        const int hintCol = (errorCol_ > 0) ? std::clamp(errorCol_ - 1, 0, lineLen - 1) : 0;
+        const qsizetype nearIdx = lineText.indexOf(errorOffending_, std::max(0, hintCol - 2),
+                                                   Qt::CaseInsensitive);
+        if (nearIdx >= 0) {
+            startCol = static_cast<int>(nearIdx);
+            spanLen = static_cast<int>(errorOffending_.size());
+        } else {
+            const qsizetype anyIdx = lineText.indexOf(errorOffending_, 0, Qt::CaseInsensitive);
+            if (anyIdx >= 0) {
+                startCol = static_cast<int>(anyIdx);
+                spanLen = static_cast<int>(errorOffending_.size());
+            }
+        }
+    }
+
+    if (startCol < 0 && errorCol_ > 0) {
+        startCol = std::clamp(errorCol_ - 1, 0, lineLen - 1);
+        if (errorLen_ > 0) {
+            spanLen = std::min(errorLen_, lineLen - startCol);
+        } else {
+            int endCol = startCol;
+            while (endCol < lineLen &&
+                   (lineText[endCol].isLetterOrNumber() || lineText[endCol] == QLatin1Char('_'))) {
+                ++endCol;
+            }
+            spanLen = std::max(1, endCol - startCol);
+        }
+    }
+
+    if (startCol < 0 || spanLen <= 0) return;
+
+    QTextCursor tc(blk);
+    tc.setPosition(blk.position() + startCol);
+    tc.setPosition(blk.position() + startCol + spanLen, QTextCursor::KeepAnchor);
+    tc.beginEditBlock();
+    tc.insertText(replacement);
+    tc.endEditBlock();
+    setTextCursor(tc);
+    clearErrorLine();
+    setFocus(Qt::OtherFocusReason);
+}
+
 QStringList SqlCodeEditor::currentCompletionSuggestions() const {
-    const auto ctx =
-        studio::analyzeSqlCompletionContext(toPlainText(), textCursor().position());
+    const auto ctx = studio::analyzeSqlCompletionContext(toPlainText(), textCursor().position());
     QStringList items;
     QSet<QString> seen;
     auto push = [&](const QString& s) {
@@ -1068,12 +1587,10 @@ QStringList SqlCodeEditor::currentCompletionSuggestions() const {
 
     if (ctx.kind == studio::SqlCompletionKind::QualifiedColumn) {
         std::string targetTable = studio::toStd(ctx.qualifier);
-        auto itAlias = ctx.aliases.find(targetTable);
-        if (itAlias != ctx.aliases.end()) {
+        if (auto itAlias = ctx.aliases.find(targetTable); itAlias != ctx.aliases.end()) {
             targetTable = itAlias->second;
         }
-        auto itCols = tableCols_.find(targetTable);
-        if (itCols != tableCols_.end()) {
+        if (auto itCols = tableCols_.find(targetTable); itCols != tableCols_.end()) {
             for (const auto& c : itCols->second) push(studio::toQ(c.name));
         }
         return items;
@@ -1086,8 +1603,7 @@ QStringList SqlCodeEditor::currentCompletionSuggestions() const {
 
     for (const auto& [alias, tbl] : ctx.aliases) {
         (void)alias;
-        auto itCols = tableCols_.find(tbl);
-        if (itCols != tableCols_.end()) {
+        if (auto itCols = tableCols_.find(tbl); itCols != tableCols_.end()) {
             for (const auto& c : itCols->second) push(studio::toQ(c.name));
         }
     }
@@ -1096,8 +1612,10 @@ QStringList SqlCodeEditor::currentCompletionSuggestions() const {
         (void)tbl;
         for (const auto& c : cols) push(studio::toQ(c.name));
     }
-    for (const auto& fn : duckDbFunctions()) push(fn);
-    for (const auto& kw : duckDbKeywords()) push(kw);
+    for (const auto& fn : vocabulary_.functions) push(studio::toQ(fn));
+    for (const auto& fn : builtinDuckDbFunctions()) push(fn);
+    for (const auto& kw : vocabulary_.keywords) push(studio::toQ(kw));
+    for (const auto& kw : builtinDuckDbKeywords()) push(kw);
     return items;
 }
 
@@ -1118,9 +1636,9 @@ void SqlCodeEditor::paintLineNumberArea(QWidget* area, QPaintEvent* event) {
     const auto& p = tm.palette();
     QPainter painter(area);
     painter.fillRect(event->rect(), p.bg_subtle);
-    painter.setPen(p.border_hairline);
-    painter.drawLine(area->width() - 1, event->rect().top(), area->width() - 1,
-                     event->rect().bottom());
+    painter.setRenderHint(QPainter::Antialiasing, false);
+    drawSnappedVerticalRule(painter, area->width() - 1.0, event->rect().top(),
+                            event->rect().bottom() + 1, p.border_hairline);
 
     QTextBlock block = firstVisibleBlock();
     int blockNumber = block.blockNumber();
@@ -1129,17 +1647,21 @@ void SqlCodeEditor::paintLineNumberArea(QWidget* area, QPaintEvent* event) {
     int bottom = top + blockH;
     const int curBlock = textCursor().blockNumber();
 
-    painter.setFont(tm.monoFont(11.0, false));
+    const QFont regularFont = tm.monoFont(11.0, false);
+    const QFont errorFont = tm.monoFont(11.0, true);
     while (block.isValid() && top <= event->rect().bottom()) {
         if (block.isVisible() && bottom >= event->rect().top()) {
             const bool isError = (blockNumber + 1 == errorLine_);
             const bool isCur = (blockNumber == curBlock);
             if (isError) {
-                painter.fillRect(QRect(0, top, 2, blockH), p.semantic_removed);
+                // D3 #18 / D13: 彻底删除 2px 左侧红竖条！仅以珊瑚红行号 + 编辑器内 WaveUnderline 精准指示错误
+                painter.setFont(errorFont);
                 painter.setPen(p.semantic_removed);
             } else if (isCur) {
+                painter.setFont(regularFont);
                 painter.setPen(p.text_primary);
             } else {
+                painter.setFont(regularFont);
                 painter.setPen(p.text_muted);
             }
             painter.drawText(0, top, area->width() - 10, blockH,
@@ -1204,6 +1726,8 @@ void SqlCodeEditor::keyPressEvent(QKeyEvent* event) {
     } else if (completer_ && completer_->popup()->isVisible() &&
                (event->key() == Qt::Key_Backspace || event->key() == Qt::Key_Space)) {
         completer_->popup()->hide();
+        if (acDebounceTimer_) acDebounceTimer_->stop();
+        if (acScope_) acScope_->cancelSub("ac");
     }
 }
 
@@ -1215,11 +1739,12 @@ void SqlCodeEditor::highlightCurrentLine() {
     QList<QTextEdit::ExtraSelection> extra;
     const auto& tm = ThemeManager::instance();
     const auto& p = tm.palette();
+    const bool isDark = (tm.mode() == ThemeMode::Dark);
 
     if (!isReadOnly()) {
         QTextEdit::ExtraSelection sel;
         QColor lineWash = p.bg_subtle;
-        lineWash.setAlpha(tm.mode() == ThemeMode::Dark ? 150 : 185);
+        lineWash.setAlpha(isDark ? 145 : 180);
         sel.format.setBackground(lineWash);
         sel.format.setProperty(QTextFormat::FullWidthSelection, true);
         sel.cursor = textCursor();
@@ -1230,12 +1755,51 @@ void SqlCodeEditor::highlightCurrentLine() {
     if (errorLine_ >= 1) {
         QTextBlock blk = document()->findBlockByNumber(errorLine_ - 1);
         if (blk.isValid()) {
-            QTextEdit::ExtraSelection errSel;
-            errSel.format.setBackground(p.semantic_removed_bg);
-            errSel.format.setProperty(QTextFormat::FullWidthSelection, true);
-            errSel.cursor = QTextCursor(blk);
-            errSel.cursor.clearSelection();
-            extra.append(errSel);
+            // 柔和错误行底晕
+            QTextEdit::ExtraSelection lineSel;
+            QColor softErrBg = p.semantic_removed_bg;
+            softErrBg.setAlpha(isDark ? 110 : 145);
+            lineSel.format.setBackground(softErrBg);
+            lineSel.format.setProperty(QTextFormat::FullWidthSelection, true);
+            lineSel.cursor = QTextCursor(blk);
+            lineSel.cursor.clearSelection();
+            extra.append(lineSel);
+
+            // D13: 珊瑚红精准波浪下划线 (WaveUnderline) 锚定行列与 token 长度
+            const QString lineText = blk.text();
+            const int lineLen = static_cast<int>(lineText.size());
+            if (lineLen > 0) {
+                int startCol = 0;
+                int spanLen = 0;
+                if (errorCol_ > 0) {
+                    startCol = std::clamp(errorCol_ - 1, 0, lineLen - 1);
+                    if (errorLen_ > 0) {
+                        spanLen = std::min(errorLen_, lineLen - startCol);
+                    } else {
+                        int endCol = startCol;
+                        while (endCol < lineLen && !lineText[endCol].isSpace()) {
+                            ++endCol;
+                        }
+                        spanLen = std::max(1, endCol - startCol);
+                    }
+                } else {
+                    while (startCol < lineLen && lineText[startCol].isSpace()) ++startCol;
+                    int endCol = lineLen;
+                    while (endCol > startCol && lineText[endCol - 1].isSpace()) --endCol;
+                    spanLen = std::max(1, endCol - startCol);
+                }
+
+                if (spanLen > 0) {
+                    QTextEdit::ExtraSelection waveSel;
+                    waveSel.format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
+                    waveSel.format.setUnderlineColor(p.semantic_removed);
+                    waveSel.cursor = QTextCursor(blk);
+                    waveSel.cursor.setPosition(blk.position() + startCol);
+                    waveSel.cursor.setPosition(blk.position() + startCol + spanLen,
+                                               QTextCursor::KeepAnchor);
+                    extra.append(waveSel);
+                }
+            }
         }
     }
 
@@ -1254,35 +1818,250 @@ void SqlCodeEditor::updateLineNumberArea(const QRect& rect, int dy) {
 }
 
 void SqlCodeEditor::triggerCompletion(bool forcePopup) {
-    const auto ctx =
-        studio::analyzeSqlCompletionContext(toPlainText(), textCursor().position());
+    const auto ctx = studio::analyzeSqlCompletionContext(toPlainText(), textCursor().position());
+    if (!forcePopup && ctx.prefix.size() < 2 &&
+        ctx.kind != studio::SqlCompletionKind::QualifiedColumn) {
+        if (acDebounceTimer_) acDebounceTimer_->stop();
+        if (acScope_) acScope_->cancelSub("ac");
+        completer_->popup()->hide();
+        return;
+    }
+
+    if (engine_ && acScope_) {
+        pendingForcePopup_ = forcePopup;
+        if (forcePopup) {
+            if (acDebounceTimer_) acDebounceTimer_->stop();
+            requestNativeAutocomplete(true);
+        } else if (acDebounceTimer_) {
+            acDebounceTimer_->start(40);
+        }
+        return;
+    }
+
+    showFallbackCompletionPopup(forcePopup);
+}
+
+void SqlCodeEditor::requestNativeAutocomplete(bool forcePopup) {
+    if (!engine_ || !acScope_) {
+        showFallbackCompletionPopup(forcePopup);
+        return;
+    }
+
+    const QString fullText = toPlainText();
+    const int cursorPos = textCursor().position();
+
+    const int baseDocPos = findCurrentStatementStartPos(fullText, cursorPos);
+    const QString stmtPrefixQ = fullText.mid(baseDocPos, std::max(0, cursorPos - baseDocPos));
+    const QByteArray stmtPrefixUtf8 = stmtPrefixQ.toUtf8();
+
+    const uint64_t gen = acScope_->nextGen("ac");
+    engine_->submit_sql_autocomplete(
+        acScope_->channel("ac"),
+        std::string(stmtPrefixUtf8.constData(), static_cast<size_t>(stmtPrefixUtf8.size())),
+        acScope_->bind<Result<std::vector<SqlCompletionItem>>>(
+            "ac", gen,
+            [this, baseDocPos, cursorPos, stmtPrefixUtf8,
+             forcePopup](Result<std::vector<SqlCompletionItem>> res) {
+                if (!hasFocus() || textCursor().position() != cursorPos) {
+                    return;
+                }
+                if (res.has_value()) {
+                    presentCompletionItems(res.value(), baseDocPos, stmtPrefixUtf8, forcePopup);
+                } else {
+                    showFallbackCompletionPopup(forcePopup);
+                }
+            }),
+        40);
+}
+
+void SqlCodeEditor::presentCompletionItems(const std::vector<SqlCompletionItem>& nativeItems,
+                                           int baseDocPos,
+                                           const QByteArray& stmtPrefixUtf8,
+                                           bool forcePopup) {
+    const auto ctx = studio::analyzeSqlCompletionContext(toPlainText(), textCursor().position());
+    if (!forcePopup && ctx.prefix.size() < 2 &&
+        ctx.kind != studio::SqlCompletionKind::QualifiedColumn && nativeItems.empty()) {
+        completer_->popup()->hide();
+        return;
+    }
+
+    struct Entry {
+        QString label;
+        QString typeTag;
+        int replaceStartPos = -1;
+    };
+    std::vector<Entry> merged;
+    merged.reserve(nativeItems.size() + 24);
+    QSet<QString> seenLower;
+
+    auto pushEntry = [&](const QString& label, const QString& typeTag, int startPos) {
+        const QString trimmed = label.trimmed();
+        if (trimmed.isEmpty()) return;
+        const QString key = trimmed.toLower();
+        if (seenLower.contains(key)) return;
+        seenLower.insert(key);
+        merged.push_back(Entry{trimmed, typeTag, startPos});
+    };
+
+    // 1. 优先展示 DuckDB 原生 sql_auto_complete 语法感知候选项
+    for (const auto& item : nativeItems) {
+        const QString label = utf8ToQString(item.suggestion);
+        const int clampedBytes =
+            std::clamp(static_cast<int>(item.suggestion_start), 0, static_cast<int>(stmtPrefixUtf8.size()));
+        const int utf16Offset =
+            static_cast<int>(QString::fromUtf8(stmtPrefixUtf8.constData(), clampedBytes).size());
+        pushEntry(label, completionTypeLabelZh(item.suggestion_type), baseDocPos + utf16Offset);
+    }
+
+    // 2. 补充前向 FROM/JOIN 别名列（处理光标位于 FROM 之前如 "SELECT o.am| FROM orders o"）
+    const QString needle = ctx.prefix;
+    auto matchesPrefix = [&](const QString& cand) {
+        return needle.isEmpty() || cand.contains(needle, Qt::CaseInsensitive);
+    };
+
+    if (ctx.kind == studio::SqlCompletionKind::QualifiedColumn) {
+        std::string targetTable = studio::toStd(ctx.qualifier);
+        if (auto itAlias = ctx.aliases.find(targetTable); itAlias != ctx.aliases.end()) {
+            targetTable = itAlias->second;
+        }
+        if (auto itCols = tableCols_.find(targetTable); itCols != tableCols_.end()) {
+            for (const auto& c : itCols->second) {
+                const QString q = studio::toQ(c.name);
+                if (matchesPrefix(q)) pushEntry(q, QStringLiteral("列"), -1);
+            }
+        }
+    } else if (ctx.kind == studio::SqlCompletionKind::FromOrJoinTable) {
+        for (const auto& rel : relations_) {
+            const QString q = studio::toQ(rel.name);
+            if (matchesPrefix(q)) pushEntry(q, QStringLiteral("表"), -1);
+        }
+    } else {
+        for (const auto& [alias, tbl] : ctx.aliases) {
+            (void)alias;
+            if (auto itCols = tableCols_.find(tbl); itCols != tableCols_.end()) {
+                for (const auto& c : itCols->second) {
+                    const QString q = studio::toQ(c.name);
+                    if (matchesPrefix(q)) pushEntry(q, QStringLiteral("列"), -1);
+                }
+            }
+        }
+        if (merged.size() < 8) {
+            for (const auto& rel : relations_) {
+                const QString q = studio::toQ(rel.name);
+                if (matchesPrefix(q)) pushEntry(q, QStringLiteral("表"), -1);
+            }
+        }
+    }
+
+    if (merged.empty()) {
+        completer_->popup()->hide();
+        return;
+    }
+
+    completionModel_->clear();
+    const size_t cap = std::min<size_t>(merged.size(), 48);
+    for (size_t i = 0; i < cap; ++i) {
+        auto* it = new QStandardItem(merged[i].label);
+        it->setData(merged[i].typeTag, kCompletionRoleType);
+        it->setData(merged[i].replaceStartPos, kCompletionRoleStartPos);
+        completionModel_->appendRow(it);
+    }
+
+    completer_->setCompletionPrefix(QString());
+    completer_->popup()->setCurrentIndex(completionModel_->index(0, 0));
+
+    QRect cr = cursorRect();
+    cr.setLeft(cr.left() + lineNumberAreaWidth());
+    const int contentW = completer_->popup()->sizeHintForColumn(0);
+    const int scrollW = completer_->popup()->verticalScrollBar()->sizeHint().width();
+    cr.setWidth(std::clamp(contentW + scrollW + 24, 240, 380));
+    completer_->complete(cr);
+}
+
+void SqlCodeEditor::showFallbackCompletionPopup(bool forcePopup) {
+    const auto ctx = studio::analyzeSqlCompletionContext(toPlainText(), textCursor().position());
     if (!forcePopup && ctx.prefix.size() < 2 &&
         ctx.kind != studio::SqlCompletionKind::QualifiedColumn) {
         completer_->popup()->hide();
         return;
     }
-    const QStringList suggestions = currentCompletionSuggestions();
-    if (suggestions.isEmpty()) {
+
+    const QString needle = ctx.prefix;
+    auto matchesPrefix = [&](const QString& cand) {
+        return needle.isEmpty() || cand.contains(needle, Qt::CaseInsensitive);
+    };
+
+    completionModel_->clear();
+    QSet<QString> seenLower;
+    auto appendTyped = [&](const QString& label, const QString& tag) {
+        if (label.isEmpty() || !matchesPrefix(label)) return;
+        const QString k = label.toLower();
+        if (seenLower.contains(k)) return;
+        seenLower.insert(k);
+        auto* it = new QStandardItem(label);
+        it->setData(tag, kCompletionRoleType);
+        it->setData(-1, kCompletionRoleStartPos);
+        completionModel_->appendRow(it);
+    };
+
+    if (ctx.kind == studio::SqlCompletionKind::QualifiedColumn) {
+        std::string targetTable = studio::toStd(ctx.qualifier);
+        if (auto itAlias = ctx.aliases.find(targetTable); itAlias != ctx.aliases.end()) {
+            targetTable = itAlias->second;
+        }
+        if (auto itCols = tableCols_.find(targetTable); itCols != tableCols_.end()) {
+            for (const auto& c : itCols->second) appendTyped(studio::toQ(c.name), QStringLiteral("列"));
+        }
+    } else if (ctx.kind == studio::SqlCompletionKind::FromOrJoinTable) {
+        for (const auto& rel : relations_) appendTyped(studio::toQ(rel.name), QStringLiteral("表"));
+    } else {
+        for (const auto& [alias, tbl] : ctx.aliases) {
+            (void)alias;
+            if (auto itCols = tableCols_.find(tbl); itCols != tableCols_.end()) {
+                for (const auto& c : itCols->second) appendTyped(studio::toQ(c.name), QStringLiteral("列"));
+            }
+        }
+        for (const auto& rel : relations_) appendTyped(studio::toQ(rel.name), QStringLiteral("表"));
+        for (const auto& [tbl, cols] : tableCols_) {
+            (void)tbl;
+            for (const auto& c : cols) appendTyped(studio::toQ(c.name), QStringLiteral("列"));
+        }
+        for (const auto& fn : builtinDuckDbFunctions()) appendTyped(fn, QStringLiteral("函数"));
+        for (const auto& kw : builtinDuckDbKeywords()) appendTyped(kw, QStringLiteral("关键字"));
+    }
+
+    if (completionModel_->rowCount() == 0) {
         completer_->popup()->hide();
         return;
     }
-    completionModel_->setStringList(suggestions);
-    completer_->setCompletionPrefix(ctx.prefix);
-    if (completer_->completionCount() == 0) {
-        completer_->popup()->hide();
-        return;
-    }
-    completer_->popup()->setCurrentIndex(completer_->completionModel()->index(0, 0));
+
+    completer_->setCompletionPrefix(QString());
+    completer_->popup()->setCurrentIndex(completionModel_->index(0, 0));
     QRect cr = cursorRect();
     cr.setLeft(cr.left() + lineNumberAreaWidth());
-    cr.setWidth(std::max(220, completer_->popup()->sizeHintForColumn(0) +
-                                  completer_->popup()->verticalScrollBar()->sizeHint().width() + 20));
+    const int contentW = completer_->popup()->sizeHintForColumn(0);
+    const int scrollW = completer_->popup()->verticalScrollBar()->sizeHint().width();
+    cr.setWidth(std::clamp(contentW + scrollW + 24, 240, 380));
     completer_->complete(cr);
 }
 
+void SqlCodeEditor::insertCompletionIndex(const QModelIndex& index) {
+    if (!index.isValid()) return;
+    const QString text = index.data(Qt::DisplayRole).toString();
+    const int startPos = index.data(kCompletionRoleStartPos).toInt();
+
+    QTextCursor tc = textCursor();
+    if (startPos >= 0 && startPos <= tc.position()) {
+        tc.setPosition(startPos, QTextCursor::KeepAnchor);
+        tc.insertText(text);
+        setTextCursor(tc);
+        return;
+    }
+    insertCompletion(text);
+}
+
 void SqlCodeEditor::insertCompletion(const QString& completion) {
-    const auto ctx =
-        studio::analyzeSqlCompletionContext(toPlainText(), textCursor().position());
+    const auto ctx = studio::analyzeSqlCompletionContext(toPlainText(), textCursor().position());
     QTextCursor tc = textCursor();
     if (!ctx.prefix.isEmpty()) {
         tc.movePosition(QTextCursor::Left, QTextCursor::KeepAnchor,
@@ -1301,33 +2080,104 @@ void SqlCodeEditor::applyTheme() {
     }
     setStyleSheet(QStringLiteral("QPlainTextEdit { background:%1; color:%2; border:none; }")
                       .arg(p.bg_surface.name(), p.text_primary.name()));
+    if (completionPopup_) {
+        completionPopup_->setStyleSheet(
+            QStringLiteral("QListView#sqlCompletionPopup {"
+                           "  background:%1; border:1px solid %2; border-radius:10px;"
+                           "  padding:4px 0px; outline:none; }")
+                .arg(p.bg_popover.name(), p.border_strong.name()));
+        completionPopup_->viewport()->update();
+    }
     highlightCurrentLine();
     lineNumberArea_->update();
 }
 
 // ============================================================================
-// SqlWorkbench — Kogei 40px Toolbar + 48/52 Split + Folded Print-Grade EXPLAIN
+// SqlWorkbench — Single-Layer 40px Studio Header + Async UiChannelScope + Native Intelligence
 // ============================================================================
 
 SqlWorkbench::SqlWorkbench(IQueryEngine* engine,
                            IPipelineCompiler* compiler,
                            IIngestService* ingest,
                            QWidget* parent)
-    : QWidget(parent), engine_(engine), compiler_(compiler), ingest_(ingest) {
+    : QWidget(parent),
+      engine_(engine),
+      compiler_(compiler),
+      ingest_(ingest),
+      scope_(this, engine, "sql_workbench") {
     auto* mainLay = new QVBoxLayout(this);
     mainLay->setContentsMargins(0, 0, 0, 0);
     mainLay->setSpacing(0);
 
-    // 40px 三区克制工具栏
-    auto* toolBar = new QWidget(this);
-    toolBar->setObjectName(QStringLiteral("sqlToolbar"));
-    toolBar->setFixedHeight(40);
-    auto* tbLay = new QHBoxLayout(toolBar);
-    tbLay->setContentsMargins(12, 0, 12, 0);
-    tbLay->setSpacing(6);
+    // =========================================================================
+    // D7: 单层 40px 合并 Studio Header（左：Elevated Tonal Pill 多标签 + '+'；右：静默工具 + 玄墨/陶瓷运行胶囊）
+    // 锁死 Datum H1 = 91px，释放 +34px 纵向代码画布！
+    // =========================================================================
+    studioHeader_ = new StudioHeaderBar(this);
+    auto* tbLay = new QHBoxLayout(studioHeader_);
+    tbLay->setContentsMargins(4, 0, 12, 0);
+    tbLay->setSpacing(4);
 
-    // 左区：Matte Anodized Prussian 分裂运行按钮 [▶ 运行 ⌘↵ | ▾] + 上下文停止按钮（空闲隐藏）
-    auto* runSplit = new QWidget(toolBar);
+    editorTabBar_ = new AurryTabBar(AurryTabBar::Variant::Pill, studioHeader_);
+    editorTabBar_->setObjectName(QStringLiteral("sqlEditorTabBar"));
+    editorTabBar_->setFixedHeight(40);
+    editorTabBar_->setShowAddButton(true);
+    editorTabBar_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    editorTabBar_->setMinimumWidth(140);
+
+    // 右区静默动作（格式化 / 执行计划 / 参数 $ | 存为视图 / 转零代码 / 导出 / 停止 / [▷ 运行 ⌘↵ | ▾]）
+    formatBtn_ = new QPushButton(QStringLiteral("格式化"), studioHeader_);
+    formatBtn_->setProperty("ribbonAction", true);
+    formatBtn_->setFixedHeight(26);
+    formatBtn_->setIconSize(QSize(13, 13));
+    formatBtn_->setCursor(Qt::PointingHandCursor);
+
+    explainBtn_ = new QPushButton(QStringLiteral("执行计划"), studioHeader_);
+    explainBtn_->setProperty("ribbonAction", true);
+    explainBtn_->setFixedHeight(26);
+    explainBtn_->setIconSize(QSize(13, 13));
+    explainBtn_->setCursor(Qt::PointingHandCursor);
+    explainBtn_->setToolTip(QStringLiteral("运行 EXPLAIN ANALYZE 查看算子耗时瀑布树"));
+
+    paramsToggleBtn_ = new QPushButton(QStringLiteral("参数 $"), studioHeader_);
+    paramsToggleBtn_->setProperty("ribbonAction", true);
+    paramsToggleBtn_->setCheckable(true);
+    paramsToggleBtn_->setFixedHeight(26);
+    paramsToggleBtn_->setIconSize(QSize(13, 13));
+    paramsToggleBtn_->setCursor(Qt::PointingHandCursor);
+
+    auto* sep1 = new QFrame(studioHeader_);
+    sep1->setFixedSize(1, 14);
+    sep1->setObjectName(QStringLiteral("sqlToolbarSep"));
+
+    saveViewBtn_ = new QPushButton(QStringLiteral("存为视图"), studioHeader_);
+    saveViewBtn_->setObjectName(QStringLiteral("sqlSaveViewBtn"));
+    saveViewBtn_->setProperty("ribbonAction", true);
+    saveViewBtn_->setFixedHeight(26);
+    saveViewBtn_->setIconSize(QSize(13, 13));
+    saveViewBtn_->setCursor(Qt::PointingHandCursor);
+
+    toAnalysisBtn_ = new QPushButton(QStringLiteral("转零代码"), studioHeader_);
+    toAnalysisBtn_->setProperty("ribbonAction", true);
+    toAnalysisBtn_->setFixedHeight(26);
+    toAnalysisBtn_->setIconSize(QSize(13, 13));
+    toAnalysisBtn_->setCursor(Qt::PointingHandCursor);
+    toAnalysisBtn_->setToolTip(QStringLiteral("将当前 SQL 查询转为可视化零代码分析工作表"));
+
+    exportBtn_ = new QPushButton(QStringLiteral("导出"), studioHeader_);
+    exportBtn_->setProperty("ribbonAction", true);
+    exportBtn_->setFixedHeight(26);
+    exportBtn_->setIconSize(QSize(13, 13));
+    exportBtn_->setCursor(Qt::PointingHandCursor);
+
+    stopBtn_ = new QPushButton(QStringLiteral("停止"), studioHeader_);
+    stopBtn_->setToolTip(QStringLiteral("中断当前执行中的查询 (Esc)"));
+    stopBtn_->setFixedHeight(26);
+    stopBtn_->setIconSize(QSize(12, 12));
+    studio::applyButtonVariant(stopBtn_, "danger");
+    stopBtn_->setVisible(false);
+
+    auto* runSplit = new QWidget(studioHeader_);
     auto* rsLay = new QHBoxLayout(runSplit);
     rsLay->setContentsMargins(0, 0, 0, 0);
     rsLay->setSpacing(0);
@@ -1335,7 +2185,7 @@ SqlWorkbench::SqlWorkbench(IQueryEngine* engine,
     runCurBtn_ = new QPushButton(QStringLiteral("运行 ⌘↵"), runSplit);
     runCurBtn_->setObjectName(QStringLiteral("sqlRunMainBtn"));
     runCurBtn_->setFixedHeight(28);
-    runCurBtn_->setIconSize(QSize(13, 13));
+    runCurBtn_->setIconSize(QSize(12, 12));
     runCurBtn_->setCursor(Qt::PointingHandCursor);
     runCurBtn_->setToolTip(QStringLiteral("运行光标所在或选中 SQL 语句 (⌘↵)"));
 
@@ -1355,70 +2205,20 @@ SqlWorkbench::SqlWorkbench(IQueryEngine* engine,
     rsLay->addWidget(runCurBtn_);
     rsLay->addWidget(runDropBtn_);
 
-    stopBtn_ = new QPushButton(QStringLiteral("停止"), toolBar);
-    stopBtn_->setToolTip(QStringLiteral("中断当前执行中的查询 (Esc)"));
-    stopBtn_->setFixedHeight(28);
-    stopBtn_->setIconSize(QSize(12, 12));
-    studio::applyButtonVariant(stopBtn_, "danger");
-    stopBtn_->setVisible(false);
-
-    // 中区：静默 Ghost 动作（格式化 / 执行计划 / 参数 $）
-    formatBtn_ = new QPushButton(QStringLiteral("格式化"), toolBar);
-    formatBtn_->setProperty("ribbonAction", true);
-    formatBtn_->setFixedHeight(28);
-    formatBtn_->setIconSize(QSize(13, 13));
-    formatBtn_->setCursor(Qt::PointingHandCursor);
-
-    explainBtn_ = new QPushButton(QStringLiteral("执行计划"), toolBar);
-    explainBtn_->setProperty("ribbonAction", true);
-    explainBtn_->setFixedHeight(28);
-    explainBtn_->setIconSize(QSize(13, 13));
-    explainBtn_->setCursor(Qt::PointingHandCursor);
-    explainBtn_->setToolTip(QStringLiteral("运行 EXPLAIN ANALYZE 查看算子耗时瀑布树"));
-
-    paramsToggleBtn_ = new QPushButton(QStringLiteral("参数 $"), toolBar);
-    paramsToggleBtn_->setProperty("ribbonAction", true);
-    paramsToggleBtn_->setCheckable(true);
-    paramsToggleBtn_->setFixedHeight(28);
-    paramsToggleBtn_->setIconSize(QSize(13, 13));
-    paramsToggleBtn_->setCursor(Qt::PointingHandCursor);
-
-    // 右区：静默 Ghost 动作（存为视图 / 转零代码 / 导出）
-    saveViewBtn_ = new QPushButton(QStringLiteral("存为视图"), toolBar);
-    saveViewBtn_->setObjectName(QStringLiteral("sqlSaveViewBtn"));
-    saveViewBtn_->setProperty("ribbonAction", true);
-    saveViewBtn_->setFixedHeight(28);
-    saveViewBtn_->setIconSize(QSize(13, 13));
-    saveViewBtn_->setCursor(Qt::PointingHandCursor);
-
-    toAnalysisBtn_ = new QPushButton(QStringLiteral("转零代码"), toolBar);
-    toAnalysisBtn_->setProperty("ribbonAction", true);
-    toAnalysisBtn_->setFixedHeight(28);
-    toAnalysisBtn_->setIconSize(QSize(13, 13));
-    toAnalysisBtn_->setCursor(Qt::PointingHandCursor);
-    toAnalysisBtn_->setToolTip(QStringLiteral("将当前 SQL 查询转为可视化零代码分析工作表"));
-
-    exportBtn_ = new QPushButton(QStringLiteral("导出"), toolBar);
-    exportBtn_->setProperty("ribbonAction", true);
-    exportBtn_->setFixedHeight(28);
-    exportBtn_->setIconSize(QSize(13, 13));
-    exportBtn_->setCursor(Qt::PointingHandCursor);
-
-    auto* sep1 = new QFrame(toolBar);
-    sep1->setFixedSize(1, 16);
-    sep1->setObjectName(QStringLiteral("sqlToolbarSep"));
-
-    tbLay->addWidget(runSplit);
-    tbLay->addWidget(stopBtn_);
-    tbLay->addWidget(sep1);
-    tbLay->addWidget(formatBtn_);
-    tbLay->addWidget(explainBtn_);
-    tbLay->addWidget(paramsToggleBtn_);
-    tbLay->addStretch(1);
-    tbLay->addWidget(saveViewBtn_);
-    tbLay->addWidget(toAnalysisBtn_);
-    tbLay->addWidget(exportBtn_);
-    mainLay->addWidget(toolBar);
+    tbLay->addWidget(editorTabBar_, 1);
+    tbLay->addWidget(formatBtn_, 0, Qt::AlignVCenter);
+    tbLay->addWidget(explainBtn_, 0, Qt::AlignVCenter);
+    tbLay->addWidget(paramsToggleBtn_, 0, Qt::AlignVCenter);
+    tbLay->addSpacing(2);
+    tbLay->addWidget(sep1, 0, Qt::AlignVCenter);
+    tbLay->addSpacing(2);
+    tbLay->addWidget(saveViewBtn_, 0, Qt::AlignVCenter);
+    tbLay->addWidget(toAnalysisBtn_, 0, Qt::AlignVCenter);
+    tbLay->addWidget(exportBtn_, 0, Qt::AlignVCenter);
+    tbLay->addWidget(stopBtn_, 0, Qt::AlignVCenter);
+    tbLay->addSpacing(4);
+    tbLay->addWidget(runSplit, 0, Qt::AlignVCenter);
+    mainLay->addWidget(studioHeader_);
 
     // 可折叠参数变量面板 ($var)
     paramsPanel_ = new QWidget(this);
@@ -1440,32 +2240,29 @@ SqlWorkbench::SqlWorkbench(IQueryEngine* engine,
     pLay->addWidget(paramsTable_);
     mainLay->addWidget(paramsPanel_);
 
-    // 平衡 48% / 52% 垂直分割器（AurryHairlineSplitter 1px 视觉细线 + 7px 磁性拖拽热区）
+    // 平衡 48% / 52% 垂直分割器
     splitter_ = new AurryHairlineSplitter(
         Qt::Vertical, AurryHairlineSplitter::SeamStyle::Hairline, this);
 
-    // 上区：34px DocumentChrome AurryTabBar (内联 '+') + QStackedWidget（无容器重复底线）
+    // 上区：纯净 SQL 代码编辑器 + 可折叠单行静默诊断条（0px 隐藏当无错）
     auto* topPane = new QWidget(splitter_);
     auto* topPaneLay = new QVBoxLayout(topPane);
     topPaneLay->setContentsMargins(0, 0, 0, 0);
     topPaneLay->setSpacing(0);
 
-    editorTabStrip_ = new QWidget(topPane);
-    editorTabStrip_->setObjectName(QStringLiteral("sqlEditorTabStrip"));
-    editorTabStrip_->setFixedHeight(34);
-    auto* etLay = new QHBoxLayout(editorTabStrip_);
-    etLay->setContentsMargins(0, 0, 0, 0);
-    etLay->setSpacing(0);
-    editorTabBar_ = new AurryTabBar(AurryTabBar::Variant::DocumentChrome, editorTabStrip_);
-    editorTabBar_->setObjectName(QStringLiteral("sqlEditorTabBar"));
-    editorTabBar_->setShowAddButton(true);
-    etLay->addWidget(editorTabBar_, 1);
-    topPaneLay->addWidget(editorTabStrip_);
-
     editorStack_ = new QStackedWidget(topPane);
     topPaneLay->addWidget(editorStack_, 1);
 
-    // 下区：34px Underline AurryTabBar + 内联 EXPLAIN 折叠切换 + 展开按钮（遥测统一由全局底栏承载）
+    diagnosticBar_ = new SqlDiagnosticBar(topPane);
+    diagnosticBar_->onApplyCandidate = [this](const QString& replacement) {
+        if (auto* tab = currentTab(); tab && tab->editor) {
+            tab->editor->replaceErrorToken(replacement);
+            clearDiagnosticBanner();
+        }
+    };
+    topPaneLay->addWidget(diagnosticBar_);
+
+    // 下区：34px Elevated Tonal Pill AurryTabBar + 内联 EXPLAIN 折叠切换 + 展开按钮
     auto* bottomPane = new QWidget(splitter_);
     auto* botPaneLay = new QVBoxLayout(bottomPane);
     botPaneLay->setContentsMargins(0, 0, 0, 0);
@@ -1475,10 +2272,10 @@ SqlWorkbench::SqlWorkbench(IQueryEngine* engine,
     bottomTabStrip_->setObjectName(QStringLiteral("sqlBottomTabStrip"));
     bottomTabStrip_->setFixedHeight(34);
     auto* btLay = new QHBoxLayout(bottomTabStrip_);
-    btLay->setContentsMargins(2, 0, 8, 0);
+    btLay->setContentsMargins(4, 0, 8, 0);
     btLay->setSpacing(8);
 
-    bottomTabBar_ = new AurryTabBar(AurryTabBar::Variant::Underline, bottomTabStrip_);
+    bottomTabBar_ = new AurryTabBar(AurryTabBar::Variant::Pill, bottomTabStrip_);
     bottomTabBar_->setTabs({
         {QStringLiteral("查询结果"), QString(), false},
         {QStringLiteral("执行计划"), QString(), false},
@@ -1584,6 +2381,7 @@ SqlWorkbench::SqlWorkbench(IQueryEngine* engine,
         if (editorTabBar_->currentIndex() >= 0) {
             editorStack_->setCurrentIndex(editorTabBar_->currentIndex());
         }
+        clearDiagnosticBanner();
         rebuildParamTable();
         emit workspaceDirty();
     });
@@ -1591,6 +2389,7 @@ SqlWorkbench::SqlWorkbench(IQueryEngine* engine,
     connect(editorTabBar_, &AurryTabBar::currentChanged, this, [this](int idx) {
         if (idx >= 0 && idx < editorStack_->count()) {
             editorStack_->setCurrentIndex(idx);
+            clearDiagnosticBanner();
             syncParamsFromCurrentSql();
             emitCurrentCursorPosition();
         }
@@ -1603,9 +2402,8 @@ SqlWorkbench::SqlWorkbench(IQueryEngine* engine,
             emitCurrentBottomTelemetry();
         }
     });
-    connect(explainCompactBtn_, &QPushButton::clicked, this, [this]() {
-        setExplainCompactMode(!explainCompactMode_);
-    });
+    connect(explainCompactBtn_, &QPushButton::clicked, this,
+            [this]() { setExplainCompactMode(!explainCompactMode_); });
     connect(expandBottomBtn_, &QPushButton::clicked, this, [this]() {
         bottomMaximized_ = !bottomMaximized_;
         const int h = std::max(400, splitter_->height());
@@ -1641,9 +2439,9 @@ SqlWorkbench::SqlWorkbench(IQueryEngine* engine,
     connect(logTable_, &QTableWidget::cellClicked, this, [this](int row, int) {
         auto* it = logTable_->item(row, 1);
         if (!it) return;
-        int line = it->data(Qt::UserRole).toInt();
+        const int line = it->data(Qt::UserRole).toInt();
         if (line > 0) {
-            if (auto* tab = currentTab()) {
+            if (auto* tab = currentTab(); tab && tab->editor) {
                 tab->editor->highlightErrorLine(line);
                 tab->editor->setFocus();
             }
@@ -1656,18 +2454,29 @@ SqlWorkbench::SqlWorkbench(IQueryEngine* engine,
             [this](ThemeMode) { applyTheme(); });
 
     addNewTab(QStringLiteral("查询 1"), {});
+    fetchVocabularyAsync();
     applyTheme();
 }
 
 SqlWorkbench::~SqlWorkbench() {
     cancelActiveQuery();
-    joinExplainThread();
+    scope_.cancelAll();
 }
 
-void SqlWorkbench::joinExplainThread() {
-    if (explainWorker_.joinable()) {
-        explainWorker_.join();
-    }
+void SqlWorkbench::fetchVocabularyAsync() {
+    if (!engine_) return;
+    const uint64_t gen = scope_.nextGen("vocab");
+    engine_->submit_sql_vocabulary(
+        scope_.channel("vocab"),
+        scope_.bind<Result<SqlVocabulary>>("vocab", gen, [this](Result<SqlVocabulary> res) {
+            if (!res.has_value()) return;
+            cachedVocab_ = std::move(res.value());
+            for (auto& rec : tabRecords_) {
+                if (rec.editor) {
+                    rec.editor->setVocabulary(cachedVocab_);
+                }
+            }
+        }));
 }
 
 void SqlWorkbench::setExplainCompactMode(bool compact) {
@@ -1757,21 +2566,19 @@ void SqlWorkbench::emitCurrentBottomTelemetry() {
 
     if (idx == 0) {
         if (!lastResultTelemetry_.isEmpty()) {
-            const QString msg =
-                tabTitle.isEmpty()
-                    ? lastResultTelemetry_
-                    : QStringLiteral("%1 · %2").arg(tabTitle, lastResultTelemetry_);
+            const QString msg = tabTitle.isEmpty()
+                                    ? lastResultTelemetry_
+                                    : QStringLiteral("%1 · %2").arg(tabTitle, lastResultTelemetry_);
             emit queryStatusChanged(msg, false);
         } else {
-            const QString msg =
-                tabTitle.isEmpty() ? QStringLiteral("SQL 工作台就绪")
-                                   : QStringLiteral("%1 · 就绪").arg(tabTitle);
+            const QString msg = tabTitle.isEmpty() ? QStringLiteral("SQL 工作台就绪")
+                                                   : QStringLiteral("%1 · 就绪").arg(tabTitle);
             emit queryStatusChanged(msg, false);
         }
     } else if (idx == 1) {
         if (!lastExplainTelemetry_.isEmpty()) {
-            emit queryStatusChanged(
-                QStringLiteral("执行计划 · %1").arg(lastExplainTelemetry_), false);
+            emit queryStatusChanged(QStringLiteral("执行计划 · %1").arg(lastExplainTelemetry_),
+                                    false);
         } else {
             emit queryStatusChanged(QStringLiteral("执行计划 · 尚未运行 EXPLAIN ANALYZE"), false);
         }
@@ -1780,10 +2587,9 @@ void SqlWorkbench::emitCurrentBottomTelemetry() {
             emit queryStatusChanged(lastLogTelemetry_, false);
         } else {
             const int rows = logTable_ ? logTable_->rowCount() : 0;
-            emit queryStatusChanged(
-                rows > 0 ? QStringLiteral("执行消息 · 共 %1 条").arg(rows)
-                         : QStringLiteral("执行消息 · 暂无日志"),
-                false);
+            emit queryStatusChanged(rows > 0 ? QStringLiteral("执行消息 · 共 %1 条").arg(rows)
+                                             : QStringLiteral("执行消息 · 暂无日志"),
+                                    false);
         }
     }
 }
@@ -1820,6 +2626,10 @@ void SqlWorkbench::setBottomTab(int index) {
 int SqlWorkbench::addNewTab(const QString& title, const QString& sql,
                             const std::vector<SqlParamDef>& params) {
     auto* editor = new SqlCodeEditor(editorStack_);
+    editor->setEngine(engine_);
+    if (!cachedVocab_.keywords.empty() || !cachedVocab_.functions.empty()) {
+        editor->setVocabulary(cachedVocab_);
+    }
     editor->setCatalogSchema(cachedRelations_, cachedCols_);
     if (!sql.isEmpty()) {
         editor->setPlainText(sql);
@@ -1847,6 +2657,7 @@ int SqlWorkbench::addNewTab(const QString& title, const QString& sql,
     connect(editor, &QPlainTextEdit::textChanged, this, [this, editor]() {
         editor->clearErrorLine();
         if (auto* cur = currentTab(); cur && cur->editor == editor) {
+            clearDiagnosticBanner();
             syncParamsFromCurrentSql();
         }
         emit workspaceDirty();
@@ -1857,6 +2668,7 @@ int SqlWorkbench::addNewTab(const QString& title, const QString& sql,
         }
     });
 
+    clearDiagnosticBanner();
     syncParamsFromCurrentSql();
     emitCurrentCursorPosition();
     return idx;
@@ -1868,22 +2680,19 @@ void SqlWorkbench::openSqlInNewTab(const QString& title, const QString& sql) {
 
 void SqlWorkbench::refreshCatalogSchema() {
     if (!engine_) return;
-    auto relRes = engine_->list_relations();
-    if (!relRes.has_value()) return;
-    cachedRelations_ = std::move(relRes.value());
-    cachedCols_.clear();
-    for (const auto& rel : cachedRelations_) {
-        std::string sql = "SELECT * FROM " + quote_ident(rel.name) + " LIMIT 0";
-        auto cols = engine_->describe_sql(sql);
-        if (cols.has_value()) {
-            cachedCols_[rel.name] = std::move(cols.value());
-        }
-    }
-    for (auto& rec : tabRecords_) {
-        if (rec.editor) {
-            rec.editor->setCatalogSchema(cachedRelations_, cachedCols_);
-        }
-    }
+    const uint64_t gen = scope_.nextGen("catalog");
+    engine_->submit_catalog_snapshot(
+        scope_.channel("catalog"),
+        scope_.bind<Result<CatalogSnapshot>>("catalog", gen, [this](Result<CatalogSnapshot> res) {
+            if (!res.has_value()) return;
+            cachedRelations_ = std::move(res.value().relations);
+            cachedCols_ = std::move(res.value().schemas_by_relation);
+            for (auto& rec : tabRecords_) {
+                if (rec.editor) {
+                    rec.editor->setCatalogSchema(cachedRelations_, cachedCols_);
+                }
+            }
+        }));
 }
 
 void SqlWorkbench::setThousandSeparatorEnabled(bool enabled) {
@@ -1913,12 +2722,13 @@ void SqlWorkbench::restoreTabs(const std::vector<SqlTabDef>& tabs) {
     }
     editorTabBar_->setTabs({});
     tabRecords_.clear();
+    clearDiagnosticBanner();
     if (tabs.empty()) {
         addNewTab(QStringLiteral("查询 1"), {});
         return;
     }
     for (const auto& t : tabs) {
-        int idx = addNewTab(studio::toQ(t.title), studio::toQ(t.sql_text), t.params);
+        const int idx = addNewTab(studio::toQ(t.title), studio::toQ(t.sql_text), t.params);
         if (idx >= 0 && static_cast<size_t>(idx) < tabRecords_.size() && !t.id.empty()) {
             tabRecords_[static_cast<size_t>(idx)].id = studio::toQ(t.id);
         }
@@ -1964,8 +2774,7 @@ void SqlWorkbench::setParamValue(const QString& name, const QString& value,
             return;
         }
     }
-    tab->params.push_back(
-        SqlParamDef{stdName, studio::toStd(valueType), studio::toStd(value)});
+    tab->params.push_back(SqlParamDef{stdName, studio::toStd(valueType), studio::toStd(value)});
     rebuildParamTable();
 }
 
@@ -1979,13 +2788,13 @@ void SqlWorkbench::formatCurrentSql() {
 }
 
 SqlWorkbench::TabRecord* SqlWorkbench::currentTab() {
-    int idx = editorStack_->currentIndex();
+    const int idx = editorStack_->currentIndex();
     if (idx < 0 || static_cast<size_t>(idx) >= tabRecords_.size()) return nullptr;
     return &tabRecords_[static_cast<size_t>(idx)];
 }
 
 const SqlWorkbench::TabRecord* SqlWorkbench::currentTab() const {
-    int idx = editorStack_->currentIndex();
+    const int idx = editorStack_->currentIndex();
     if (idx < 0 || static_cast<size_t>(idx) >= tabRecords_.size()) return nullptr;
     return &tabRecords_[static_cast<size_t>(idx)];
 }
@@ -1995,7 +2804,7 @@ QString SqlWorkbench::extractStatementAtCursor(SqlCodeEditor* editor, int* outSt
     QTextCursor tc = editor->textCursor();
     if (tc.hasSelection()) {
         if (outStartLine) {
-            int pos = std::min(tc.selectionStart(), tc.selectionEnd());
+            const int pos = std::min(tc.selectionStart(), tc.selectionEnd());
             *outStartLine = editor->document()->findBlock(pos).blockNumber() + 1;
         }
         return tc.selectedText().replace(QChar(0x2029), QLatin1Char('\n')).trimmed();
@@ -2067,7 +2876,7 @@ void SqlWorkbench::rebuildParamTable() {
     }
     for (size_t i = 0; i < tab->params.size(); ++i) {
         const auto& p = tab->params[i];
-        int r = paramsTable_->rowCount();
+        const int r = paramsTable_->rowCount();
         paramsTable_->insertRow(r);
 
         auto* nameIt = new QTableWidgetItem(QStringLiteral("$") + studio::toQ(p.name));
@@ -2081,7 +2890,7 @@ void SqlWorkbench::rebuildParamTable() {
         typeCombo->addItem(QStringLiteral("日期 (date)"), QStringLiteral("date"));
         typeCombo->addItem(QStringLiteral("时间 (timestamp)"), QStringLiteral("timestamp"));
         typeCombo->addItem(QStringLiteral("布尔 (bool)"), QStringLiteral("bool"));
-        int tidx = typeCombo->findData(studio::toQ(p.value_type));
+        const int tidx = typeCombo->findData(studio::toQ(p.value_type));
         if (tidx >= 0) typeCombo->setCurrentIndex(tidx);
         paramsTable_->setCellWidget(r, 1, typeCombo);
 
@@ -2138,11 +2947,50 @@ void SqlWorkbench::runAllStatements() {
     }
 }
 
+void SqlWorkbench::applyStructuredError(SqlCodeEditor* editor, int fallbackLine, const Error& err) {
+    int absLine = fallbackLine;
+    int col = 0;
+    int len = 0;
+    QString offending;
+    QString candidates;
+
+    if (err.sql_location.has_value()) {
+        const auto& loc = *err.sql_location;
+        if (loc.line >= 1) {
+            absLine = std::max(1, fallbackLine + loc.line - 1);
+        }
+        col = loc.column;
+        len = loc.length;
+        offending = utf8ToQString(loc.offending);
+        candidates = utf8ToQString(loc.candidates);
+    }
+
+    const QString msg = utf8ToQString(err.message.empty() ? err.detail : err.message);
+    if (editor) {
+        editor->setErrorDiagnostic(absLine, col, len, msg, offending, candidates);
+    }
+    showDiagnosticBanner(absLine, col, msg, offending, candidates);
+}
+
+void SqlWorkbench::showDiagnosticBanner(int absLine, int column, const QString& message,
+                                        const QString& offending, const QString& candidates) {
+    if (diagnosticBar_) {
+        diagnosticBar_->setDiagnostic(absLine, column, message, offending, candidates);
+    }
+}
+
+void SqlWorkbench::clearDiagnosticBanner() {
+    if (diagnosticBar_) {
+        diagnosticBar_->clearDiagnostic();
+    }
+}
+
 void SqlWorkbench::executeSqlBatch(const std::vector<std::pair<QString, int>>& statements) {
     if (!engine_ || statements.empty()) return;
     auto* tab = currentTab();
-    if (!tab) return;
+    if (!tab || !tab->editor) return;
     tab->editor->clearErrorLine();
+    clearDiagnosticBanner();
     logTable_->setRowCount(0);
     lastLogTelemetry_.clear();
     lastStatementElapsedMs_ = 0.0;
@@ -2156,7 +3004,7 @@ void SqlWorkbench::executeSqlBatch(const std::vector<std::pair<QString, int>>& s
             if (!sub.has_value()) {
                 appendLogRow(false, static_cast<int>(i + 1), statements[i].second, 0.0,
                              studio::toQ(sub.error().full_message()));
-                tab->editor->highlightErrorLine(statements[i].second);
+                applyStructuredError(tab->editor, statements[i].second, sub.error());
                 setBottomTab(2);
                 return;
             }
@@ -2166,12 +3014,14 @@ void SqlWorkbench::executeSqlBatch(const std::vector<std::pair<QString, int>>& s
     }
 
     batchCancel_.store(false);
+    scope_.cancelSub("exec");
+    const uint64_t batchGen = scope_.nextGen("exec");
     setRunningUi(true);
     emit queryStatusChanged(QStringLiteral("SQL 执行中…"), true);
 
     auto runNext = std::make_shared<std::function<void(size_t)>>();
-    *runNext = [this, resolved, runNext](size_t idx) {
-        if (batchCancel_.load() || idx >= resolved.size()) {
+    *runNext = [this, resolved, batchGen, runNext](size_t idx) {
+        if (batchCancel_.load() || !scope_.isCurrent("exec", batchGen) || idx >= resolved.size()) {
             setRunningUi(false);
             if (batchCancel_.load()) {
                 emit queryStatusChanged(QStringLiteral("查询已中断"), false);
@@ -2185,71 +3035,68 @@ void SqlWorkbench::executeSqlBatch(const std::vector<std::pair<QString, int>>& s
         const bool isLast = (idx + 1 == resolved.size());
 
         activeHandle_ = engine_->submit_query(
-            QueryLane::Sql, "sql_workbench_exec", studio::toStd(sql), 50000,
-            [this, idx, startLine, isLast, sql, runNext](Result<QueryResultTable> res) {
-                QMetaObject::invokeMethod(
-                    this,
-                    [this, idx, startLine, isLast, sql, runNext, res = std::move(res)]() mutable {
-                        if (!res.has_value()) {
-                            appendLogRow(false, static_cast<int>(idx + 1), startLine, 0.0,
-                                         studio::toQ(res.error().full_message()));
-                            if (auto* t = currentTab(); t && t->editor) {
-                                t->editor->highlightErrorLine(startLine);
-                            }
-                            setBottomTab(2);
-                            setRunningUi(false);
-                            emit queryStatusChanged(
-                                QStringLiteral("SQL 错误: %1").arg(studio::toQ(res.error().message)),
-                                false);
-                            return;
+            QueryLane::Sql, scope_.channel("exec"), studio::toStd(sql), 50000,
+            scope_.bind<Result<QueryResultTable>>(
+                "exec", batchGen,
+                [this, idx, startLine, isLast, sql, runNext](Result<QueryResultTable> res) {
+                    if (!res.has_value()) {
+                        const Error& err = res.error();
+                        const int errAbsLine =
+                            (err.sql_location.has_value() && err.sql_location->line >= 1)
+                                ? std::max(1, startLine + err.sql_location->line - 1)
+                                : startLine;
+                        appendLogRow(false, static_cast<int>(idx + 1), errAbsLine, 0.0,
+                                     studio::toQ(err.full_message()));
+                        if (auto* t = currentTab(); t && t->editor) {
+                            applyStructuredError(t->editor, startLine, err);
                         }
+                        setBottomTab(2);
+                        setRunningUi(false);
+                        emit queryStatusChanged(
+                            QStringLiteral("SQL 错误: %1").arg(studio::toQ(err.message)), false);
+                        return;
+                    }
 
-                        const auto& tbl = res.value();
-                        const QString upper = sql.trimmed().toUpper();
-                        const bool maybeDdl = upper.startsWith(QLatin1String("CREATE")) ||
-                                              upper.startsWith(QLatin1String("DROP")) ||
-                                              upper.startsWith(QLatin1String("ALTER")) ||
-                                              upper.startsWith(QLatin1String("ATTACH")) ||
-                                              upper.startsWith(QLatin1String("DETACH"));
-                        if (maybeDdl) {
-                            refreshCatalogSchema();
-                            emit catalogChanged();
-                        }
+                    const auto& tbl = res.value();
+                    const QString upper = sql.trimmed().toUpper();
+                    const bool maybeDdl = upper.startsWith(QLatin1String("CREATE")) ||
+                                          upper.startsWith(QLatin1String("DROP")) ||
+                                          upper.startsWith(QLatin1String("ALTER")) ||
+                                          upper.startsWith(QLatin1String("ATTACH")) ||
+                                          upper.startsWith(QLatin1String("DETACH"));
+                    if (maybeDdl) {
+                        refreshCatalogSchema();
+                        emit catalogChanged();
+                    }
 
-                        QString msg = tbl.columns.empty()
-                                          ? QStringLiteral("语句执行成功（影响 %1 行）")
-                                                .arg(tbl.affected_rows)
-                                          : QStringLiteral("返回 %1 行 · %2 列%3")
-                                                .arg(studio::formatGroupedInt(
-                                                    static_cast<int64_t>(tbl.rows.size())))
-                                                .arg(tbl.columns.size())
-                                                .arg(tbl.truncated
-                                                         ? QStringLiteral("（预览截断，可导出获取全量）")
-                                                         : QString());
-                        appendLogRow(true, static_cast<int>(idx + 1), startLine, tbl.elapsed_ms,
-                                     msg);
+                    const QString msg =
+                        tbl.columns.empty()
+                            ? QStringLiteral("语句执行成功（影响 %1 行）").arg(tbl.affected_rows)
+                            : QStringLiteral("返回 %1 行 · %2 列%3")
+                                  .arg(formatIntGroupedQ(static_cast<int64_t>(tbl.rows.size())))
+                                  .arg(tbl.columns.size())
+                                  .arg(tbl.truncated
+                                           ? QStringLiteral("（预览截断，可导出获取全量）")
+                                           : QString());
+                    appendLogRow(true, static_cast<int>(idx + 1), startLine, tbl.elapsed_ms, msg);
 
-                        if (isLast && !tbl.columns.empty()) {
-                            lastExecutedSql_ = sql;
-                            lastResultTelemetry_ =
-                                QStringLiteral("%1 行 · %2 列 · %3 ms")
-                                    .arg(studio::formatGroupedInt(
-                                        static_cast<int64_t>(tbl.rows.size())))
-                                    .arg(tbl.columns.size())
-                                    .arg(tbl.elapsed_ms, 0, 'f', 1);
-                            resultGrid_->setStaticResult(tbl);
-                            setBottomTab(0);
-                        } else if (isLast) {
-                            lastResultTelemetry_ =
-                                QStringLiteral("影响 %1 行 · %2 ms")
-                                    .arg(tbl.affected_rows)
-                                    .arg(tbl.elapsed_ms, 0, 'f', 1);
-                            setBottomTab(2);
-                        }
-                        (*runNext)(idx + 1);
-                    },
-                    Qt::QueuedConnection);
-            });
+                    if (isLast && !tbl.columns.empty()) {
+                        lastExecutedSql_ = sql;
+                        lastResultTelemetry_ =
+                            QStringLiteral("%1 行 · %2 列 · %3 ms")
+                                .arg(formatIntGroupedQ(static_cast<int64_t>(tbl.rows.size())))
+                                .arg(tbl.columns.size())
+                                .arg(tbl.elapsed_ms, 0, 'f', 1);
+                        resultGrid_->setStaticResult(tbl);
+                        setBottomTab(0);
+                    } else if (isLast) {
+                        lastResultTelemetry_ = QStringLiteral("影响 %1 行 · %2 ms")
+                                                   .arg(tbl.affected_rows)
+                                                   .arg(tbl.elapsed_ms, 0, 'f', 1);
+                        setBottomTab(2);
+                    }
+                    (*runNext)(idx + 1);
+                }));
     };
     (*runNext)(0);
 }
@@ -2261,41 +3108,50 @@ void SqlWorkbench::runExplainAnalyze() {
     QString sql = extractStatementAtCursor(tab->editor, &startLine);
     if (sql.isEmpty()) return;
 
+    tab->editor->clearErrorLine();
+    clearDiagnosticBanner();
+
     if (compiler_ && !tab->params.empty()) {
         auto sub = compiler_->substitute_params(studio::toStd(sql), tab->params);
         if (!sub.has_value()) {
             appendLogRow(false, 1, startLine, 0.0, studio::toQ(sub.error().full_message()));
+            applyStructuredError(tab->editor, startLine, sub.error());
             setBottomTab(2);
             return;
         }
         sql = studio::toQ(sub.value());
     }
 
-    joinExplainThread();
+    scope_.cancelSub("explain");
+    const uint64_t gen = scope_.nextGen("explain");
     explainBtn_->setEnabled(false);
-    emit queryRunningChanged(true);
+    setRunningUi(true);
     emit queryStatusChanged(QStringLiteral("正在分析执行计划 (EXPLAIN ANALYZE)…"), true);
 
-    explainWorker_ = std::thread([this, sql, startLine]() {
-        auto res = engine_->explain_analyze(studio::toStd(sql));
-        QMetaObject::invokeMethod(
-            this,
-            [this, startLine, res = std::move(res)]() mutable {
-                explainBtn_->setEnabled(true);
-                emit queryRunningChanged(false);
-                if (!res.has_value()) {
-                    appendLogRow(false, 1, startLine, 0.0,
-                                 QStringLiteral("执行计划获取失败: %1")
-                                     .arg(studio::toQ(res.error().full_message())));
-                    setBottomTab(2);
-                    emit queryStatusChanged(QStringLiteral("执行计划分析失败"), false);
-                    return;
+    activeHandle_ = engine_->submit_explain_analyze(
+        scope_.channel("explain"), studio::toStd(sql),
+        scope_.bind<Result<ExplainNode>>("explain", gen, [this, startLine](Result<ExplainNode> res) {
+            explainBtn_->setEnabled(true);
+            setRunningUi(false);
+            if (!res.has_value()) {
+                const Error& err = res.error();
+                const int errAbsLine =
+                    (err.sql_location.has_value() && err.sql_location->line >= 1)
+                        ? std::max(1, startLine + err.sql_location->line - 1)
+                        : startLine;
+                appendLogRow(false, 1, errAbsLine, 0.0,
+                             QStringLiteral("执行计划获取失败: %1")
+                                 .arg(studio::toQ(err.full_message())));
+                if (auto* t = currentTab(); t && t->editor) {
+                    applyStructuredError(t->editor, startLine, err);
                 }
-                populateExplainTree(res.value());
-                setBottomTab(1);
-            },
-            Qt::QueuedConnection);
-    });
+                setBottomTab(2);
+                emit queryStatusChanged(QStringLiteral("执行计划分析失败"), false);
+                return;
+            }
+            populateExplainTree(res.value());
+            setBottomTab(1);
+        }));
 }
 
 void SqlWorkbench::populateExplainTree(const ExplainNode& root) {
@@ -2313,7 +3169,6 @@ void SqlWorkbench::rebuildExplainView() {
     }
 
     const ExplainNode& rawRoot = *lastExplainRoot_;
-    // 始终基于原始完整树计算 100% 精确总耗时
     const double totalMs = sumExplainTiming(rawRoot);
 
     int foldedCount = 0;
@@ -2356,9 +3211,12 @@ void SqlWorkbench::cancelActiveQuery() {
     if (activeHandle_.valid()) {
         activeHandle_.cancel();
     }
-    if (engine_) {
-        engine_->cancel_group("sql_workbench_exec");
+    scope_.cancelSub("exec");
+    scope_.cancelSub("explain");
+    if (explainBtn_) {
+        explainBtn_->setEnabled(true);
     }
+    setRunningUi(false);
 }
 
 void SqlWorkbench::showResultFindBar() {
@@ -2369,15 +3227,15 @@ void SqlWorkbench::showResultFindBar() {
 
 void SqlWorkbench::appendLogRow(bool ok, int stmtIdx, int startLine, double elapsedMs,
                                 const QString& msg) {
-    int r = logTable_->rowCount();
+    const int r = logTable_->rowCount();
     logTable_->insertRow(r);
     const auto& p = ThemeManager::instance().palette();
 
     auto* statusIt = new QTableWidgetItem(ok ? QStringLiteral("✓ 成功") : QStringLiteral("✗ 失败"));
     statusIt->setForeground(ok ? p.semantic_added : p.semantic_removed);
 
-    auto* stmtIt = new QTableWidgetItem(
-        QStringLiteral("语句 #%1 (第 %2 行)").arg(stmtIdx).arg(startLine));
+    auto* stmtIt =
+        new QTableWidgetItem(QStringLiteral("语句 #%1 (第 %2 行)").arg(stmtIdx).arg(startLine));
     stmtIt->setData(Qt::UserRole, startLine);
 
     auto* timeIt = new QTableWidgetItem(QStringLiteral("%1 ms").arg(elapsedMs, 0, 'f', 1));
@@ -2413,6 +3271,7 @@ void SqlWorkbench::saveCurrentAsView() {
         if (!sub.has_value()) {
             const QString errMsg = studio::toQ(sub.error().full_message());
             appendLogRow(false, 1, 1, 0.0, errMsg);
+            applyStructuredError(tab->editor, 1, sub.error());
             setBottomTab(2);
             if (auto* toast = AurryToastHost::forWidget(this)) {
                 toast->error(QStringLiteral("参数替换失败：%1").arg(errMsg));
@@ -2423,7 +3282,6 @@ void SqlWorkbench::saveCurrentAsView() {
     }
     while (sql.endsWith(QLatin1Char(';'))) sql.chop(1);
 
-    // 推荐一个不与现有工作区表/视图冲突的默认名称
     QSet<QString> existingNames;
     for (const auto& rel : cachedRelations_) {
         existingNames.insert(studio::toQ(rel.name));
@@ -2552,7 +3410,7 @@ void SqlWorkbench::renameTab(int index) {
     const QString currentTitle = tabRecords_[static_cast<size_t>(index)].title;
     QRect rect = editorTabBar_->tabRect(index).toRect();
     if (rect.width() > 20 && rect.height() > 16) {
-        rect.adjust(2, 2, -2, -2);
+        rect.adjust(2, 6, -2, -6);
     }
 
     QPointer<SqlWorkbench> self(this);
@@ -2580,22 +3438,22 @@ void SqlWorkbench::applyTheme() {
     const auto& p = tm.palette();
     const bool isDark = (tm.mode() == ThemeMode::Dark);
 
-    if (auto* tb = findChild<QWidget*>(QStringLiteral("sqlToolbar"))) {
-        tb->setStyleSheet(
-            QStringLiteral("QWidget#sqlToolbar { background:%1; border-bottom:1px solid %2; }"
-                           "QFrame#sqlToolbarSep { background:%2; }")
-                .arg(p.bg_surface.name(), p.border_hairline.name()));
+    if (studioHeader_) {
+        studioHeader_->setStyleSheet(
+            QStringLiteral("QFrame#sqlToolbarSep { background:%1; }")
+                .arg(p.border_hairline.name()));
+        studioHeader_->update();
     }
 
-    // Matte Anodized Prussian 分裂主运行按钮（4% 顶光微降，ZERO 霓虹投影）
-    const QColor splitSep = isDark ? QColor(0, 0, 0, 56) : QColor(255, 255, 255, 52);
+    // Direction 2A 玄墨(Light) / 陶瓷白(Dark) 单色分裂主运行胶囊（ZERO 蓝色块、ZERO 霓虹投影）
+    const QColor splitSep = isDark ? QColor(14, 16, 20, 48) : QColor(255, 255, 255, 48);
     runCurBtn_->setStyleSheet(
         QStringLiteral("QPushButton#sqlRunMainBtn {"
                        "  background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 %1, stop:1 %2);"
                        "  color:%3; border:1px solid %4; border-right:none;"
                        "  border-top-left-radius:6px; border-bottom-left-radius:6px;"
                        "  border-top-right-radius:0px; border-bottom-right-radius:0px;"
-                       "  padding:0px 12px; font-size:13px; font-weight:600; min-height:28px; }"
+                       "  padding:0px 11px; font-size:12.5px; font-weight:600; min-height:28px; }"
                        "QPushButton#sqlRunMainBtn:hover { background-color:%5; }"
                        "QPushButton#sqlRunMainBtn:pressed { background-color:%2; }"
                        "QPushButton#sqlRunMainBtn:disabled { background-color:%6; color:%7; border-color:%8; }")
@@ -2622,29 +3480,20 @@ void SqlWorkbench::applyTheme() {
             .arg(splitSep.alpha())
             .arg(p.primary_hover.name(), p.bg_recessed.name(), p.border_hairline.name()));
 
-    editorTabStrip_->setStyleSheet(
-        QStringLiteral("QWidget#sqlEditorTabStrip { background:%1; border:none; }")
-            .arg(p.bg_chrome.name()));
-    bottomTabStrip_->setStyleSheet(
-        QStringLiteral("QWidget#sqlBottomTabStrip { background:%1; border:none; }")
-            .arg(p.bg_chrome.name()));
+    bottomTabStrip_->setStyleSheet(QStringLiteral("QWidget#sqlBottomTabStrip { border:none; }"));
     bottomTabStrip_->update();
 
     explainCompactBtn_->setStyleSheet(
         QStringLiteral("QPushButton#explainCompactBtn {"
-                       "  background:%1; color:%2; border:1px solid %3; border-radius:5px;"
+                       "  background:%1; color:%2; border:1px solid %3; border-radius:6px;"
                        "  padding:0px 10px; font-size:12px; font-weight:500; min-height:22px; }"
                        "QPushButton#explainCompactBtn:hover { background:%4; color:%5; border-color:%6; }"
                        "QPushButton#explainCompactBtn:checked {"
-                       "  background:%7; color:%8; border:1px solid rgba(%9,%10,%11,%12); font-weight:500; }"
+                       "  background:%7; color:%5; border:1px solid %3; font-weight:600; }"
                        "QPushButton#explainCompactBtn:checked:hover { background:%4; }")
             .arg(p.bg_subtle.name(), p.text_secondary.name(), p.border_control.name(),
                  p.bg_hover.name(), p.text_primary.name(), p.border_strong.name(),
-                 p.accent_subtle.name(), p.accent.name())
-            .arg(p.border_accent.red())
-            .arg(p.border_accent.green())
-            .arg(p.border_accent.blue())
-            .arg(p.border_accent.alpha()));
+                 p.bg_elevated.name()));
 
     paramsPanel_->setStyleSheet(
         QStringLiteral("background:%1; border-bottom:1px solid %2;")
@@ -2662,6 +3511,10 @@ void SqlWorkbench::applyTheme() {
             .arg(p.bg_subtle.name(), p.text_secondary.name(), p.border_hairline.name(),
                  p.grid_line.name()));
 
+    if (diagnosticBar_) {
+        diagnosticBar_->applyTheme();
+    }
+
     runCurBtn_->setIcon(renderIcon(IconId::Play, p.primary_fg, 12, 1.75));
     runDropBtn_->setIcon(renderIcon(IconId::ChevronDown, p.primary_fg, 11, 1.75));
     stopBtn_->setIcon(renderIcon(IconId::Stop, p.semantic_removed, 12, 1.65));
@@ -2677,22 +3530,5 @@ void SqlWorkbench::applyTheme() {
         explainTree_->viewport()->update();
     }
 }
-
-// 34px 底部标签栏容器：仅在底边绘制单像素 1px border_hairline（避免 QSS border-bottom 缩减
-// contentsRect 导致与 AurryTabBar 底线叠成 2px 粗线，同时延续右侧按钮区底线）
-class BottomTabStripWidget final : public QWidget {
-public:
-    explicit BottomTabStripWidget(QWidget* parent = nullptr) : QWidget(parent) {}
-
-protected:
-    void paintEvent(QPaintEvent* /*event*/) override {
-        const auto& p = ThemeManager::instance().palette();
-        QPainter painter(this);
-        painter.fillRect(rect(), p.bg_chrome);
-        painter.setRenderHint(QPainter::Antialiasing, false);
-        painter.setPen(QPen(p.border_hairline, 1.0));
-        painter.drawLine(0, height() - 1, width() - 1, height() - 1);
-    }
-};
 
 } // namespace aurry::ui

@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace aurry {
@@ -125,7 +126,10 @@ struct ColumnBriefProfile {
     int64_t total_count = 0;
     int64_t null_count = 0;
     int64_t distinct_count = 0;
+    std::optional<double> min_num; // 全局数值/标尺极小值（供行内数据微条全局 max_abs 校准）
+    std::optional<double> max_num; // 全局数值/标尺极大值（供行内数据微条全局 max_abs 校准）
     std::vector<HistogramBin> bins; // 最多 16 柱（数值分箱或分类 Top-6）
+    bool is_approximate = false;    // >=500K 行自适应草图模式标记（HLL/T-Digest/APPROX_TOP_K）
 };
 
 struct ColumnFullProfile {
@@ -150,6 +154,7 @@ struct ColumnFullProfile {
     std::optional<double> p95;
     std::vector<HistogramBin> histogram;
     std::vector<TopValueEntry> top_values;
+    bool is_approximate = false; // >=500K 行自适应草图模式标记
 };
 
 enum class JoinOp : uint8_t {
@@ -197,16 +202,57 @@ struct WorkspaceInfo {
 };
 
 enum class QueryLane : uint8_t {
-    Grid = 0,    // 交互分页与筛选（同 group_key 最新优先自动取消旧任务）
-    Profile = 1, // 列画像与关联预检后台泳道
-    Sql = 2,     // SQL 工作台与重型导出泳道
+    Grid = 0,        // 交互分页与筛选（向后兼容别名，等同 Interactive）
+    Interactive = 0, // 2 持久连接：交互分页、COUNT(*)、实时预览、表对比汇总、HUD 全列聚合、目录快照
+    Profile = 1,     // 2 持久连接：列画像（2 阶段渐进流）、关联预检、探索图表、全表查找计数
+    Sql = 2,         // 1 持久连接：SQL 工作台执行与可中断 EXPLAIN ANALYZE
+    CatalogIo = 3,   // 1 持久连接：DDL/物化/工作区 I/O/导入预览等重操作
 };
 
-// 线程安全取消槽：engine 内部注册 interrupt_fn 触发 duckdb::Connection::Interrupt()
+// 全库目录元数据单查询快照（由 duckdb_columns() 一次性拉取，取代 N+1 describe_sql）
+struct CatalogSnapshot {
+    std::vector<RelationInfo> relations;
+    std::unordered_map<std::string, std::vector<ColumnSchema>> schemas_by_relation;
+    uint64_t mutation_epoch = 0;
+};
+
+// DuckDB 实时原子查询进度快照（由 ClientContext::GetQueryProgress() 无锁采集）
+struct QueryProgressSnapshot {
+    double percentage = -1.0; // [0.0, 100.0]；< 0 表示不可用或尚未启动
+    uint64_t rows_processed = 0;
+    uint64_t total_rows = 0;
+};
+using QueryProgressInfo = QueryProgressSnapshot;
+
+// DuckDB 实时内存与磁盘溢写遥测（由 duckdb_memory() 采集）
+struct EngineMemoryStats {
+    int64_t memory_bytes = 0;
+    int64_t spill_bytes = 0;
+};
+using EngineMemoryInfo = EngineMemoryStats;
+
+// DuckDB 原生 sql_auto_complete 补全候选条目
+struct SqlCompletionItem {
+    std::string suggestion;
+    int32_t suggestion_start = 0; // UTF-8 字节起始偏移
+    std::string suggestion_type;  // table|column|scalar_function|table_function|keyword|type|schema|database|setting
+    uint64_t suggestion_score = 0;
+    std::string extra_char;
+};
+using SqlAutoCompleteItem = SqlCompletionItem;
+
+// DuckDB 完整词法表（duckdb_keywords() + duckdb_functions()）
+struct SqlVocabulary {
+    std::vector<std::string> keywords;
+    std::vector<std::string> functions;
+};
+
+// 线程安全取消槽：engine 内部注册 interrupt_fn 与 progress_fn
 struct CancelSlot {
     std::atomic<bool> cancelled{false};
-    std::mutex mu;
+    mutable std::mutex mu;
     std::function<void()> interrupt_fn;
+    std::function<QueryProgressSnapshot()> progress_fn;
 
     void cancel() {
         cancelled.store(true, std::memory_order_release);
@@ -218,6 +264,14 @@ struct CancelSlot {
 
     [[nodiscard]] bool is_cancelled() const noexcept {
         return cancelled.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] QueryProgressSnapshot progress() const {
+        std::lock_guard<std::mutex> lock(mu);
+        if (progress_fn) {
+            return progress_fn();
+        }
+        return QueryProgressSnapshot{};
     }
 };
 
@@ -231,6 +285,9 @@ public:
     }
     [[nodiscard]] bool is_cancelled() const noexcept {
         return slot_ && slot_->is_cancelled();
+    }
+    [[nodiscard]] QueryProgressSnapshot progress() const {
+        return slot_ ? slot_->progress() : QueryProgressSnapshot{};
     }
     [[nodiscard]] bool valid() const noexcept { return slot_ != nullptr; }
 

@@ -1,5 +1,6 @@
 #include "ui/studio/command_palette.hpp"
 
+#include "ui/common/hidpi_paint.hpp"
 #include "ui/studio/studio_helpers.hpp"
 #include "ui/theme/aurry_controls.hpp"
 #include "ui/theme/aurry_icons.hpp"
@@ -199,6 +200,8 @@ public:
                const QModelIndex& index) const override {
         const auto& tm = ThemeManager::instance();
         const auto& p = tm.palette();
+        const bool isDark = (tm.mode() == ThemeMode::Dark);
+        const qreal dpr = painterDpr(*painter);
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing, true);
         painter->setRenderHint(QPainter::TextAntialiasing, true);
@@ -207,45 +210,52 @@ public:
         const bool hovered = (option.state & QStyle::State_MouseOver) != 0;
         const QRectF rowRect = QRectF(option.rect).adjusted(8.0, 1.0, -8.0, -1.0);
 
+        // v5 Zero-Colored-Stripe Craft Law: Raycast/Linear neutral elevated capsule (ZERO 2px blue left rail!)
         if (selected) {
-            painter->setPen(Qt::NoPen);
-            painter->setBrush(p.bg_selection);
-            painter->drawRoundedRect(rowRect, 6.0, 6.0);
+            const QRectF snapped = snapStrokeRect(rowRect, dpr, 1.0);
+            painter->setPen(QPen(isDark ? p.border_control : p.border_hairline, 1.0));
+            painter->setBrush(isDark ? p.bg_elevated : p.bg_hover);
+            painter->drawRoundedRect(snapped, 7.0, 7.0);
 
-            // Crisp 2px solid Prussian Ink left rail (ZERO neon glow)
-            painter->setBrush(p.accent);
-            painter->drawRoundedRect(
-                QRectF(rowRect.left() + 1.0, rowRect.top() + 8.0, 2.0, rowRect.height() - 16.0),
-                1.0, 1.0);
+            if (isDark && p.specular_top.alpha() > 0 && snapped.width() > 16.0) {
+                painter->setPen(QPen(p.specular_top, 1.0, Qt::SolidLine, Qt::RoundCap));
+                painter->drawLine(QPointF(snapped.left() + 7.0, snapped.top() + 0.75),
+                                  QPointF(snapped.right() - 7.0, snapped.top() + 0.75));
+            }
         } else if (hovered) {
             QColor wash = p.bg_hover;
-            wash.setAlpha(155);
+            wash.setAlpha(isDark ? 135 : 120);
             painter->setPen(Qt::NoPen);
             painter->setBrush(wash);
-            painter->drawRoundedRect(rowRect, 6.0, 6.0);
+            painter->drawRoundedRect(rowRect, 7.0, 7.0);
         }
 
-        // Left: bare 15px monochrome outline glyph (ZERO 28x28 tinted icon square!)
+        // Left: bare 15px monochrome outline glyph (ZERO tinted icon square, ZERO loud blue icon)
         const auto iconId = static_cast<IconId>(index.data(kRoleIconId).toInt());
         const QPixmap pm =
-            renderIconPixmap(iconId, selected ? p.accent : p.text_secondary, 15, 1.55);
-        painter->drawPixmap(QPointF(rowRect.left() + 13.0, rowRect.center().y() - 7.5), pm);
+            renderIconPixmap(iconId, selected ? p.text_primary : p.text_secondary, 15, 1.55);
+        painter->drawPixmap(QPointF(rowRect.left() + 12.0, rowRect.center().y() - 7.5), pm);
 
-        // Right-to-left: crisp 11px mono shortcut + quiet 12px category label (when on "全部")
+        // Right-to-left: crisp 11px mono shortcut (or subtle ⏎ cap on selected row) + quiet 12px category label
         int rightEdge = static_cast<int>(rowRect.right()) - 12;
         const QString shortcut = index.data(kRoleShortcut).toString();
-        if (!shortcut.isEmpty()) {
+        const QString capText = !shortcut.isEmpty()
+                                    ? shortcut
+                                    : (selected ? QStringLiteral("⏎") : QString());
+        if (!capText.isEmpty()) {
             QFont kf = tm.monoFont(11.0, false);
             kf.setWeight(QFont::Medium);
             const QFontMetrics kfm(kf);
-            const int kw = std::max(26, kfm.horizontalAdvance(shortcut) + 12);
+            const int kw = shortcut.isEmpty()
+                               ? 22
+                               : std::max(26, kfm.horizontalAdvance(capText) + 12);
             const QRectF kRect(rightEdge - kw, rowRect.center().y() - 10.0, kw, 20.0);
             painter->setPen(QPen(p.border_hairline, 1.0));
-            painter->setBrush(p.bg_recessed);
-            painter->drawRoundedRect(kRect, 4.0, 4.0);
+            painter->setBrush(isDark ? p.bg_recessed : p.bg_surface);
+            painter->drawRoundedRect(snapStrokeRect(kRect, dpr, 1.0), 4.0, 4.0);
             painter->setFont(kf);
             painter->setPen(selected ? p.text_secondary : p.text_muted);
-            painter->drawText(kRect, Qt::AlignCenter, shortcut);
+            painter->drawText(kRect, Qt::AlignCenter, capText);
             rightEdge = static_cast<int>(kRect.left()) - 10;
         }
 
@@ -304,12 +314,12 @@ CommandPalette::CommandPalette(QWidget* parent)
     setModal(true);
     setTopOffsetRatio(0.14);
 
-    // 620px Heavy-Stock Floating Sheet + 14px shadow gutter on each side = 648px
-    // Exact height: 28 gutter + 50 search + 32 scope + 8 list padding + 7 * 46 rows + 30 footer = 470px (zero sliced bottom row!)
+    // 620px Concentric 12px Heavy-Stock Floating Sheet + 14px shadow gutter on each side = 648px
+    // Exact height: 28 gutter + 50 search + 34 pill-scope + 8 list padding + 7 * 46 rows + 30 footer = 472px (zero sliced bottom row!)
     setFixedWidth(648);
-    setMinimumHeight(470);
-    setMaximumHeight(470);
-    resize(648, 470);
+    setMinimumHeight(472);
+    setMaximumHeight(472);
+    resize(648, 472);
 
     auto* outer = new QVBoxLayout(this);
     outer->setContentsMargins(14, 14, 14, 14);
@@ -345,16 +355,16 @@ CommandPalette::CommandPalette(QWidget* parent)
     topRow->addWidget(escKbd_, 0, Qt::AlignVCenter);
     outer->addWidget(searchBar_);
 
-    // 32px Hairline-Underlined Scope Tabs (全部 | 操作 | 数据表 | 工作表 | 步骤)
+    // 34px Elevated Tonal Pill Scope Tabs (全部 | 操作 | 数据表 | 工作表 | 步骤 — ZERO underline!)
     scopeWrap_ = new QWidget(this);
     scopeWrap_->setObjectName(QStringLiteral("paletteScopeWrap"));
-    scopeWrap_->setFixedHeight(32);
+    scopeWrap_->setFixedHeight(34);
     auto* scopeLay = new QHBoxLayout(scopeWrap_);
-    scopeLay->setContentsMargins(1, 0, 1, 0);
+    scopeLay->setContentsMargins(6, 0, 6, 0);
     scopeLay->setSpacing(0);
 
-    scopeBar_ = new AurryTabBar(AurryTabBar::Variant::Underline, scopeWrap_);
-    scopeBar_->setFixedHeight(32);
+    scopeBar_ = new AurryTabBar(AurryTabBar::Variant::Pill, scopeWrap_);
+    scopeBar_->setFixedHeight(34);
     {
         std::vector<AurryTabBar::TabItem> tabs;
         tabs.reserve(scopeTabLabels().size());
@@ -431,12 +441,12 @@ void CommandPalette::paintEvent(QPaintEvent* event) {
 
     const QRectF cardRect = QRectF(rect()).adjusted(14.0, 14.0, -14.0, -14.0);
 
-    // Subtle bg_subtle rounded bottom strip for the 30px quiet footer inside cardRect
+    // Subtle bg_subtle rounded bottom strip for the 30px quiet footer inside 12px cardRect
     const auto& pal = ThemeManager::instance().palette();
     const QRectF footRect(cardRect.left() + 1.0, cardRect.bottom() - 30.0,
                           std::max(0.0, cardRect.width() - 2.0), 29.0);
     if (footRect.width() > 4.0 && footRect.height() > 4.0) {
-        constexpr qreal kBr = 9.0;
+        constexpr qreal kBr = 11.0;
         QPainterPath fp;
         fp.moveTo(footRect.left(), footRect.top());
         fp.lineTo(footRect.right(), footRect.top());
@@ -450,9 +460,8 @@ void CommandPalette::paintEvent(QPaintEvent* event) {
         p.setBrush(pal.bg_subtle);
         p.drawPath(fp);
 
-        p.setPen(QPen(pal.border_hairline, 1.0));
-        p.drawLine(QPointF(footRect.left(), footRect.top() + 0.5),
-                   QPointF(footRect.right(), footRect.top() + 0.5));
+        drawSnappedHorizontalRule(p, footRect.left(), footRect.right(), footRect.top(),
+                                  pal.border_hairline, 1.0);
     }
 }
 

@@ -4,12 +4,14 @@
 #include "core/interfaces.hpp"
 #include "ui/theme/aurry_controls.hpp"
 
+#include <QPointer>
 #include <QString>
 #include <QStringList>
 
 #include <atomic>
 #include <optional>
-#include <thread>
+
+class QThread;
 
 class QCheckBox;
 class QComboBox;
@@ -137,14 +139,12 @@ private:
 
     QTableWidget* previewTable_ = nullptr;
 
-    // 可折叠列类型与长编码保护覆写抽屉（默认折叠，schemaTable_ 始终填充）
-    QFrame* schemaAccordionBar_ = nullptr;
-    QLabel* schemaShieldIcon_ = nullptr;
-    QLabel* schemaSummaryLabel_ = nullptr;
-    QPushButton* schemaToggleBtn_ = nullptr;
+    // 合并入顶栏的软胶囊长编码保护切换按钮（默认折叠 schemaTable_，彻底消除绿色左彩条与多余手风琴行）
+    QPushButton* schemaPillBtn_ = nullptr;
     QTableWidget* schemaTable_ = nullptr;
     bool schemaExpanded_ = false;
     bool hasProtectedCols_ = false;
+    int protectedColCount_ = 0;
 
     // Tab 1: 文件夹批量合并
     QString currentFolderPath_;
@@ -186,7 +186,7 @@ private:
     std::optional<ImportResult> lastResult_;
     std::atomic<bool> cancelRequested_{false};
     std::atomic<bool> running_{false};
-    std::thread worker_;
+    QPointer<QThread> worker_;
     bool updatingUi_ = false;
 };
 

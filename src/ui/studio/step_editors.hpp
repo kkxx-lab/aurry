@@ -69,11 +69,13 @@ public:
 
 signals:
     void dirtyChanged(bool dirty);
+    void draftChanged();    // emitted on user edits for LivePreviewController debounced live preview
     void statusTextChanged(const QString& status);
     void submitRequested(); // triggered by Ctrl+Enter / Cmd+Return inside editor
 
 protected:
     void setDirty(bool dirty);
+    void notifyDraftChanged();
     void installSubmitShortcutOnSubtree(QWidget* root = nullptr);
     bool eventFilter(QObject* watched, QEvent* event) override;
     void showEvent(QShowEvent* event) override;

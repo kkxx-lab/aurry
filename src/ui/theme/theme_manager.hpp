@@ -6,8 +6,11 @@
 #include <QPointer>
 #include <QProxyStyle>
 #include <QString>
+#include <QStringList>
 
 #include <array>
+#include <cstdint>
+#include <unordered_map>
 
 class QApplication;
 class QPainter;
@@ -17,8 +20,8 @@ class QWidget;
 namespace aurry::ui {
 
 enum class ThemeMode {
-    Light = 0, // Museum Rag & Prussian-Sumi 宣纸普鲁士蓝 · 墨韵精工（默认）
-    Dark = 1,  // Leica Basalt & Silver Print 徕卡玄岩 · 银盐暗房（一键切换）
+    Light = 0, // Alabaster-Zinc & Obsidian Ink + Cobalt-Iris 极清冷银 · 玄墨精工（默认）
+    Dark = 1,  // Obsidian Ink & Ceramic Chalk + Luminous Cobalt 玄岩黑曜 · 瓷白精工（一键切换）
 };
 
 struct ThemePalette {
@@ -47,31 +50,35 @@ struct ThemePalette {
     QColor null_bar;
 
     // v3 additive 4-plane elevation & publication chart tokens
-    QColor bg_chrome;                   // Level 0 chrome (== bg_canvas)
-    QColor bg_recessed;                 // Level -1 recessed track/well
-    QColor bg_elevated;                 // Level 2 elevated thumb/card
-    QColor bg_popover;                  // Level 2/3 floating sheet/menu/tooltip
-    QColor bg_pressed;                  // Pressed interactive stone wash
-    QColor border_control;              // 1px input/button rim
-    QColor grid_line;                   // Horizontal-only Data Grid hairline
-    QColor specular_top;                // Whisper-subtle chamfered light catch
-    QColor text_faint;                  // Disabled / micro-glyph ink
-    QColor primary_bg;                  // Matte Anodized Prussian primary CTA base
+    QColor bg_chrome;                   // Level 0 seamless shell (== bg_canvas)
+    QColor bg_recessed;                 // Level -1 milled track / formula well / kbd
+    QColor bg_elevated;                 // Level 2 elevated thumb / active pill / lifted card
+    QColor bg_popover;                  // Level 2/3 floating sheet / menu / tooltip / toast
+    QColor bg_pressed;                  // Pressed interactive neutral wash
+    QColor border_control;              // 1px input / secondary button contour
+    QColor grid_line;                   // Whisper horizontal-only Data Grid hairline
+    QColor specular_top;                // Matte machined top chamfer catch
+    QColor text_faint;                  // Disabled / row index / micro-glyph ink
+    QColor primary_bg;                  // v5 Achromatic Obsidian (Light) / Ceramic Chalk (Dark) CTA
     QColor primary_hover;
     QColor primary_fg;
-    std::array<QColor, 6> chart_series; // 6-step colorblind-safe mineral palette
+    std::array<QColor, 6> chart_series; // 6-step colorblind-safe OKLCH data palette
 
-    // v4 additive Kogei & Swiss Folio materiality tokens
-    QColor border_accent;               // Quiet Prussian focal hairline
-    QColor primary_top;                 // Ultra-subtle 4% overhead physical falloff top stop
-    QColor primary_bottom;              // Ultra-subtle 4% overhead physical falloff bottom stop
-    QColor primary_border;              // Crisp anodized outer edge
+    // v4/v5 materiality & zero-stripe craft tokens
+    QColor border_accent;               // Subtle Cobalt-Iris focal rim / optical focus halo
+    QColor primary_top;                 // Ultra-subtle 2% overhead physical falloff top stop
+    QColor primary_bottom;              // Ultra-subtle 2% overhead physical falloff bottom stop
+    QColor primary_border;              // Crisp outer edge for primary CTA
     QColor primary_shadow;              // rgba(0,0,0,0) — ZERO colored CTA drop-shadow glow
-    QColor control_top;                 // Subtle matte paper/metal secondary key top
-    QColor control_bottom;              // Subtle matte paper/metal secondary key bottom
+    QColor control_top;                 // Subtle 2% matte secondary key top
+    QColor control_bottom;              // Subtle 2% matte secondary key bottom
     QColor ambient_glow;                // rgba(0,0,0,0) — DISABLED, ZERO radial neon aura
-    QColor shadow_color;                // True neutral paper/charcoal grounding shadow
-    std::array<QColor, 5> chart_ramp;   // Focus + Context print ramp (Economist x FT)
+    QColor shadow_color;                // True cool-neutral grounding shadow
+    std::array<QColor, 5> chart_ramp;   // Cobalt-Iris -> Cool-Zinc rank ramp
+
+    // v5 additive OKLCH modern craft tokens
+    QColor data_bar_neutral;            // Neutral 2.5px bottom baseline numeric micro-bar (#D5D9E2 / #323742)
+    QColor sql_function;                // Crisp Iris-Violet SQL function syntax ink (#6755A5 / #B2A4F1)
 };
 
 // Cross-platform zero-disk-intrusion QProxyStyle over Qt Fusion.
@@ -126,11 +133,18 @@ private:
     explicit ThemeManager(QObject* parent = nullptr);
     void rebuildPalette();
     void ensureCraftStyleInstalled(QApplication* app);
+    void ensureFontFamiliesInitialized() const;
 
     ThemeMode mode_ = ThemeMode::Light;
     ThemePalette palette_;
     QPointer<AurryCraftStyle> craftStyle_;
     const QApplication* styledApp_ = nullptr;
+
+    // O(1) cached font families & QFont presets (eliminates per-cell QStringList/OpenType rebuild)
+    mutable bool fontFamiliesReady_ = false;
+    mutable QStringList cachedUiFamilies_;
+    mutable QStringList cachedMonoFamilies_;
+    mutable std::unordered_map<uint64_t, QFont> fontCache_;
 };
 
 } // namespace aurry::ui

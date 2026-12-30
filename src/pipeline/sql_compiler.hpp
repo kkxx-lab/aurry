@@ -44,9 +44,19 @@ struct PrefixCteResult {
     std::vector<std::pair<int32_t, std::string>> step_ctes;
 };
 
+// 计算前缀 SQL 的 64-bit 确定性 FNV-1a 哈希，用于 __aurry_memo 记忆化缓存键
+[[nodiscard]] uint64_t compute_prefix_hash(std::string_view sql) noexcept;
+
 // 编译源表及下标 <= up_to_step 的所有已启用步骤为 CTE 块列表（供 SqlCompiler 与 DrillCompiler 复用）
 [[nodiscard]] Result<PrefixCteResult> compile_prefix_ctes(const PipelineDef& pipeline,
                                                           int32_t up_to_step);
+
+// 从已物化的前缀记忆表（如 "__aurry_memo.m_xxx"）出发，仅编译 (memo_step_index + 1) .. up_to_step
+[[nodiscard]] Result<PrefixCteResult> compile_suffix_ctes_from_memo(
+    const PipelineDef& pipeline,
+    int32_t memo_step_index,
+    std::string_view memo_relation,
+    int32_t up_to_step);
 
 } // namespace pipeline
 
@@ -54,6 +64,13 @@ class SqlCompiler {
 public:
     [[nodiscard]] static Result<CompiledPipeline> compile(
         const PipelineDef& pipeline, int32_t up_to_step = 0x7FFFFFFF);
+
+    // 基于 DuckDB __aurry_memo 前缀记忆表编译后缀步骤，实现 <3ms LivePreview / 排序 / 筛选
+    [[nodiscard]] static Result<CompiledPipeline> compile_from_memo(
+        const PipelineDef& pipeline,
+        int32_t memo_step_index,
+        std::string_view memo_relation,
+        int32_t up_to_step = 0x7FFFFFFF);
 };
 
 } // namespace aurry

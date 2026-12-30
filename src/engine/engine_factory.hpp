@@ -7,8 +7,8 @@
 namespace aurry {
 
 struct EngineConfig {
-    std::string memory_limit = "3GB";
-    int32_t threads = 0; // 0 = 自动使用硬件并发数
+    std::string memory_limit = "auto"; // "auto" = 按宿主机内存 65% 自动分配并钳位至 [2GB, 16GB]
+    int32_t threads = 0;               // 0 = 自动（>=8 核保留 1 核给 Qt 6 120fps UI 线程）
     std::string temp_dir_override;
 };
 

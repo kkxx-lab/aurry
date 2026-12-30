@@ -4,11 +4,13 @@
 #include "core/interfaces.hpp"
 #include "ui/theme/aurry_controls.hpp"
 
+#include <QPointer>
 #include <QString>
 
 #include <atomic>
 #include <optional>
-#include <thread>
+
+class QThread;
 
 class QCheckBox;
 class QComboBox;
@@ -91,7 +93,7 @@ private:
 
     std::atomic<bool> cancelRequested_{false};
     std::atomic<bool> running_{false};
-    std::thread worker_;
+    QPointer<QThread> worker_;
     std::optional<ExportResult> lastResult_;
 };
 

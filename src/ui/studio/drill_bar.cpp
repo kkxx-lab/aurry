@@ -764,20 +764,21 @@ void DrillBar::applyTheme() {
         QStringLiteral("QWidget#drillHierarchySection { background:%1; border:none; border-radius:0px; }")
             .arg(p.bg_subtle.name()));
 
+    // D3 Zero-Colored-Stripe Craft Law: calm tonal wash + monochrome/semantic glyph, ZERO 2px left stripe!
     drillThroughIcon_->setPixmap(renderIconPixmap(IconId::Table, p.accent, 13, 1.65));
     drillThroughBanner_->setObjectName(QStringLiteral("drillThroughBanner"));
     drillThroughBanner_->setStyleSheet(
-        QStringLiteral("QWidget#drillThroughBanner { background:%1; border-left:2px solid %2; border-radius:0px; }")
-            .arg(p.accent_subtle.name(), p.accent.name()));
+        QStringLiteral("QWidget#drillThroughBanner { background:%1; border:none; border-radius:0px; }")
+            .arg(p.accent_subtle.name()));
     drillThroughLabel_->setStyleSheet(
         QStringLiteral("color:%1; font-size:12px; font-weight:600; background:transparent;")
-            .arg(p.accent.name()));
+            .arg(p.text_primary.name()));
 
     timeTravelIcon_->setPixmap(renderIconPixmap(IconId::History, p.semantic_changed, 13, 1.65));
     timeTravelBanner_->setObjectName(QStringLiteral("timeTravelBanner"));
     timeTravelBanner_->setStyleSheet(
-        QStringLiteral("QWidget#timeTravelBanner { background:%1; border-left:2px solid %2; border-radius:0px; }")
-            .arg(p.semantic_changed_bg.name(), p.semantic_changed.name()));
+        QStringLiteral("QWidget#timeTravelBanner { background:%1; border:none; border-radius:0px; }")
+            .arg(p.semantic_changed_bg.name()));
     timeTravelLabel_->setStyleSheet(
         QStringLiteral("color:%1; font-size:12px; font-weight:600; background:transparent;")
             .arg(p.semantic_changed.name()));

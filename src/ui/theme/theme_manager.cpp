@@ -1,5 +1,6 @@
 #include "ui/theme/theme_manager.hpp"
 
+#include "ui/common/hidpi_paint.hpp"
 #include "ui/theme/aurry_icons.hpp"
 #include "ui/theme/embedded_resources.hpp"
 
@@ -9,6 +10,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
+#include <QPixmapCache>
 #include <QStringList>
 #include <QStyleFactory>
 #include <QStyleOption>
@@ -118,8 +120,32 @@ void AurryCraftStyle::drawPrimitive(PrimitiveElement element, const QStyleOption
 
     switch (element) {
         case PE_FrameFocusRect:
-            // Suppress native Fusion dotted focus rectangle; focus uses crisp 1px Prussian borders.
+            // Suppress native Fusion dotted focus rectangle; focus uses crisp Cobalt-Iris optical halo.
             return;
+
+        case PE_FrameLineEdit: {
+            const bool focused = (option->state & QStyle::State_HasFocus) != 0;
+            const QRectF frameRect = QRectF(option->rect).adjusted(0.5, 0.5, -0.5, -0.5);
+            const QColor bg = enabled ? pal.bg_surface : pal.bg_subtle;
+            const QColor rim = !enabled ? pal.border_hairline
+                                        : (focused ? pal.accent
+                                                   : (hovered ? pal.border_strong
+                                                              : pal.border_control));
+            painter->save();
+            painter->setRenderHint(QPainter::Antialiasing, true);
+            if (enabled && focused) {
+                QColor halo = pal.accent;
+                halo.setAlpha(41); // ~16% optical focus halo (Apple/Linear precision)
+                painter->setPen(QPen(halo, 3.0));
+                painter->setBrush(Qt::NoBrush);
+                painter->drawRoundedRect(frameRect.adjusted(0.5, 0.5, -0.5, -0.5), 7.0, 7.0);
+            }
+            painter->setPen(QPen(rim, 1.0));
+            painter->setBrush(bg);
+            painter->drawRoundedRect(frameRect, 7.0, 7.0);
+            painter->restore();
+            return;
+        }
 
         case PE_PanelButtonBevel:
         case PE_PanelButtonCommand: {
@@ -156,17 +182,14 @@ void AurryCraftStyle::drawPrimitive(PrimitiveElement element, const QStyleOption
             if (checked || partial) {
                 const QColor fillCol =
                     !enabled ? pal.border_strong
-                             : (sunken ? pal.primary_bottom
-                                       : (hovered ? pal.primary_hover : pal.primary_bg));
+                             : (sunken ? pal.accent_hover
+                                       : (hovered ? pal.accent_hover : pal.accent));
                 painter->setBrush(fillCol);
-                if (isDark && enabled) {
-                    painter->setPen(QPen(pal.primary_border, 0.85));
-                } else {
-                    painter->setPen(Qt::NoPen);
-                }
+                painter->setPen(Qt::NoPen);
                 painter->drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 4.0, 4.0);
 
-                const QColor markCol = enabled ? pal.primary_fg : pal.bg_surface;
+                const QColor markCol =
+                    enabled ? (isDark ? QColor("#0E1014") : QColor("#FFFFFF")) : pal.bg_surface;
                 painter->setPen(QPen(markCol, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
                 painter->setBrush(Qt::NoBrush);
                 if (partial) {
@@ -205,19 +228,16 @@ void AurryCraftStyle::drawPrimitive(PrimitiveElement element, const QStyleOption
             if (checked) {
                 const QColor fillCol =
                     !enabled ? pal.border_strong
-                             : (sunken ? pal.primary_bottom
-                                       : (hovered ? pal.primary_hover : pal.primary_bg));
+                             : (sunken ? pal.accent_hover
+                                       : (hovered ? pal.accent_hover : pal.accent));
                 painter->setBrush(fillCol);
-                if (isDark && enabled) {
-                    painter->setPen(QPen(pal.primary_border, 0.85));
-                } else {
-                    painter->setPen(Qt::NoPen);
-                }
+                painter->setPen(Qt::NoPen);
                 painter->drawEllipse(r.adjusted(0.55, 0.55, -0.55, -0.55));
 
                 // Crisp centered HiDPI inner dot (eliminates blurry QSS border-blob artifacts)
                 painter->setPen(Qt::NoPen);
-                painter->setBrush(enabled ? pal.primary_fg : pal.bg_surface);
+                painter->setBrush(enabled ? (isDark ? QColor("#0E1014") : QColor("#FFFFFF"))
+                                          : pal.bg_surface);
                 const qreal dotR = std::max(2.2, side * 0.19);
                 painter->drawEllipse(r.center(), dotR, dotR);
             } else {
@@ -377,9 +397,16 @@ void AurryCraftStyle::drawComplexControl(ComplexControl control,
 
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing, true);
+        if (enabled && (focused || popupOpen)) {
+            QColor halo = pal.accent;
+            halo.setAlpha(41); // 16% optical focus ring
+            painter->setPen(QPen(halo, 3.0));
+            painter->setBrush(Qt::NoBrush);
+            painter->drawRoundedRect(frameRect.adjusted(0.5, 0.5, -0.5, -0.5), 7.0, 7.0);
+        }
         painter->setPen(QPen(rim, 1.0));
         painter->setBrush(bg);
-        painter->drawRoundedRect(frameRect, 6.0, 6.0);
+        painter->drawRoundedRect(frameRect, 7.0, 7.0);
 
         const QRect arrowRect = subControlRect(CC_ComboBox, option, SC_ComboBoxArrow, widget);
         if (enabled && ((option->activeSubControls & SC_ComboBoxArrow) || popupOpen) && hovered) {
@@ -410,9 +437,16 @@ void AurryCraftStyle::drawComplexControl(ComplexControl control,
 
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing, true);
+        if (enabled && focused) {
+            QColor halo = pal.accent;
+            halo.setAlpha(41); // 16% optical focus ring
+            painter->setPen(QPen(halo, 3.0));
+            painter->setBrush(Qt::NoBrush);
+            painter->drawRoundedRect(frameRect.adjusted(0.5, 0.5, -0.5, -0.5), 7.0, 7.0);
+        }
         painter->setPen(QPen(rim, 1.0));
         painter->setBrush(bg);
-        painter->drawRoundedRect(frameRect, 6.0, 6.0);
+        painter->drawRoundedRect(frameRect, 7.0, 7.0);
 
         const QRect upRect = subControlRect(CC_SpinBox, option, SC_SpinBoxUp, widget);
         const QRect dnRect = subControlRect(CC_SpinBox, option, SC_SpinBoxDown, widget);
@@ -468,6 +502,7 @@ ThemeManager& ThemeManager::instance() {
 
 ThemeManager::ThemeManager(QObject* parent) : QObject(parent) {
     (void)initializeEmbeddedResources();
+    QPixmapCache::setCacheLimit(16384); // 16 MB HiDPI vector icon & brand-mark cache budget
     rebuildPalette();
     ensureCraftStyleInstalled(qApp);
 }
@@ -528,128 +563,134 @@ void ThemeManager::toggle() {
 
 void ThemeManager::rebuildPalette() {
     if (mode_ == ThemeMode::Light) {
-        // Aurry v4 Light — "Museum Rag & Prussian-Sumi" (宣纸普鲁士蓝 · 墨韵精工)
+        // Aurry v5 Light — Direction 2A "Alabaster-Zinc & Obsidian Ink + Cobalt-Iris"
+        // OKLCH 100% sRGB in-gamut, 100% WCAG AA/AAA (>= 4.53:1 across surface/chrome/tinted fills)
         palette_ = ThemePalette{
-            .bg_canvas = QColor("#F1F0EC"),
+            .bg_canvas = QColor("#F4F5F7"),
             .bg_surface = QColor("#FFFFFF"),
-            .bg_subtle = QColor("#F8F7F4"),
-            .bg_hover = QColor("#EAE8E2"),
-            .bg_selection = QColor("#EBF1F8"),
-            .border_hairline = QColor("#E2E0DA"),
-            .border_strong = QColor("#9E9A90"),
-            .text_primary = QColor("#181715"),
-            .text_secondary = QColor("#4E4B45"),
-            .text_muted = QColor("#6B6760"),
-            .accent = QColor("#1D4E89"),
-            .accent_hover = QColor("#163D6B"),
-            .accent_subtle = QColor("#EDF2F8"),
-            .semantic_added = QColor("#1F6F54"),
-            .semantic_added_bg = QColor("#EEF6F2"),
-            .semantic_changed = QColor("#9A5B13"),
-            .semantic_changed_bg = QColor("#FBF5EC"),
-            .semantic_removed = QColor("#B83B2A"),
-            .semantic_removed_bg = QColor("#FBF0EE"),
-            .sparkline_bar = QColor("#636A73"),
-            .sparkline_bar_hover = QColor("#1D4E89"),
-            .null_bar = QColor("#B87A2A"),
-            .bg_chrome = QColor("#F1F0EC"),
-            .bg_recessed = QColor("#E6E4DE"),
+            .bg_subtle = QColor("#F8F9FB"),
+            .bg_hover = QColor("#EFEFF3"),
+            .bg_selection = QColor("#EAEFF8"),
+            .border_hairline = QColor("#E5E7EB"),
+            .border_strong = QColor("#C5C9D3"),
+            .text_primary = QColor("#111318"),
+            .text_secondary = QColor("#4B505A"),
+            .text_muted = QColor("#6A6D73"),
+            .accent = QColor("#2E60DA"),
+            .accent_hover = QColor("#1F4EC4"),
+            .accent_subtle = QColor("#EEF3FD"),
+            .semantic_added = QColor("#12805C"),
+            .semantic_added_bg = QColor("#EDF8F3"),
+            .semantic_changed = QColor("#A85E08"),
+            .semantic_changed_bg = QColor("#FDF6EC"),
+            .semantic_removed = QColor("#C43342"),
+            .semantic_removed_bg = QColor("#FDF0F2"),
+            .sparkline_bar = QColor("#848A96"),
+            .sparkline_bar_hover = QColor("#2E60DA"),
+            .null_bar = QColor("#C97C24"),
+            .bg_chrome = QColor("#F4F5F7"),
+            .bg_recessed = QColor("#ECEEF2"),
             .bg_elevated = QColor("#FFFFFF"),
-            .bg_popover = QColor("#FCFBF9"),
-            .bg_pressed = QColor("#E0DDD5"),
-            .border_control = QColor("#CCC9C0"),
-            .grid_line = QColor("#EFEDE8"),
-            .specular_top = QColor(255, 255, 255, 140),
-            .text_faint = QColor("#9C9890"),
-            .primary_bg = QColor("#1D4E89"),
-            .primary_hover = QColor("#163D6B"),
+            .bg_popover = QColor("#FFFFFF"),
+            .bg_pressed = QColor("#E3E5EB"),
+            .border_control = QColor("#D5D8DF"),
+            .grid_line = QColor("#F0F2F5"),
+            .specular_top = QColor(255, 255, 255, 190),
+            .text_faint = QColor("#9BA0A8"),
+            .primary_bg = QColor("#13161B"),
+            .primary_hover = QColor("#232730"),
             .primary_fg = QColor("#FFFFFF"),
             .chart_series = {
-                QColor("#1D4E89"), // 0: Prussian
-                QColor("#B83B2A"), // 1: Editorial Vermilion
-                QColor("#2B7A62"), // 2: Botanical Patina
-                QColor("#B57614"), // 3: Mineral Ochre
-                QColor("#6B5B8A"), // 4: Slate-Plum
-                QColor("#6E6A63"), // 5: Warm Graphite
+                QColor("#2E60DA"), // 0: Cobalt-Iris
+                QColor("#228676"), // 1: Crisp Mineral Teal
+                QColor("#CC7219"), // 2: Clean Amber
+                QColor("#C43D4D"), // 3: Modern Coral-Crimson
+                QColor("#8459BB"), // 4: Muted Orchid-Slate
+                QColor("#767B82"), // 5: Cool Graphite
             },
-            .border_accent = QColor(29, 78, 137, 71),
-            .primary_top = QColor("#225899"),
-            .primary_bottom = QColor("#19457A"),
-            .primary_border = QColor("#153B68"),
+            .border_accent = QColor(46, 96, 218, 71),
+            .primary_top = QColor("#1A1E25"),
+            .primary_bottom = QColor("#0F1217"),
+            .primary_border = QColor("#0B0D12"),
             .primary_shadow = QColor(0, 0, 0, 0),
             .control_top = QColor("#FFFFFF"),
-            .control_bottom = QColor("#FAF9F6"),
+            .control_bottom = QColor("#FAFBFD"),
             .ambient_glow = QColor(0, 0, 0, 0),
-            .shadow_color = QColor("#181715"),
+            .shadow_color = QColor("#0F1216"),
             .chart_ramp = {
-                QColor("#1D4E89"), // Rank #1 Prussian Focus
-                QColor("#4E749E"),
-                QColor("#7C96B4"),
-                QColor("#A8B0BA"), // Below-Mean Architectural Stone
-                QColor("#C5C9CE"),
+                QColor("#2E60DA"), // Rank #1 Cobalt-Iris Focus
+                QColor("#5F86D0"),
+                QColor("#8CA6D0"),
+                QColor("#B6BBC2"), // Below-Focus Cool-Zinc
+                QColor("#D5D9E2"),
             },
+            .data_bar_neutral = QColor("#D5D9E2"),
+            .sql_function = QColor("#6755A5"),
         };
     } else {
-        // Aurry v4 Dark — "Leica Basalt & Silver Print" (徕卡玄岩 · 银盐暗房)
+        // Aurry v5 Dark — Direction 2A "Obsidian Ink & Ceramic Chalk + Luminous Cobalt"
+        // OKLCH 100% sRGB in-gamut, 100% WCAG AA/AAA (>= 4.76:1 across surface/chrome/tinted fills)
         palette_ = ThemePalette{
-            .bg_canvas = QColor("#141413"),
-            .bg_surface = QColor("#1B1B19"),
-            .bg_subtle = QColor("#21211E"),
-            .bg_hover = QColor("#2B2B28"),
-            .bg_selection = QColor("#1F2D3D"),
-            .border_hairline = QColor("#2A2A27"),
-            .border_strong = QColor("#52514C"),
-            .text_primary = QColor("#ECEAE4"),
-            .text_secondary = QColor("#A6A29A"),
-            .text_muted = QColor("#827E77"),
-            .accent = QColor("#6C9CD2"),
-            .accent_hover = QColor("#84B0E0"),
-            .accent_subtle = QColor("#1E2C3C"),
-            .semantic_added = QColor("#5EA88A"),
-            .semantic_added_bg = QColor("#182922"),
-            .semantic_changed = QColor("#D49B4B"),
-            .semantic_changed_bg = QColor("#2B2316"),
-            .semantic_removed = QColor("#D96B5C"),
-            .semantic_removed_bg = QColor("#2D1B19"),
-            .sparkline_bar = QColor("#807D75"),
-            .sparkline_bar_hover = QColor("#6C9CD2"),
-            .null_bar = QColor("#C89242"),
-            .bg_chrome = QColor("#141413"),
-            .bg_recessed = QColor("#1C1C1A"),
-            .bg_elevated = QColor("#282825"),
-            .bg_popover = QColor("#222220"),
-            .bg_pressed = QColor("#33332F"),
-            .border_control = QColor("#3A3A36"),
-            .grid_line = QColor("#242421"),
-            .specular_top = QColor(255, 255, 255, 11),
-            .text_faint = QColor("#575550"),
-            .primary_bg = QColor("#2D629E"),
-            .primary_hover = QColor("#3772B5"),
-            .primary_fg = QColor("#F5F4F0"),
+            .bg_canvas = QColor("#0D0E10"),
+            .bg_surface = QColor("#151619"),
+            .bg_subtle = QColor("#1A1C20"),
+            .bg_hover = QColor("#22252B"),
+            .bg_selection = QColor("#1E2534"),
+            .border_hairline = QColor("#262930"),
+            .border_strong = QColor("#3D424D"),
+            .text_primary = QColor("#F0F2F5"),
+            .text_secondary = QColor("#A6ACB8"),
+            .text_muted = QColor("#7D8390"),
+            .accent = QColor("#729EFD"),
+            .accent_hover = QColor("#8FB3FB"),
+            .accent_subtle = QColor("#1B2438"),
+            .semantic_added = QColor("#4FC894"),
+            .semantic_added_bg = QColor("#13261E"),
+            .semantic_changed = QColor("#EEAC53"),
+            .semantic_changed_bg = QColor("#2B2012"),
+            .semantic_removed = QColor("#F4767E"),
+            .semantic_removed_bg = QColor("#301A1D"),
+            .sparkline_bar = QColor("#636976"),
+            .sparkline_bar_hover = QColor("#729EFD"),
+            .null_bar = QColor("#E7A64C"),
+            .bg_chrome = QColor("#0D0E10"),
+            .bg_recessed = QColor("#0F1013"),
+            .bg_elevated = QColor("#212328"),
+            .bg_popover = QColor("#1A1C21"),
+            .bg_pressed = QColor("#2A2E36"),
+            .border_control = QColor("#31353E"),
+            .grid_line = QColor("#1D1F25"),
+            .specular_top = QColor(255, 255, 255, 18),
+            .text_faint = QColor("#525763"),
+            .primary_bg = QColor("#EBEDEF"),
+            .primary_hover = QColor("#FFFFFF"),
+            .primary_fg = QColor("#0E1014"),
             .chart_series = {
-                QColor("#6C9CD2"), // 0: Prussian Silver-Blue
-                QColor("#D96B5C"), // 1: Editorial Vermilion
-                QColor("#5EA88A"), // 2: Botanical Patina
-                QColor("#D49B4B"), // 3: Mineral Ochre
-                QColor("#9D8EC0"), // 4: Slate-Plum
-                QColor("#969188"), // 5: Warm Graphite
+                QColor("#729EFD"), // 0: Luminous Cobalt
+                QColor("#4BC7AF"), // 1: Crisp Mineral Teal
+                QColor("#EEAC53"), // 2: Clean Amber
+                QColor("#F4767E"), // 3: Modern Coral-Crimson
+                QColor("#BB99EE"), // 4: Muted Orchid-Slate
+                QColor("#84888E"), // 5: Cool Graphite
             },
-            .border_accent = QColor(108, 156, 210, 87),
-            .primary_top = QColor("#346CAD"),
-            .primary_bottom = QColor("#27578E"),
-            .primary_border = QColor("#4A82C0"),
+            .border_accent = QColor(114, 158, 253, 87),
+            .primary_top = QColor("#F4F5F7"),
+            .primary_bottom = QColor("#E3E5E9"),
+            .primary_border = QColor("#F7F8FA"),
             .primary_shadow = QColor(0, 0, 0, 0),
-            .control_top = QColor("#252522"),
-            .control_bottom = QColor("#20201D"),
+            .control_top = QColor("#202227"),
+            .control_bottom = QColor("#1B1D22"),
             .ambient_glow = QColor(0, 0, 0, 0),
             .shadow_color = QColor("#000000"),
             .chart_ramp = {
-                QColor("#6C9CD2"), // Rank #1 Prussian Silver-Blue
-                QColor("#557CA8"),
-                QColor("#446080"),
-                QColor("#4F4E4A"),
-                QColor("#3C3B38"),
+                QColor("#729EFD"), // Rank #1 Luminous Cobalt Focus
+                QColor("#5E7DBD"),
+                QColor("#4B628B"),
+                QColor("#494C51"), // Below-Focus Obsidian Graphite
+                QColor("#36383C"),
             },
+            .data_bar_neutral = QColor("#323742"),
+            .sql_function = QColor("#B2A4F1"),
         };
     }
 }
@@ -658,30 +699,24 @@ QString ThemeManager::buildStylesheet() const {
     const auto& p = palette_;
     const bool isDark = (mode_ == ThemeMode::Dark);
 
-    const QString dangerHover = isDark ? QStringLiteral("#3B2320") : QStringLiteral("#F6DFDC");
-    const QString dangerPrimaryBg = isDark ? QStringLiteral("#B54537") : p.semantic_removed.name();
-    const QString dangerPrimaryHover = isDark ? QStringLiteral("#C45041") : QStringLiteral("#9E3122");
-    const QString dangerPrimaryBorder = isDark ? p.semantic_removed.name() : QStringLiteral("#8A291C");
-    const QString scrollHandle = isDark ? QStringLiteral("rgba(166, 162, 154, 0.24)")
-                                        : QStringLiteral("rgba(24, 23, 21, 0.16)");
-    const QString scrollHandleHover = isDark ? QStringLiteral("rgba(166, 162, 154, 0.42)")
-                                             : QStringLiteral("rgba(24, 23, 21, 0.30)");
+    const QString dangerHover = isDark ? QStringLiteral("#402125") : QStringLiteral("#FCE2E5");
+    const QString dangerPrimaryBg = isDark ? QStringLiteral("#CF4553") : p.semantic_removed.name();
+    const QString dangerPrimaryHover = isDark ? QStringLiteral("#DF5563") : QStringLiteral("#AD2736");
+    const QString dangerPrimaryBorder = isDark ? p.semantic_removed.name() : QStringLiteral("#99222F");
+    const QString dangerPrimaryFg = QStringLiteral("#FFFFFF");
+    const QString scrollHandle = isDark ? QStringLiteral("rgba(166, 172, 184, 0.24)")
+                                        : QStringLiteral("rgba(17, 19, 24, 0.16)");
+    const QString scrollHandleHover = isDark ? QStringLiteral("rgba(166, 172, 184, 0.42)")
+                                             : QStringLiteral("rgba(17, 19, 24, 0.30)");
 
     QString qss;
     qss.reserve(12288);
 
     qss += QStringLiteral(R"(
-/* ==================== Aurry v4 Design System (Kogei & Swiss Folio) ==================== */
+/* ==================== Aurry v5 Design System (Alabaster-Zinc & Obsidian Ink + Cobalt-Iris) ==================== */
 QMainWindow, QDialog {
     background-color: %BG_CANVAS%;
     color: %TEXT_PRIMARY%;
-}
-QWidget {
-    color: %TEXT_PRIMARY%;
-    font-family: "Inter", "IBM Plex Sans SC", "JetBrains Mono";
-    font-size: 13px;
-    selection-background-color: %BG_SELECTION%;
-    selection-color: %TEXT_PRIMARY%;
 }
 QLabel {
     background: transparent;
@@ -710,7 +745,6 @@ QLabel[kbd="true"] {
 QToolBar {
     background-color: %BG_CHROME%;
     border: none;
-    border-bottom: 1px solid %BORDER_HAIRLINE%;
     spacing: 4px;
     padding: 4px 10px;
 }
@@ -723,7 +757,7 @@ QToolButton {
     background-color: transparent;
     color: %TEXT_SECONDARY%;
     border: 1px solid transparent;
-    border-radius: 6px;
+    border-radius: 7px;
     padding: 4px 8px;
 }
 QToolButton:hover {
@@ -734,13 +768,14 @@ QToolButton:pressed {
     background-color: %BG_PRESSED%;
 }
 QToolButton:checked {
-    background-color: %ACCENT_SUBTLE%;
-    color: %ACCENT%;
+    background-color: %BG_ELEVATED%;
+    color: %TEXT_PRIMARY%;
+    border-color: %BORDER_HAIRLINE%;
 }
 QMenuBar {
     background-color: %BG_CHROME%;
     color: %TEXT_PRIMARY%;
-    border-bottom: 1px solid %BORDER_HAIRLINE%;
+    border: none;
 }
 QMenuBar::item {
     padding: 5px 10px;
@@ -748,20 +783,20 @@ QMenuBar::item {
 }
 QMenuBar::item:selected {
     background-color: %BG_HOVER%;
-    border-radius: 5px;
+    border-radius: 6px;
 }
 
-/* ==================== Context & Dropdown Menus ==================== */
+/* ==================== Context & Dropdown Menus (10px Concentric Floating Surface) ==================== */
 QMenu {
     background-color: %BG_POPOVER%;
     color: %TEXT_PRIMARY%;
     border: 1px solid %BORDER_STRONG%;
-    border-radius: 8px;
+    border-radius: 10px;
     padding: 4px;
 }
 QMenu::item {
     padding: 6px 24px 6px 12px;
-    border-radius: 5px;
+    border-radius: 6px;
     margin: 1px 0px;
     font-size: 13px;
 }
@@ -778,7 +813,7 @@ QMenu::separator {
     margin: 4px 8px;
 }
 
-/* ==================== Fallback QTabWidget (Custom AurryTabBar preferred) ==================== */
+/* ==================== Fallback QTabWidget (Zero-Colored-Stripe Elevated Tonal Pill) ==================== */
 QTabWidget::pane {
     border: none;
     border-top: 1px solid %BORDER_HAIRLINE%;
@@ -791,22 +826,21 @@ QTabBar {
 QTabBar::tab {
     background-color: transparent;
     color: %TEXT_SECONDARY%;
-    border: none;
-    border-bottom: 2px solid transparent;
-    padding: 6px 12px;
-    margin-right: 2px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px 10px;
+    margin: 4px 2px;
     font-size: 13px;
     font-weight: 500;
 }
 QTabBar::tab:hover {
     color: %TEXT_PRIMARY%;
     background-color: %BG_HOVER%;
-    border-top-left-radius: 6px;
-    border-top-right-radius: 6px;
 }
 QTabBar::tab:selected {
     color: %TEXT_PRIMARY%;
-    border-bottom: 2px solid %ACCENT%;
+    background-color: %BG_ELEVATED%;
+    border: 1px solid %BORDER_HAIRLINE%;
     font-weight: 600;
 }
 
@@ -827,14 +861,14 @@ QTreeView::item:hover, QListView::item:hover {
     background-color: %BG_HOVER%;
 }
 QTreeView::item:selected, QListView::item:selected {
-    background-color: %ACCENT_SUBTLE%;
-    color: %ACCENT%;
+    background-color: %BG_HOVER%;
+    color: %TEXT_PRIMARY%;
 }
 QTreeView::branch {
     background: transparent;
 }
 
-/* ==================== TableView & HeaderView (Swiss Museum Folio Canvas) ==================== */
+/* ==================== TableView & HeaderView (Crisp Porcelain / Obsidian Data Canvas) ==================== */
 QTableView {
     background-color: %BG_SURFACE%;
     alternate-background-color: %BG_SURFACE%;
@@ -852,7 +886,7 @@ QTableView QTableCornerButton::section {
     background-color: %BG_SUBTLE%;
     border: none;
     border-right: 1px solid %BORDER_HAIRLINE%;
-    border-bottom: 1px solid %BORDER_STRONG%;
+    border-bottom: 1px solid %BORDER_HAIRLINE%;
 }
 QHeaderView {
     background-color: %BG_SUBTLE%;
@@ -863,7 +897,7 @@ QHeaderView::section {
     color: %TEXT_SECONDARY%;
     border: none;
     border-right: 1px solid %BORDER_HAIRLINE%;
-    border-bottom: 1px solid %BORDER_STRONG%;
+    border-bottom: 1px solid %BORDER_HAIRLINE%;
     padding: 4px 10px;
     font-size: 13px;
     font-weight: 600;
@@ -877,7 +911,7 @@ QHeaderView::section:vertical {
     padding: 0px 8px 0px 4px;
     font-family: "JetBrains Mono", "IBM Plex Sans SC", "Inter";
     font-size: 11px;
-    color: %TEXT_MUTED%;
+    color: %TEXT_FAINT%;
     border: none;
     border-right: 1px solid %BORDER_HAIRLINE%;
     border-bottom: 1px solid %GRID_LINE%;
@@ -887,7 +921,7 @@ QAbstractScrollArea::corner {
     border: none;
 }
 
-/* ==================== Splitters (1px Swiss Plane Seam) ==================== */
+/* ==================== Splitters (1px Neutral Plane Seam — Zero Colored Hover Stripe) ==================== */
 QSplitter::handle {
     background-color: %BORDER_HAIRLINE%;
 }
@@ -898,15 +932,15 @@ QSplitter::handle:vertical {
     height: 1px;
 }
 QSplitter::handle:hover {
-    background-color: %ACCENT%;
+    background-color: %BORDER_STRONG%;
 }
 
-/* ==================== Buttons (Matte Anodized Prussian Primary / Paper-Sheen Secondary) ==================== */
+/* ==================== Buttons (Achromatic Obsidian / Ceramic Primary · Matte Hardware Secondary) ==================== */
 QPushButton {
     background-color: transparent;
     color: %TEXT_PRIMARY%;
     border: 1px solid transparent;
-    border-radius: 6px;
+    border-radius: 7px;
     padding: 4px 10px;
     font-size: 13px;
     font-weight: 500;
@@ -923,8 +957,8 @@ QPushButton:disabled {
     background-color: transparent;
 }
 QPushButton:checked {
-    background-color: %ACCENT_SUBTLE%;
-    color: %ACCENT%;
+    background-color: %BG_HOVER%;
+    color: %TEXT_PRIMARY%;
 }
 QPushButton[variant="outline"], QPushButton[variant="secondary"] {
     background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
@@ -980,8 +1014,9 @@ QPushButton[variant="ghost"]:pressed {
     background-color: %BG_PRESSED%;
 }
 QPushButton[variant="ghost"]:checked {
-    background-color: %ACCENT_SUBTLE%;
-    color: %ACCENT%;
+    background-color: %BG_ELEVATED%;
+    color: %TEXT_PRIMARY%;
+    border-color: %BORDER_HAIRLINE%;
 }
 QPushButton[variant="danger"] {
     background-color: %SEMANTIC_REMOVED_BG%;
@@ -993,7 +1028,7 @@ QPushButton[variant="danger"]:hover {
 }
 QPushButton[variant="danger-primary"] {
     background-color: %DANGER_PRIMARY_BG%;
-    color: %PRIMARY_FG%;
+    color: %DANGER_PRIMARY_FG%;
     border: 1px solid %DANGER_PRIMARY_BORDER%;
     font-weight: 600;
     padding: 4px 13px;
@@ -1012,12 +1047,12 @@ QPushButton[variant="danger-primary"]:disabled {
     color: %TEXT_FAINT%;
 }
 
-/* ==================== Unified 28px Inputs & Editors (In-Memory AurryCraftStyle Combo/Spin) ==================== */
+/* ==================== Unified 28px Inputs & Editors (7px Concentric · AurryCraftStyle Optical Focus) ==================== */
 QLineEdit {
     background-color: %BG_SURFACE%;
     color: %TEXT_PRIMARY%;
     border: 1px solid %BORDER_CONTROL%;
-    border-radius: 6px;
+    border-radius: 7px;
     padding: 3px 8px;
     min-height: 20px;
     font-size: 13px;
@@ -1037,7 +1072,7 @@ QPlainTextEdit, QTextEdit {
     background-color: %BG_SURFACE%;
     color: %TEXT_PRIMARY%;
     border: 1px solid %BORDER_CONTROL%;
-    border-radius: 6px;
+    border-radius: 7px;
     padding: 4px 8px;
 }
 QLineEdit:hover {
@@ -1055,11 +1090,11 @@ QComboBox QAbstractItemView {
     background-color: %BG_POPOVER%;
     color: %TEXT_PRIMARY%;
     border: 1px solid %BORDER_STRONG%;
-    border-radius: 8px;
-    selection-background-color: %ACCENT_SUBTLE%;
-    selection-color: %ACCENT%;
+    border-radius: 10px;
+    selection-background-color: %BG_HOVER%;
+    selection-color: %TEXT_PRIMARY%;
     outline: none;
-    padding: 3px;
+    padding: 4px;
 }
 
 /* ==================== CheckBox & RadioButton (Indicators painted in-memory by AurryCraftStyle) ==================== */
@@ -1111,11 +1146,11 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
     width: 0px;
 }
 
-/* ==================== StatusBar, ProgressBar, ToolTip, Borderless Section GroupBox ==================== */
+/* ==================== StatusBar (Seamless), ProgressBar, ToolTip, Borderless Section GroupBox ==================== */
 QStatusBar {
     background-color: %BG_CHROME%;
     color: %TEXT_SECONDARY%;
-    border-top: 1px solid %BORDER_HAIRLINE%;
+    border: none;
     min-height: 26px;
     font-size: 12px;
 }
@@ -1170,6 +1205,7 @@ QScrollArea {
     qss.replace(QStringLiteral("%BG_RECESSED%"), p.bg_recessed.name());
     qss.replace(QStringLiteral("%BG_SURFACE%"), p.bg_surface.name());
     qss.replace(QStringLiteral("%BG_SUBTLE%"), p.bg_subtle.name());
+    qss.replace(QStringLiteral("%BG_ELEVATED%"), p.bg_elevated.name());
     qss.replace(QStringLiteral("%BG_POPOVER%"), p.bg_popover.name());
     qss.replace(QStringLiteral("%BG_HOVER%"), p.bg_hover.name());
     qss.replace(QStringLiteral("%BG_PRESSED%"), p.bg_pressed.name());
@@ -1198,10 +1234,39 @@ QScrollArea {
     qss.replace(QStringLiteral("%DANGER_PRIMARY_BG%"), dangerPrimaryBg);
     qss.replace(QStringLiteral("%DANGER_PRIMARY_HOVER%"), dangerPrimaryHover);
     qss.replace(QStringLiteral("%DANGER_PRIMARY_BORDER%"), dangerPrimaryBorder);
+    qss.replace(QStringLiteral("%DANGER_PRIMARY_FG%"), dangerPrimaryFg);
     qss.replace(QStringLiteral("%SCROLL_HANDLE%"), scrollHandle);
     qss.replace(QStringLiteral("%SCROLL_HANDLE_HOVER%"), scrollHandleHover);
 
     return qss;
+}
+
+void ThemeManager::ensureFontFamiliesInitialized() const {
+    if (fontFamiliesReady_) return;
+    const auto& emb = initializeEmbeddedResources();
+
+    QStringList uiFams;
+    if (!emb.ui_latin.isEmpty()) uiFams.append(emb.ui_latin);
+    if (!emb.ui_cjk.isEmpty()) uiFams.append(emb.ui_cjk);
+    if (!emb.mono.isEmpty()) uiFams.append(emb.mono);
+    if (uiFams.isEmpty()) {
+        uiFams << QStringLiteral("Inter") << QStringLiteral("IBM Plex Sans SC")
+               << QStringLiteral("JetBrains Mono");
+    }
+    uiFams.removeDuplicates();
+    cachedUiFamilies_ = std::move(uiFams);
+
+    QStringList monoFams;
+    if (!emb.mono.isEmpty()) monoFams.append(emb.mono);
+    if (!emb.ui_cjk.isEmpty()) monoFams.append(emb.ui_cjk);
+    if (!emb.ui_latin.isEmpty()) monoFams.append(emb.ui_latin);
+    if (monoFams.isEmpty()) {
+        monoFams << QStringLiteral("JetBrains Mono") << QStringLiteral("IBM Plex Sans SC")
+                 << QStringLiteral("Inter");
+    }
+    monoFams.removeDuplicates();
+    cachedMonoFamilies_ = std::move(monoFams);
+    fontFamiliesReady_ = true;
 }
 
 QFont ThemeManager::uiFont(int pixelSize, bool bold) const {
@@ -1209,37 +1274,42 @@ QFont ThemeManager::uiFont(int pixelSize, bool bold) const {
 }
 
 QFont ThemeManager::uiFont(int pixelSize, QFont::Weight weight) const {
-    const auto& emb = initializeEmbeddedResources();
-    QStringList families;
-    if (!emb.ui_latin.isEmpty()) families.append(emb.ui_latin);
-    if (!emb.ui_cjk.isEmpty()) families.append(emb.ui_cjk);
-    if (!emb.mono.isEmpty()) families.append(emb.mono);
-    if (families.isEmpty()) {
-        families << QStringLiteral("Inter") << QStringLiteral("IBM Plex Sans SC")
-                 << QStringLiteral("JetBrains Mono");
+    ensureFontFamiliesInitialized();
+    const int clampedPx = std::max(12, pixelSize);
+    const uint64_t key =
+        (uint64_t{0} << 48) | (static_cast<uint64_t>(clampedPx) << 16) | static_cast<uint64_t>(weight);
+    if (auto it = fontCache_.find(key); it != fontCache_.end()) {
+        return it->second;
     }
-    families.removeDuplicates();
 
     QFont f;
-    f.setFamilies(families);
+    f.setFamilies(cachedUiFamilies_);
     f.setStyleHint(QFont::SansSerif);
     f.setStyleStrategy(QFont::PreferAntialias);
     f.setHintingPreference(QFont::PreferVerticalHinting);
     // Strict >= 12px floor for Chinese UI legibility (pure-Latin micro-tags use monoFont(11)).
-    f.setPixelSize(std::max(12, pixelSize));
+    f.setPixelSize(clampedPx);
     f.setWeight(weight);
 #if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
     // Inter OpenType features: zero-jitter tabular digits (tnum) + distinct hooked lowercase l (cv05).
     f.setFeature(QFont::Tag("tnum"), 1);
     f.setFeature(QFont::Tag("cv05"), 1);
 #endif
+    fontCache_.emplace(key, f);
     return f;
 }
 
 QFont ThemeManager::displayFont(int pixelSize) const {
-    QFont f = uiFont(std::max(15, pixelSize), QFont::DemiBold);
-    const qreal tracking = (pixelSize >= 24) ? -0.5 : ((pixelSize >= 18) ? -0.3 : -0.2);
+    ensureFontFamiliesInitialized();
+    const int clampedPx = std::max(15, pixelSize);
+    const uint64_t key = (uint64_t{1} << 48) | (static_cast<uint64_t>(clampedPx) << 16);
+    if (auto it = fontCache_.find(key); it != fontCache_.end()) {
+        return it->second;
+    }
+    QFont f = uiFont(clampedPx, QFont::DemiBold);
+    const qreal tracking = (clampedPx >= 24) ? -0.5 : ((clampedPx >= 18) ? -0.3 : -0.2);
     f.setLetterSpacing(QFont::AbsoluteSpacing, tracking);
+    fontCache_.emplace(key, f);
     return f;
 }
 
@@ -1248,30 +1318,28 @@ QFont ThemeManager::captionFont(int pixelSize, bool medium) const {
 }
 
 QFont ThemeManager::monoFont(double pixelSize, bool bold) const {
-    const auto& emb = initializeEmbeddedResources();
-    QStringList families;
-    if (!emb.mono.isEmpty()) families.append(emb.mono);
-    if (!emb.ui_cjk.isEmpty()) families.append(emb.ui_cjk);
-    if (!emb.ui_latin.isEmpty()) families.append(emb.ui_latin);
-    if (families.isEmpty()) {
-        families << QStringLiteral("JetBrains Mono") << QStringLiteral("IBM Plex Sans SC")
-                 << QStringLiteral("Inter");
+    ensureFontFamiliesInitialized();
+    const int clampedPx = std::max(11, static_cast<int>(std::lround(pixelSize)));
+    const uint64_t key =
+        (uint64_t{2} << 48) | (static_cast<uint64_t>(clampedPx) << 16) | (bold ? 1ULL : 0ULL);
+    if (auto it = fontCache_.find(key); it != fontCache_.end()) {
+        return it->second;
     }
-    families.removeDuplicates();
 
     QFont f;
-    f.setFamilies(families);
+    f.setFamilies(cachedMonoFamilies_);
     f.setStyleHint(QFont::Monospace);
     f.setStyleStrategy(QFont::PreferAntialias);
     f.setHintingPreference(QFont::PreferVerticalHinting);
     f.setFixedPitch(true);
     // >= 11px floor (11px reserved for pure-Latin/digit badges such as ⌘K, ESC, row indices).
-    f.setPixelSize(std::max(11, static_cast<int>(std::lround(pixelSize))));
+    f.setPixelSize(clampedPx);
     f.setWeight(bold ? QFont::DemiBold : QFont::Normal);
 #if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
     // Keep SQL & tabular operators (>=, <=, !=, <>, --) 100% literal ASCII (disable coding ligatures).
     f.setFeature(QFont::Tag("calt"), 0);
 #endif
+    fontCache_.emplace(key, f);
     return f;
 }
 
