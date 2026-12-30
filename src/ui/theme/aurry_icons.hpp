@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ui/common/hidpi_paint.hpp"
+#include "ui/theme/theme_manager.hpp"
 
 #include <QColor>
 #include <QIcon>
@@ -907,9 +908,8 @@ inline QIcon renderIcon(IconId id, const QColor& color, int logicalPx = 16,
     return icon;
 }
 
-// Aurry v5 Monolithic Precision Prism Emblem (Alabaster-Zinc x Obsidian Ink + Cobalt-Iris):
-// Crisp geometric monochrome 'A' monogram punctuated by a single surgical Cobalt-Iris fulcrum.
-// Machined Obsidian squircle (#13161B) + Ceramic White 'A' + Cobalt-Iris fulcrum.
+// Aurry Origami O3 Precision Prism Emblem:
+// Crisp geometric monochrome 'A' monogram punctuated by a single Origami Teal fulcrum.
 inline QPixmap renderBrandMark(int logicalPx = 28, qreal dprOverride = 0.0) {
     const int px = std::max(16, logicalPx);
     const qreal dpr = defaultIconRenderDpr(dprOverride);
@@ -921,6 +921,8 @@ inline QPixmap renderBrandMark(int logicalPx = 28, qreal dprOverride = 0.0) {
         return pix;
     }
 
+    const auto& pal = ThemeManager::instance().palette();
+
     const int physPx = std::max(1, static_cast<int>(std::lround(static_cast<qreal>(px) * dpr)));
     pix = QPixmap(physPx, physPx);
     pix.setDevicePixelRatio(dpr);
@@ -931,22 +933,22 @@ inline QPixmap renderBrandMark(int logicalPx = 28, qreal dprOverride = 0.0) {
     const double s = static_cast<double>(px) / 32.0;
     p.scale(s, s);
 
-    // 1. Machined squircle body (Deep Obsidian)
+    // 1. Machined squircle body (O3 Slate -> Black-90)
     const QRectF base(1.5, 1.5, 29.0, 29.0);
     QLinearGradient bgGrad(base.topLeft(), base.bottomLeft());
-    bgGrad.setColorAt(0.0, QColor("#1C2027"));
-    bgGrad.setColorAt(1.0, QColor("#101318"));
-    p.setPen(QPen(QColor("#0B0D12"), 0.85));
+    bgGrad.setColorAt(0.0, pal.brand_bg_top);
+    bgGrad.setColorAt(1.0, pal.brand_bg_bottom);
+    p.setPen(QPen(pal.brand_border, 0.85));
     p.setBrush(bgGrad);
     p.drawRoundedRect(base, 7.6, 7.6);
 
     // Subtle top machined chamfer catch
-    p.setPen(QPen(QColor(255, 255, 255, 34), 0.75, Qt::SolidLine, Qt::RoundCap));
+    p.setPen(QPen(pal.brand_chamfer, 0.75, Qt::SolidLine, Qt::RoundCap));
     p.drawLine(QPointF(8.4, 2.35), QPointF(23.6, 2.35));
 
     // 2. Unified architectural monochrome 'A' monogram (two crisp symmetric pillars)
-    const QColor glyphInk = QColor("#F8F9FB");
-    const QColor cobaltFulcrum = QColor("#2E60DA");
+    const QColor glyphInk = pal.brand_glyph;
+    const QColor brandFulcrum = pal.brand_accent;
 
     QPainterPath archA;
     // Outer silhouette of precision geometric 'A'
@@ -962,8 +964,8 @@ inline QPixmap renderBrandMark(int logicalPx = 28, qreal dprOverride = 0.0) {
     p.setBrush(glyphInk);
     p.drawPath(archA);
 
-    // 3. Single surgical Cobalt-Iris geometric fulcrum node centered inside the aperture
-    p.setBrush(cobaltFulcrum);
+    // 3. Single Origami Teal geometric fulcrum node centered inside the aperture
+    p.setBrush(brandFulcrum);
     p.drawEllipse(QPointF(16.0, 19.7), 2.35, 2.35);
 
     p.end();

@@ -188,7 +188,7 @@ void AurryCraftStyle::drawPrimitive(PrimitiveElement element, const QStyleOption
                 painter->setPen(Qt::NoPen);
                 painter->drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 4.0, 4.0);
 
-                const QColor markCol = enabled ? o3::toColor(o3::kWhite) : pal.bg_surface;
+                const QColor markCol = enabled ? pal.indicator_mark : pal.bg_surface;
                 painter->setPen(QPen(markCol, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
                 painter->setBrush(Qt::NoBrush);
                 if (partial) {
@@ -235,7 +235,7 @@ void AurryCraftStyle::drawPrimitive(PrimitiveElement element, const QStyleOption
 
                 // Crisp centered HiDPI inner dot (eliminates blurry QSS border-blob artifacts)
                 painter->setPen(Qt::NoPen);
-                painter->setBrush(enabled ? o3::toColor(o3::kWhite) : pal.bg_surface);
+                painter->setBrush(enabled ? pal.indicator_mark : pal.bg_surface);
                 const qreal dotR = std::max(2.2, side * 0.19);
                 painter->drawEllipse(r.center(), dotR, dotR);
             } else {
@@ -608,29 +608,60 @@ const ThemePalette& ThemeManager::palette() const noexcept {
         },
         .data_bar_neutral = o3::toColor(o3::kBlack20),
         .sql_function = o3::toColor(o3::kVelvet),
+        .danger_hover = o3::toColor(o3::kClaret100),
+        .danger_primary_bg = o3::toColor(o3::kClaret),
+        .danger_primary_hover = o3::toColor(o3::kClaret40),
+        .danger_primary_border = o3::toColor(o3::kClaret40),
+        .danger_primary_fg = o3::toColor(o3::kWhite),
+        .scrollbar_thumb = o3::toColor(o3::kScrollHandle),
+        .scrollbar_thumb_hover = o3::toColor(o3::kScrollHandleHover),
+        .indicator_mark = o3::toColor(o3::kWhite),
+        .toggle_thumb = o3::toColor(o3::kWhite),
+        .brand_bg_top = o3::toColor(o3::kSlate),
+        .brand_bg_bottom = o3::toColor(o3::kBlack90),
+        .brand_border = o3::toColor(o3::kBlack90),
+        .brand_chamfer = o3::toColor(o3::kBrandChamfer),
+        .brand_glyph = o3::toColor(o3::kWhite),
+        .brand_accent = o3::toColor(o3::kTeal),
+        .profile_bar_steps = {
+            o3::toColor(o3::kBlack70),
+            o3::toColor(o3::kBlack60),
+            o3::toColor(o3::kBlack30),
+            o3::toColor(o3::kBlack20),
+        },
+        .search_match_active = o3::toColor(o3::kSearchMatchActive),
+        .search_match_inactive = o3::toColor(o3::kSearchMatchInactive),
+        .frozen_shadow_start = o3::toColor(o3::kFrozenShadowStart),
+        .frozen_shadow_end = o3::toColor(o3::kTransparent),
+        .scrim_overlay = o3::toColor(o3::kScrimOverlay),
+        .chamfer_highlight = o3::toColor(o3::kSpecularTop),
+        .segment_hover_wash = o3::toColor(o3::kSegmentHoverWash),
+        .split_button_divider = o3::toColor(o3::kSplitButtonDivider),
     };
     return kO3Palette;
+}
+
+QString ThemeManager::formatQssColor(const QColor& color) {
+    if (color.alpha() >= 255) {
+        return color.name(QColor::HexRgb);
+    }
+    return QStringLiteral("rgba(%1, %2, %3, %4)")
+        .arg(color.red())
+        .arg(color.green())
+        .arg(color.blue())
+        .arg(QString::number(color.alphaF(), 'f', 2));
 }
 
 QString ThemeManager::buildStylesheet() const {
     const auto& p = palette();
 
-    const auto formatCssRgba = [](QRgb rgba) -> QString {
-        const double alpha = static_cast<double>(qAlpha(rgba)) / 255.0;
-        return QStringLiteral("rgba(%1, %2, %3, %4)")
-            .arg(qRed(rgba))
-            .arg(qGreen(rgba))
-            .arg(qBlue(rgba))
-            .arg(QString::number(alpha, 'f', 2));
-    };
-
-    const QString dangerHover = o3::toColor(o3::kClaret100).name();
-    const QString dangerPrimaryBg = p.semantic_removed.name();
-    const QString dangerPrimaryHover = o3::toColor(o3::kClaret40).name();
-    const QString dangerPrimaryBorder = o3::toColor(o3::kClaret40).name();
-    const QString dangerPrimaryFg = o3::toColor(o3::kWhite).name();
-    const QString scrollHandle = formatCssRgba(o3::kScrollHandle);
-    const QString scrollHandleHover = formatCssRgba(o3::kScrollHandleHover);
+    const QString dangerHover = p.danger_hover.name();
+    const QString dangerPrimaryBg = p.danger_primary_bg.name();
+    const QString dangerPrimaryHover = p.danger_primary_hover.name();
+    const QString dangerPrimaryBorder = p.danger_primary_border.name();
+    const QString dangerPrimaryFg = p.danger_primary_fg.name();
+    const QString scrollHandle = formatQssColor(p.scrollbar_thumb);
+    const QString scrollHandleHover = formatQssColor(p.scrollbar_thumb_hover);
 
     QString qss;
     qss.reserve(12288);

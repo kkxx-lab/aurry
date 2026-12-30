@@ -363,6 +363,76 @@ void testHiDpiAndMotionAndIconCache() {
     AURRY_EXPECT_TRUE(o3::contrastRatio(pal.primary_fg.rgb(), pal.primary_bg.rgb()) >= 4.5);
     AURRY_EXPECT_TRUE(o3::contrastRatio(pal.text_muted.rgb(), o3::kWheat) >= 4.5);
 
+    // New centralized O3 semantic, brand, stepped ramp, and structural tokens
+    AURRY_EXPECT_EQ(pal.danger_hover.name().toUpper().toStdString(), std::string("#FCE8EE"));
+    AURRY_EXPECT_EQ(pal.danger_primary_bg.name().toUpper().toStdString(), std::string("#990F3D"));
+    AURRY_EXPECT_EQ(pal.danger_primary_hover.name().toUpper().toStdString(), std::string("#7A0C31"));
+    AURRY_EXPECT_EQ(pal.danger_primary_border.name().toUpper().toStdString(), std::string("#7A0C31"));
+    AURRY_EXPECT_EQ(pal.danger_primary_fg.name().toUpper().toStdString(), std::string("#FFFFFF"));
+    AURRY_EXPECT_EQ(pal.scrollbar_thumb.rgba(), o3::kScrollHandle);
+    AURRY_EXPECT_EQ(pal.scrollbar_thumb_hover.rgba(), o3::kScrollHandleHover);
+    AURRY_EXPECT_EQ(pal.indicator_mark.name().toUpper().toStdString(), std::string("#FFFFFF"));
+    AURRY_EXPECT_EQ(pal.toggle_thumb.name().toUpper().toStdString(), std::string("#FFFFFF"));
+
+    AURRY_EXPECT_EQ(pal.brand_bg_top.name().toUpper().toStdString(), std::string("#262A33"));
+    AURRY_EXPECT_EQ(pal.brand_bg_bottom.name().toUpper().toStdString(), std::string("#1A1817"));
+    AURRY_EXPECT_EQ(pal.brand_border.name().toUpper().toStdString(), std::string("#1A1817"));
+    AURRY_EXPECT_EQ(pal.brand_chamfer.rgba(), o3::kBrandChamfer);
+    AURRY_EXPECT_EQ(pal.brand_glyph.name().toUpper().toStdString(), std::string("#FFFFFF"));
+    AURRY_EXPECT_EQ(pal.brand_accent.name().toUpper().toStdString(), std::string("#0D7680"));
+
+    AURRY_EXPECT_EQ(pal.profile_bar_steps[0].rgba(), o3::kBlack70);
+    AURRY_EXPECT_EQ(pal.profile_bar_steps[1].rgba(), o3::kBlack60);
+    AURRY_EXPECT_EQ(pal.profile_bar_steps[2].rgba(), o3::kBlack30);
+    AURRY_EXPECT_EQ(pal.profile_bar_steps[3].rgba(), o3::kBlack20);
+
+    AURRY_EXPECT_EQ(pal.search_match_active.rgba(), o3::kSearchMatchActive);
+    AURRY_EXPECT_EQ(pal.search_match_inactive.rgba(), o3::kSearchMatchInactive);
+    AURRY_EXPECT_EQ(pal.frozen_shadow_start.rgba(), o3::kFrozenShadowStart);
+    AURRY_EXPECT_EQ(pal.frozen_shadow_end.rgba(), o3::kTransparent);
+    AURRY_EXPECT_EQ(pal.scrim_overlay.rgba(), o3::kScrimOverlay);
+    AURRY_EXPECT_EQ(pal.chamfer_highlight.rgba(), o3::kSpecularTop);
+    AURRY_EXPECT_EQ(pal.segment_hover_wash.rgba(), o3::kSegmentHoverWash);
+    AURRY_EXPECT_EQ(pal.split_button_divider.rgba(), o3::kSplitButtonDivider);
+
+    // WCAG AA contrast verification (>= 4.5:1) for all new foreground/background token pairs
+    AURRY_EXPECT_TRUE(o3::contrastRatio(pal.danger_primary_fg.rgb(), pal.danger_primary_bg.rgb()) >= 4.5);
+    AURRY_EXPECT_TRUE(o3::contrastRatio(pal.danger_primary_fg.rgb(), pal.danger_primary_hover.rgb()) >= 4.5);
+    AURRY_EXPECT_TRUE(o3::contrastRatio(pal.danger_primary_fg.rgb(), pal.danger_primary_border.rgb()) >= 4.5);
+    AURRY_EXPECT_TRUE(o3::contrastRatio(pal.semantic_removed.rgb(), pal.danger_hover.rgb()) >= 4.5);
+    AURRY_EXPECT_TRUE(o3::contrastRatio(pal.indicator_mark.rgb(), pal.accent.rgb()) >= 4.5);
+    AURRY_EXPECT_TRUE(o3::contrastRatio(pal.indicator_mark.rgb(), pal.accent_hover.rgb()) >= 4.5);
+    AURRY_EXPECT_TRUE(o3::contrastRatio(pal.brand_glyph.rgb(), pal.brand_bg_top.rgb()) >= 4.5);
+    AURRY_EXPECT_TRUE(o3::contrastRatio(pal.brand_glyph.rgb(), pal.brand_bg_bottom.rgb()) >= 4.5);
+    AURRY_EXPECT_TRUE(o3::contrastRatio(pal.text_muted.rgb(), pal.bg_popover.rgb()) >= 4.5);
+
+    // Text legibility over alpha-composited search match highlights on both White and Paper
+    for (const QRgb base : {o3::kWhite, o3::kPaper}) {
+        const QRgb activeComposite = o3::blendOver(pal.search_match_active.rgba(), base);
+        const QRgb inactiveComposite = o3::blendOver(pal.search_match_inactive.rgba(), base);
+        AURRY_EXPECT_TRUE(o3::contrastRatio(pal.text_primary.rgb(), activeComposite) >= 4.5);
+        AURRY_EXPECT_TRUE(o3::contrastRatio(pal.text_primary.rgb(), inactiveComposite) >= 4.5);
+    }
+
+    // Centralized QSS color formatter (opaque hex vs translucent rgba)
+    AURRY_EXPECT_EQ(ThemeManager::formatQssColor(pal.accent).toUpper().toStdString(),
+                    std::string("#0D7680"));
+    AURRY_EXPECT_EQ(ThemeManager::formatQssColor(pal.split_button_divider).toStdString(),
+                    std::string("rgba(255, 255, 255, 0.19)"));
+    AURRY_EXPECT_EQ(ThemeManager::formatQssColor(pal.scrollbar_thumb).toStdString(),
+                    std::string("rgba(51, 48, 46, 0.16)"));
+
+    // Custom controls rendering sanity check with discrete O3 tokens
+    AurryToggleSwitch toggle(QStringLiteral("Discrete O3"));
+    toggle.resize(160, 28);
+    toggle.setChecked(false, false);
+    AURRY_EXPECT_FALSE(toggle.grab().isNull());
+    toggle.setChecked(true, false);
+    AURRY_EXPECT_FALSE(toggle.grab().isNull());
+
+    AurryDimScrim scrim;
+    AURRY_EXPECT_EQ(scrim.scrimColor().rgba(), pal.scrim_overlay.rgba());
+
     // Stylesheet must contain zero legacy v5 hex values
     const QString qss = tm.buildStylesheet().toUpper();
     AURRY_EXPECT_FALSE(qss.contains(QStringLiteral("#F4F5F7")));

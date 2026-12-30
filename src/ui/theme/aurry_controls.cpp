@@ -48,15 +48,6 @@ namespace aurry::ui {
 
 namespace {
 
-QColor blendColor(const QColor& a, const QColor& b, qreal t) {
-    t = std::clamp(t, 0.0, 1.0);
-    return QColor::fromRgbF(
-        a.redF() + (b.redF() - a.redF()) * t,
-        a.greenF() + (b.greenF() - a.greenF()) * t,
-        a.blueF() + (b.blueF() - a.blueF()) * t,
-        a.alphaF() + (b.alphaF() - a.alphaF()) * t);
-}
-
 void repolishWidget(QWidget* w) {
     if (!w) return;
     if (auto* s = w->style()) {
@@ -110,10 +101,10 @@ void paintFloatingSheet(QPainter& p, const QRectF& cardRect, qreal radius,
         p.setBrush(Qt::NoBrush);
         p.drawRoundedRect(snappedRim, radius, radius);
 
-        // Whisper-subtle top chamfer catch (dark mode rgba(255,255,255,0.07))
+        // Whisper-subtle top chamfer catch
         if (cardRect.width() > 4.0) {
             const qreal insetX = std::min(radius, cardRect.width() * 0.35);
-            const QColor chamfer = pal.specular_top;
+            const QColor chamfer = pal.chamfer_highlight;
             if (chamfer.alpha() > 0) {
                 const qreal cy = snapHairlineCoord(cardRect.top() + 1.0, dpr);
                 p.setPen(QPen(chamfer, 1.0, Qt::SolidLine, Qt::RoundCap));
@@ -1422,9 +1413,8 @@ void AurrySegmentedControl::paintEvent(QPaintEvent*) {
     // 3. Honest tonal hover wash on inactive segment
     if (hoveredIndex_ >= 0 && hoveredIndex_ < n && hoveredIndex_ != currentIndex_) {
         const QRectF hr = segmentRect(hoveredIndex_).adjusted(1.0, 1.0, -1.0, -1.0);
-        QColor hCol = QColor(24, 23, 21, 9);
         p.setPen(Qt::NoPen);
-        p.setBrush(hCol);
+        p.setBrush(pal.segment_hover_wash);
         p.drawRoundedRect(hr, compact_ ? 5.0 : 6.0, compact_ ? 5.0 : 6.0);
     }
 
@@ -2075,9 +2065,10 @@ void AurryToggleSwitch::paintEvent(QPaintEvent*) {
                    Qt::AlignLeft | Qt::AlignVCenter, label_);
     }
 
-    // Milled neutral recessed track -> Crisp Cobalt-Iris active state
-    const QColor trackCol = blendColor(pal.bg_recessed, pal.accent, thumbProgress_);
-    const QColor rimCol = blendColor(pal.border_control, pal.accent, thumbProgress_);
+    // Discrete O3 track tokens (zero runtime RGB interpolation)
+    const bool isActive = (thumbProgress_ >= 0.5);
+    const QColor trackCol = isActive ? pal.accent : pal.bg_recessed;
+    const QColor rimCol = isActive ? pal.accent : pal.border_control;
     p.setPen(QPen(rimCol, 0.9));
     p.setBrush(trackCol);
     p.drawRoundedRect(trackRect, swH * 0.5, swH * 0.5);
@@ -2095,7 +2086,7 @@ void AurryToggleSwitch::paintEvent(QPaintEvent*) {
     p.setBrush(sh);
     p.drawEllipse(QPointF(cx, cy + 0.75), d * 0.5, d * 0.5);
 
-    p.setBrush(QColor("#FFFFFF"));
+    p.setBrush(pal.toggle_thumb);
     p.drawEllipse(QPointF(cx, cy), d * 0.5, d * 0.5);
 }
 
@@ -2197,7 +2188,7 @@ void AurryRadioCard::paintEvent(QPaintEvent*) {
         p.setPen(Qt::NoPen);
         p.setBrush(pal.accent);
         p.drawEllipse(radioCenter, 7.2, 7.2);
-        p.setBrush(QColor("#FFFFFF"));
+        p.setBrush(pal.indicator_mark);
         p.drawEllipse(radioCenter, 2.75, 2.75);
     } else {
         p.setPen(QPen(hovered_ ? pal.border_strong : pal.border_control, 1.25));
@@ -3500,8 +3491,7 @@ AurryDimScrim::AurryDimScrim(QWidget* parent) : QWidget(parent) {
 }
 
 QColor AurryDimScrim::scrimColor() const {
-    // Strictly cool-neutral ink veil: Light rgba(15,18,22,0.22)
-    return QColor(15, 18, 22, 56);
+    return ThemeManager::instance().palette().scrim_overlay;
 }
 
 void AurryDimScrim::paintEvent(QPaintEvent*) {

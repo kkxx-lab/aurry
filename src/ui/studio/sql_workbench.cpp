@@ -3432,7 +3432,7 @@ void SqlWorkbench::applyTheme() {
     }
 
     // Direction 2A 玄墨单色分裂主运行胶囊（ZERO 蓝色块、ZERO 霓虹投影）
-    const QColor splitSep = QColor(255, 255, 255, 48);
+    const QString splitSepCss = ThemeManager::formatQssColor(p.split_button_divider);
     runCurBtn_->setStyleSheet(
         QStringLiteral("QPushButton#sqlRunMainBtn {"
                        "  background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 %1, stop:1 %2);"
@@ -3451,20 +3451,16 @@ void SqlWorkbench::applyTheme() {
         QStringLiteral("QPushButton#sqlRunDropBtn {"
                        "  background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 %1, stop:1 %2);"
                        "  color:%3; border:1px solid %4;"
-                       "  border-left:1px solid rgba(%5,%6,%7,%8);"
+                       "  border-left:1px solid %5;"
                        "  border-top-left-radius:0px; border-bottom-left-radius:0px;"
                        "  border-top-right-radius:6px; border-bottom-right-radius:6px;"
                        "  padding:0px; min-height:28px; }"
-                       "QPushButton#sqlRunDropBtn:hover { background-color:%9; }"
+                       "QPushButton#sqlRunDropBtn:hover { background-color:%6; }"
                        "QPushButton#sqlRunDropBtn:pressed { background-color:%2; }"
-                       "QPushButton#sqlRunDropBtn:disabled { background-color:%10; border-color:%11; }")
+                       "QPushButton#sqlRunDropBtn:disabled { background-color:%7; border-color:%8; }")
             .arg(p.primary_top.name(), p.primary_bottom.name(), p.primary_fg.name(),
-                 p.primary_border.name())
-            .arg(splitSep.red())
-            .arg(splitSep.green())
-            .arg(splitSep.blue())
-            .arg(splitSep.alpha())
-            .arg(p.primary_hover.name(), p.bg_recessed.name(), p.border_hairline.name()));
+                 p.primary_border.name(), splitSepCss, p.primary_hover.name(),
+                 p.bg_recessed.name(), p.border_hairline.name()));
 
     bottomTabStrip_->setStyleSheet(QStringLiteral("QWidget#sqlBottomTabStrip { border:none; }"));
     bottomTabStrip_->update();

@@ -312,10 +312,11 @@ public:
 
 protected:
     void paintEvent(QPaintEvent*) override {
+        const auto& pal = ThemeManager::instance().palette();
         QPainter p(this);
         QLinearGradient grad(0.0, 0.0, static_cast<qreal>(width()), 0.0);
-        grad.setColorAt(0.0, QColor(0, 0, 0, 24));
-        grad.setColorAt(1.0, QColor(0, 0, 0, 0));
+        grad.setColorAt(0.0, pal.frozen_shadow_start);
+        grad.setColorAt(1.0, pal.frozen_shadow_end);
         p.fillRect(rect(), grad);
     }
 };
