@@ -100,6 +100,7 @@ private:
     QPushButton* chartBtn_ = nullptr;
     QPushButton* sqlBtn_ = nullptr;
     QPushButton* exportBtn_ = nullptr;
+    QPushButton* inspectorBtn_ = nullptr;
 };
 
 // 统一 304px 三标签右侧检查器（步骤 [N] | SQL | 画像），顶部紧凑时间线 + 底部实时步骤详情与 CTE 预览

@@ -784,10 +784,19 @@ PipelineRibbon::PipelineRibbon(QWidget* parent) : QWidget(parent) {
     exportBtn_->setCursor(Qt::PointingHandCursor);
     exportBtn_->setToolTip(QStringLiteral("导出结果集或 SQL 脚本 (⌘E)"));
 
+    inspectorBtn_ = new QPushButton(QStringLiteral("检查器"), this);
+    inspectorBtn_->setProperty("ribbonAction", true);
+    inspectorBtn_->setCheckable(true);
+    inspectorBtn_->setFixedHeight(26);
+    inspectorBtn_->setIconSize(QSize(13, 13));
+    inspectorBtn_->setCursor(Qt::PointingHandCursor);
+    inspectorBtn_->setToolTip(QStringLiteral("展开 / 收起右侧检查器 (⌘\\)"));
+
     mainLay->addWidget(drillMenuBtn_);
     mainLay->addWidget(chartBtn_);
     mainLay->addWidget(sqlBtn_);
     mainLay->addWidget(exportBtn_);
+    mainLay->addWidget(inspectorBtn_);
 
     connect(chartBtn_, &QPushButton::toggled, this, [this](bool on) {
         const auto& p = ThemeManager::instance().palette();
@@ -796,6 +805,7 @@ PipelineRibbon::PipelineRibbon(QWidget* parent) : QWidget(parent) {
     });
     connect(sqlBtn_, &QPushButton::clicked, this, &PipelineRibbon::inspectSqlRequested);
     connect(exportBtn_, &QPushButton::clicked, this, &PipelineRibbon::exportRequested);
+    connect(inspectorBtn_, &QPushButton::clicked, this, &PipelineRibbon::toggleInspectorRequested);
 
     applyTheme();
 }
@@ -822,9 +832,12 @@ void PipelineRibbon::setChartChecked(bool checked) {
 }
 
 void PipelineRibbon::setInspectorChecked(bool checked) {
-    // Cut #2 (scope_audit_v4): TopBar inspectorToggleBtn is the single inspector toggle;
-    // retain method as API-compatible no-op.
-    (void)checked;
+    if (!inspectorBtn_) return;
+    QSignalBlocker blk(inspectorBtn_);
+    inspectorBtn_->setChecked(checked);
+    const auto& p = ThemeManager::instance().palette();
+    inspectorBtn_->setIcon(
+        renderIcon(IconId::SidebarRight, checked ? p.accent : p.text_secondary, 13, 1.6));
 }
 
 void PipelineRibbon::setSqlChecked(bool checked) {
@@ -950,6 +963,7 @@ void PipelineRibbon::updateResponsiveLayout() {
     applyActionBtn(chartBtn_, QStringLiteral("图表"));
     applyActionBtn(sqlBtn_, QStringLiteral("SQL"));
     applyActionBtn(exportBtn_, QStringLiteral("导出"));
+    applyActionBtn(inspectorBtn_, QStringLiteral("检查器"));
 }
 
 void PipelineRibbon::rebuildChips() {
@@ -984,7 +998,7 @@ void PipelineRibbon::rebuildChips() {
 
     // 像素预算自适应折叠（彻底根治 06/07 抽屉或检查器打开时芯片压碎成 "• 1 筛…"！）
     const int effectiveRibbonW = (width() > 80) ? width() : 1080;
-    const int rightReserveW = compactActions_ ? 148 : 292;
+    const int rightReserveW = compactActions_ ? 182 : 368;
     const int chipsAvailW = std::max(220, effectiveRibbonW - rightReserveW - 24);
     const bool iconOnlyAdd = (effectiveRibbonW < 760);
     const int addChipW = iconOnlyAdd ? 28 : 66;
@@ -1272,6 +1286,11 @@ void PipelineRibbon::applyTheme() {
                                     sqlBtn_->isChecked() ? p.accent : p.text_secondary, 13, 1.6));
     }
     exportBtn_->setIcon(renderIcon(IconId::Export, p.text_secondary, 13, 1.6));
+    if (inspectorBtn_) {
+        inspectorBtn_->setIcon(
+            renderIcon(IconId::SidebarRight,
+                       inspectorBtn_->isChecked() ? p.accent : p.text_secondary, 13, 1.6));
+    }
     refreshStepMenuIcons(addStepMenu_);
     rebuildDrillMenu();
     rebuildChips();

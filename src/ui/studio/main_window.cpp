@@ -1004,9 +1004,8 @@ struct MainWindow::Impl {
     bool welcomeCatalogManualOpen = false;
     bool inspectorOpen = false;
 
-    // 1. 46px 无缝顶栏（D1 1C：最左上角 Logo 绝对主权 + 中置 W/2 锁 + 右区布局控件组）
+    // 1. 46px 无缝顶栏（最左上角 Logo 绝对主权 + 中置 W/2 锁 + 右区极致纯净 ⌘K 搜索胶囊）
     QWidget* topBar = nullptr;
-    QPushButton* catalogToggleBtn = nullptr;
     QLabel* brandIcon = nullptr;
     QLabel* brandTitle = nullptr;
     QLabel* brandSlash = nullptr;
@@ -1017,11 +1016,8 @@ struct MainWindow::Impl {
 
     QPushButton* cmdPaletteBtn = nullptr;
     QLabel* cmdSearchIcon = nullptr;
-    QPushButton* importBtn = nullptr;
-    QFrame* topRightSep = nullptr;
-    QPushButton* inspectorToggleBtn = nullptr;
 
-    // 2. 232px 无缝左目录（无硬底横线 + 悬停微收起键 + 中性抬升胶囊）
+    // 2. 232px 无缝左目录（无硬底横线 + 导入/刷新/悬停微收起键 + 中性抬升胶囊）
     AurryHairlineSplitter* bodySplitter = nullptr;
     QWidget* catalogPanel = nullptr;
     CatalogHeaderBar* catalogHeaderBar = nullptr;
@@ -1029,8 +1025,10 @@ struct MainWindow::Impl {
     QLineEdit* catalogFilterEdit = nullptr;
     QTreeWidget* catalogTree = nullptr;
     CatalogItemDelegate* catalogDelegate = nullptr;
+    QPushButton* importCatBtn = nullptr;
     QPushButton* refreshCatBtn = nullptr;
     QPushButton* collapseCatBtn = nullptr;
+    QPushButton* statusCatalogToggleBtn = nullptr;
 
     // 3. 中央主视图栈 (0=数据分析, 1=SQL 工作台, 2=表对比) — 全 4 模式（含欢迎页）10px 浮动 Folio
     QStackedWidget* mainStack = nullptr;
@@ -1431,13 +1429,6 @@ struct MainWindow::Impl {
     void syncInspectorRibbonState() {
         const bool open = inspectorOpen && !drawerOpen && !longTextOpen && rightPaneStack &&
                           !rightPaneStack->isHidden() && rightPaneStack->currentIndex() == 0;
-        const auto& p = ThemeManager::instance().palette();
-        if (inspectorToggleBtn) {
-            inspectorToggleBtn->setChecked(open);
-            const bool en = inspectorToggleBtn->isEnabled();
-            inspectorToggleBtn->setIcon(
-                renderIcon(IconId::SidebarRight, en ? p.text_secondary : p.text_faint, 15, 1.55));
-        }
         if (pipelineRibbon) {
             pipelineRibbon->setInspectorChecked(open);
             pipelineRibbon->setSqlChecked(open && pipelinePanel &&
@@ -1575,7 +1566,7 @@ struct MainWindow::Impl {
             if (wasCatalogOpenBeforeDrawer && catalogPanel) {
                 catalogPrefPerMode[0] = true;
                 catalogPanel->setVisible(true);
-                catalogToggleBtn->setChecked(true);
+                if (statusCatalogToggleBtn) statusCatalogToggleBtn->setChecked(true);
                 syncFolioLeftMargins();
                 if (bodySplitter) {
                     const int totalW = std::max(1000, bodySplitter->width());
@@ -1924,7 +1915,7 @@ struct MainWindow::Impl {
                 if (q->width() <= kDrawerAutoTuckCatalogThreshold && wasCatalogOpenBeforeDrawer) {
                     catalogAutoTuckedForDrawer = true;
                     catalogPanel->setVisible(false);
-                    catalogToggleBtn->setChecked(false);
+                    if (statusCatalogToggleBtn) statusCatalogToggleBtn->setChecked(false);
                     syncFolioLeftMargins();
                 }
             }
@@ -1973,13 +1964,6 @@ struct MainWindow::Impl {
         const int mode = mainStack ? mainStack->currentIndex() : 0;
         const bool onWelcome = isOnWelcomeView();
 
-        // D1 1C：彻底消灭 Welcome/SQL/Diff 灰置僵尸按钮！仅在活跃分析工作表态显形（retainSizeWhenHidden 保 0px 零跳动）
-        if (inspectorToggleBtn) {
-            const bool canInspect = (mode == 0 && !onWelcome);
-            inspectorToggleBtn->setVisible(canInspect);
-            inspectorToggleBtn->setEnabled(canInspect);
-            inspectorToggleBtn->setToolTip(QStringLiteral("展开 / 收起右侧检查器 (⌘\\)"));
-        }
         if (catalogDelegate) {
             catalogDelegate->setAnalysisModeActive(mode == 0);
         }
@@ -2001,7 +1985,7 @@ struct MainWindow::Impl {
             wantVisible = welcomeCatalogManualOpen;
         }
         catalogPanel->setVisible(wantVisible);
-        catalogToggleBtn->setChecked(wantVisible);
+        if (statusCatalogToggleBtn) statusCatalogToggleBtn->setChecked(wantVisible);
         syncFolioLeftMargins();
         if (wantVisible && bodySplitter) {
             const int totalW = std::max(1000, bodySplitter->width());
@@ -2162,7 +2146,6 @@ struct MainWindow::Impl {
         q->setStyleSheet(studio::buildStudioChromeQss());
 
         // 46px 无缝顶栏图标与升级版单色几何 BrandMark
-        catalogToggleBtn->setIcon(renderIcon(IconId::SidebarLeft, p.text_secondary, 15, 1.55));
         brandIcon->setPixmap(renderBrandMark(24));
         brandTitle->setFont(tm.uiFont(14, QFont::DemiBold));
         brandTitle->setStyleSheet(
@@ -2172,19 +2155,22 @@ struct MainWindow::Impl {
             QStringLiteral("color:%1; font-size:13px; background:transparent;")
                 .arg(p.text_faint.name()));
         if (workspacePillBtn) workspacePillBtn->update();
-        if (topRightSep) {
-            topRightSep->setStyleSheet(QStringLiteral("background:%1;").arg(p.border_hairline.name()));
-        }
 
         if (cmdSearchIcon) {
             cmdSearchIcon->setPixmap(renderIconPixmap(IconId::Search, p.text_muted, 13, 1.6));
         }
-        importBtn->setIcon(renderIcon(IconId::Plus, p.primary_fg, 12, 1.85));
 
-        // 左侧目录刷新与悬停收起图标
+        // 左侧目录导入、刷新与悬停收起图标，以及底栏目录切换图标
+        if (importCatBtn) {
+            importCatBtn->setIcon(renderIcon(IconId::Plus, p.text_secondary, 13, 1.65));
+        }
         refreshCatBtn->setIcon(renderIcon(IconId::Refresh, p.text_secondary, 13, 1.55));
         if (collapseCatBtn) {
             collapseCatBtn->setIcon(renderIcon(IconId::SidebarLeft, p.text_muted, 13, 1.55));
+        }
+        if (statusCatalogToggleBtn) {
+            statusCatalogToggleBtn->setIcon(
+                renderIcon(IconId::SidebarLeft, p.text_secondary, 13, 1.55));
         }
         if (catalogHeaderBar) catalogHeaderBar->update();
 
@@ -3384,9 +3370,11 @@ MainWindow::MainWindow(IQueryEngine* engine,
     auto* actSaveAs = d_->workspaceMenu->addAction(QStringLiteral("另存为…\t⌘⇧S"));
     d_->workspaceMenu->addSeparator();
     auto* actOpen = d_->workspaceMenu->addAction(QStringLiteral("打开工程…\t⌘O"));
+    auto* actImport = d_->workspaceMenu->addAction(QStringLiteral("导入数据…\t⌘I"));
     connect(actSave, &QAction::triggered, this, [this]() { saveWorkspace(); });
     connect(actSaveAs, &QAction::triggered, this, [this]() { saveWorkspaceAs(); });
     connect(actOpen, &QAction::triggered, this, [this]() { d_->showOpenWorkspaceFileDialog(); });
+    connect(actImport, &QAction::triggered, this, [this]() { openImportWizard(); });
     d_->workspacePillBtn->setMenu(d_->workspaceMenu);
 
     leftLay->addWidget(d_->brandIcon, 0, Qt::AlignVCenter);
@@ -3408,7 +3396,7 @@ MainWindow::MainWindow(IQueryEngine* engine,
     });
     d_->viewModeSeg->setCurrentIndex(0, false);
 
-    // 右区 (Ignored, stretch=1)：[stretch] [⌘K] [+ 导入(玄墨/陶瓷)] | [☾/☀] [◧ ⌘B] ([◨ ⌘\] 仅分析态显形，零僵尸灰图标且 0px 零跳动！)
+    // 右区 (Ignored, stretch=1)：极致纯净，最右上角仅保留 [⌘K] 搜索胶囊，0px 零跳动
     auto* topRightZone = new QWidget(d_->topBar);
     topRightZone->setObjectName(QStringLiteral("topBarRightZone"));
     topRightZone->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
@@ -3442,47 +3430,8 @@ MainWindow::MainWindow(IQueryEngine* engine,
     cmdLay->addWidget(cmdText, 1);
     cmdLay->addWidget(cmdKbd, 0, Qt::AlignVCenter);
 
-    d_->importBtn = new QPushButton(QStringLiteral("导入"), topRightZone);
-    d_->importBtn->setFixedHeight(28);
-    d_->importBtn->setFont(tm.uiFont(13, QFont::DemiBold));
-    d_->importBtn->setIconSize(QSize(12, 12));
-    studio::applyButtonVariant(d_->importBtn, "primary");
-    d_->importBtn->setToolTip(QStringLiteral("导入本地数据文件或文件夹 (⌘I)"));
-
-    d_->topRightSep = new QFrame(topRightZone);
-    d_->topRightSep->setFixedSize(1, 14);
-
-    d_->catalogToggleBtn = new QPushButton(topRightZone);
-    d_->catalogToggleBtn->setObjectName(QStringLiteral("iconOnlyBtn"));
-    d_->catalogToggleBtn->setCheckable(true);
-    d_->catalogToggleBtn->setChecked(false); // Welcome 自动隐藏目录
-    d_->catalogToggleBtn->setFixedSize(28, 28);
-    d_->catalogToggleBtn->setIconSize(QSize(15, 15));
-    d_->catalogToggleBtn->setToolTip(QStringLiteral("展开 / 收起左侧数据目录 (⌘B)"));
-
-    d_->inspectorToggleBtn = new QPushButton(topRightZone);
-    d_->inspectorToggleBtn->setObjectName(QStringLiteral("iconOnlyBtn"));
-    d_->inspectorToggleBtn->setCheckable(true);
-    d_->inspectorToggleBtn->setChecked(false); // Focus Mode 默认折叠右侧检查器
-    d_->inspectorToggleBtn->setFixedSize(28, 28);
-    d_->inspectorToggleBtn->setIconSize(QSize(15, 15));
-    d_->inspectorToggleBtn->setToolTip(QStringLiteral("展开 / 收起右侧检查器 (⌘\\)"));
-    {
-        QSizePolicy sp = d_->inspectorToggleBtn->sizePolicy();
-        sp.setRetainSizeWhenHidden(true); // 隐藏时 0px 零跳动，同时彻底消灭灰置僵尸图标
-        d_->inspectorToggleBtn->setSizePolicy(sp);
-    }
-
     rightLay->addStretch(1);
     rightLay->addWidget(d_->cmdPaletteBtn, 0, Qt::AlignVCenter);
-    rightLay->addSpacing(8);
-    rightLay->addWidget(d_->importBtn, 0, Qt::AlignVCenter);
-    rightLay->addSpacing(8);
-    rightLay->addWidget(d_->topRightSep, 0, Qt::AlignVCenter);
-    rightLay->addSpacing(6);
-    rightLay->addWidget(d_->catalogToggleBtn, 0, Qt::AlignVCenter);
-    rightLay->addSpacing(2);
-    rightLay->addWidget(d_->inspectorToggleBtn, 0, Qt::AlignVCenter);
 
     topLay->addWidget(topLeftZone, 1);
     topLay->addWidget(d_->viewModeSeg, 0, Qt::AlignVCenter);
@@ -3513,6 +3462,13 @@ MainWindow::MainWindow(IQueryEngine* engine,
     catTitle->setFont(tm.captionFont(12, true));
     catTitle->setProperty("secondary", true);
 
+    d_->importCatBtn = new QPushButton(d_->catalogHeaderBar);
+    d_->importCatBtn->setObjectName(QStringLiteral("iconOnlyBtn"));
+    d_->importCatBtn->setFixedSize(24, 24);
+    d_->importCatBtn->setIconSize(QSize(13, 13));
+    d_->importCatBtn->setCursor(Qt::PointingHandCursor);
+    d_->importCatBtn->setToolTip(QStringLiteral("导入本地数据文件或文件夹 (⌘I)"));
+
     d_->refreshCatBtn = new QPushButton(d_->catalogHeaderBar);
     d_->refreshCatBtn->setObjectName(QStringLiteral("iconOnlyBtn"));
     d_->refreshCatBtn->setFixedSize(24, 24);
@@ -3528,6 +3484,7 @@ MainWindow::MainWindow(IQueryEngine* engine,
 
     catHdr->addWidget(catTitle);
     catHdr->addStretch(1);
+    catHdr->addWidget(d_->importCatBtn);
     catHdr->addWidget(d_->refreshCatBtn);
     catHdr->addWidget(d_->collapseCatBtn);
     catLay->addWidget(d_->catalogHeaderBar);
@@ -3836,6 +3793,15 @@ MainWindow::MainWindow(IQueryEngine* engine,
     stLay->setContentsMargins(12, 0, 12, 0);
     stLay->setSpacing(8);
 
+    d_->statusCatalogToggleBtn = new QPushButton(d_->statusBarWidget);
+    d_->statusCatalogToggleBtn->setObjectName(QStringLiteral("iconOnlyBtn"));
+    d_->statusCatalogToggleBtn->setCheckable(true);
+    d_->statusCatalogToggleBtn->setChecked(false); // Welcome 自动隐藏目录
+    d_->statusCatalogToggleBtn->setFixedSize(20, 20);
+    d_->statusCatalogToggleBtn->setIconSize(QSize(13, 13));
+    d_->statusCatalogToggleBtn->setCursor(Qt::PointingHandCursor);
+    d_->statusCatalogToggleBtn->setToolTip(QStringLiteral("展开 / 收起左侧数据目录 (⌘B)"));
+
     d_->statusLiveDot = new QLabel(d_->statusBarWidget);
     d_->statusLiveDot->setObjectName(QStringLiteral("statusLiveDot"));
     d_->statusLiveDot->setFixedSize(6, 6);
@@ -3878,6 +3844,7 @@ MainWindow::MainWindow(IQueryEngine* engine,
     d_->thousandSepSwitch->setChecked(true, false);
     d_->thousandSepSwitch->setVisible(false); // 欢迎专著页隐藏
 
+    stLay->addWidget(d_->statusCatalogToggleBtn);
     stLay->addWidget(d_->statusLiveDot, 0, Qt::AlignVCenter);
     stLay->addWidget(d_->statusMetricsLabel, 0, Qt::AlignVCenter);
     stLay->addWidget(d_->cancelQueryBtn, 0, Qt::AlignVCenter);
@@ -3916,16 +3883,12 @@ MainWindow::MainWindow(IQueryEngine* engine,
     // =========================================================================
     // 4. 全部信号与零延迟联动连接
     // =========================================================================
-    connect(d_->catalogToggleBtn, &QPushButton::clicked, this, [this](bool on) {
+    connect(d_->statusCatalogToggleBtn, &QPushButton::clicked, this, [this](bool on) {
         setCatalogVisible(on);
-    });
-    connect(d_->inspectorToggleBtn, &QPushButton::clicked, this, [this](bool on) {
-        setInspectorVisible(on);
     });
     connect(d_->viewModeSeg, &AurrySegmentedControl::currentIndexChanged, this,
             &MainWindow::switchViewMode);
     connect(d_->cmdPaletteBtn, &QPushButton::clicked, this, &MainWindow::openCommandPalette);
-    connect(d_->importBtn, &QPushButton::clicked, this, [this]() { openImportWizard(); });
     connect(d_->thousandSepSwitch, &AurryToggleSwitch::toggled, this,
             &MainWindow::setThousandSeparatorEnabled);
 
@@ -3939,6 +3902,7 @@ MainWindow::MainWindow(IQueryEngine* engine,
     });
     connect(d_->welcomeSqlBtn, &QPushButton::clicked, this, [this]() { switchViewMode(1); });
 
+    connect(d_->importCatBtn, &QPushButton::clicked, this, [this]() { openImportWizard(); });
     connect(d_->refreshCatBtn, &QPushButton::clicked, this, &MainWindow::refreshCatalog);
     connect(d_->collapseCatBtn, &QPushButton::clicked, this,
             [this]() { setCatalogVisible(false); });
@@ -4971,7 +4935,7 @@ void MainWindow::setCatalogVisible(bool visible) {
         d_->catalogAutoTuckedForDrawer = false;
     }
     d_->catalogPanel->setVisible(visible);
-    d_->catalogToggleBtn->setChecked(visible);
+    if (d_->statusCatalogToggleBtn) d_->statusCatalogToggleBtn->setChecked(visible);
     d_->syncFolioLeftMargins();
     if (visible && d_->bodySplitter) {
         const int totalW = std::max(1000, d_->bodySplitter->width());
@@ -4989,7 +4953,8 @@ void MainWindow::setInspectorVisible(bool visible) {
         if (!d_->stepDrawerHost || !d_->stepDrawerHost->isDirty()) {
             d_->closeDrawerImmediate();
         } else {
-            d_->guardDrawerTransition(d_->inspectorToggleBtn, [this]() {
+            d_->syncInspectorRibbonState();
+            d_->guardDrawerTransition(nullptr, [this]() {
                 setInspectorVisible(true);
             });
             return;
