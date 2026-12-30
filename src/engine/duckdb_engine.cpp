@@ -1146,20 +1146,9 @@ Result<int64_t> DuckDbEngine::count_rows(std::string_view sql) {
 }
 
 Result<std::vector<ColumnBriefProfile>> DuckDbEngine::profile_columns_brief(
-    std::string_view sql, int32_t max_columns) {
-    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
-    if (!db_) {
-        return Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区");
-    }
-    duckdb::Connection conn(*db_);
-    engine_internal::configure_session_connection(conn);
-    return engine_internal::profile_columns_brief_on_connection(conn, sql, max_columns);
-}
-
-Result<std::vector<ColumnBriefProfile>> DuckDbEngine::profile_columns_brief_subset(
     std::string_view sql,
-    const std::vector<int32_t>& column_indices,
-    int32_t max_columns) {
+    int32_t max_columns,
+    std::optional<int64_t> known_total_rows) {
     std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
     if (!db_) {
         return Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区");
@@ -1167,31 +1156,52 @@ Result<std::vector<ColumnBriefProfile>> DuckDbEngine::profile_columns_brief_subs
     duckdb::Connection conn(*db_);
     engine_internal::configure_session_connection(conn);
     return engine_internal::profile_columns_brief_on_connection(
-        conn, sql, max_columns, nullptr, column_indices);
+        conn, sql, max_columns, nullptr, {}, known_total_rows);
 }
 
-Result<ColumnFullProfile> DuckDbEngine::profile_column_full(
-    std::string_view sql, std::string_view column_name, int32_t top_n) {
+Result<std::vector<ColumnBriefProfile>> DuckDbEngine::profile_columns_brief_subset(
+    std::string_view sql,
+    const std::vector<int32_t>& column_indices,
+    int32_t max_columns,
+    std::optional<int64_t> known_total_rows) {
     std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
     if (!db_) {
         return Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区");
     }
     duckdb::Connection conn(*db_);
     engine_internal::configure_session_connection(conn);
-    return engine_internal::profile_column_full_on_connection(conn, sql, column_name, top_n);
+    return engine_internal::profile_columns_brief_on_connection(
+        conn, sql, max_columns, nullptr, column_indices, known_total_rows);
+}
+
+Result<ColumnFullProfile> DuckDbEngine::profile_column_full(
+    std::string_view sql,
+    std::string_view column_name,
+    int32_t top_n,
+    std::optional<int64_t> known_total_rows) {
+    std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
+    if (!db_) {
+        return Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区");
+    }
+    duckdb::Connection conn(*db_);
+    engine_internal::configure_session_connection(conn);
+    return engine_internal::profile_column_full_on_connection(
+        conn, sql, column_name, top_n, nullptr, known_total_rows);
 }
 
 Result<JoinPreflightReport> DuckDbEngine::analyze_join(
     std::string_view left_sql,
     std::string_view right_relation,
-    const std::vector<JoinKeyPair>& keys) {
+    const std::vector<JoinKeyPair>& keys,
+    JoinType join_type) {
     std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
     if (!db_) {
         return Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区");
     }
     duckdb::Connection conn(*db_);
     engine_internal::configure_session_connection(conn);
-    return engine_internal::analyze_join_on_connection(conn, left_sql, right_relation, keys);
+    return engine_internal::analyze_join_on_connection(
+        conn, left_sql, right_relation, keys, join_type);
 }
 
 Result<ExplainNode> DuckDbEngine::explain_analyze(std::string_view sql) {
@@ -1298,7 +1308,8 @@ QueryHandle DuckDbEngine::submit_profile_columns_brief_stream(
     std::vector<int32_t> priority_columns,
     int32_t max_columns,
     std::function<void(std::vector<ColumnBriefProfile>, bool is_final)> on_batch,
-    std::function<void(Error)> on_error) {
+    std::function<void(Error)> on_error,
+    std::optional<int64_t> known_total_rows) {
     std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
     if (!executor_) {
         if (on_error) on_error(Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区"));
@@ -1310,7 +1321,8 @@ QueryHandle DuckDbEngine::submit_profile_columns_brief_stream(
     auto err_cb = std::make_shared<std::function<void(Error)>>(std::move(on_error));
     return executor_->submit_custom(
         QueryLane::Profile, std::move(group_key), /*replace_same_group=*/true,
-        [sql = std::move(sql), priority = std::move(priority_columns), max_columns, batch_cb,
+        [sql = std::move(sql), priority = std::move(priority_columns), max_columns,
+         known_total_rows, batch_cb,
          err_cb](duckdb::Connection& conn, const std::shared_ptr<CancelSlot>& slot) {
             auto res = engine_internal::profile_columns_brief_stream_on_connection(
                 conn, sql, priority, max_columns, slot,
@@ -1318,7 +1330,8 @@ QueryHandle DuckDbEngine::submit_profile_columns_brief_stream(
                     if (batch_cb && *batch_cb) {
                         (*batch_cb)(std::move(batch), is_final);
                     }
-                });
+                },
+                known_total_rows);
             if (!res.has_value() && err_cb && *err_cb) {
                 (*err_cb)(res.error());
             }
@@ -1335,7 +1348,8 @@ QueryHandle DuckDbEngine::submit_profile_column_full(
     std::string sql,
     std::string column_name,
     int32_t top_n,
-    std::function<void(Result<ColumnFullProfile>)> on_done) {
+    std::function<void(Result<ColumnFullProfile>)> on_done,
+    std::optional<int64_t> known_total_rows) {
     std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
     if (!executor_) {
         if (on_done) on_done(Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区"));
@@ -1344,10 +1358,10 @@ QueryHandle DuckDbEngine::submit_profile_column_full(
     auto cb = std::make_shared<std::function<void(Result<ColumnFullProfile>)>>(std::move(on_done));
     return executor_->submit_custom(
         QueryLane::Profile, std::move(group_key), /*replace_same_group=*/true,
-        [sql = std::move(sql), col = std::move(column_name), top_n, cb](
+        [sql = std::move(sql), col = std::move(column_name), top_n, known_total_rows, cb](
             duckdb::Connection& conn, const std::shared_ptr<CancelSlot>& slot) {
-            auto res =
-                engine_internal::profile_column_full_on_connection(conn, sql, col, top_n, slot);
+            auto res = engine_internal::profile_column_full_on_connection(
+                conn, sql, col, top_n, slot, known_total_rows);
             if (cb && *cb) (*cb)(std::move(res));
         },
         [cb]() {
@@ -1360,7 +1374,8 @@ QueryHandle DuckDbEngine::submit_analyze_join(
     std::string left_sql,
     std::string right_relation,
     std::vector<JoinKeyPair> keys,
-    std::function<void(Result<JoinPreflightReport>)> on_done) {
+    std::function<void(Result<JoinPreflightReport>)> on_done,
+    JoinType join_type) {
     std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
     if (!executor_) {
         if (on_done) on_done(Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区"));
@@ -1370,9 +1385,11 @@ QueryHandle DuckDbEngine::submit_analyze_join(
         std::make_shared<std::function<void(Result<JoinPreflightReport>)>>(std::move(on_done));
     return executor_->submit_custom(
         QueryLane::Profile, std::move(group_key), /*replace_same_group=*/true,
-        [left = std::move(left_sql), right = std::move(right_relation), keys = std::move(keys), cb](
+        [left = std::move(left_sql), right = std::move(right_relation), keys = std::move(keys),
+         join_type, cb](
             duckdb::Connection& conn, const std::shared_ptr<CancelSlot>& slot) {
-            auto res = engine_internal::analyze_join_on_connection(conn, left, right, keys, slot);
+            auto res = engine_internal::analyze_join_on_connection(
+                conn, left, right, keys, join_type, slot);
             if (cb && *cb) (*cb)(std::move(res));
         },
         [cb]() {

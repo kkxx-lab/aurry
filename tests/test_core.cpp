@@ -3,6 +3,11 @@
 #include "core/sql_utils.hpp"
 #include "tests/test_harness.hpp"
 
+#include <clocale>
+#include <cmath>
+#include <limits>
+#include <locale>
+
 using namespace aurry;
 
 namespace {
@@ -85,11 +90,62 @@ void test_sql_utils() {
     AURRY_EXPECT_EQ(sanitize_table_name("_aurry_meta"), std::string("u_aurry_meta"));
 }
 
+void test_json_locale_invariance() {
+    // 非有限浮点数必须序列化为 null
+    AURRY_EXPECT_EQ(Json(std::numeric_limits<double>::quiet_NaN()).dump(), std::string("null"));
+    AURRY_EXPECT_EQ(Json(std::numeric_limits<double>::infinity()).dump(), std::string("null"));
+    AURRY_EXPECT_EQ(Json(-std::numeric_limits<double>::infinity()).dump(), std::string("null"));
+
+    // 尝试切换到逗号小数点区域设置（如 de_DE.UTF-8），验证 JSON 读写严格保持 C 区域点号格式
+    const char* prev_c_loc = std::setlocale(LC_NUMERIC, nullptr);
+    const std::string saved_c_loc = prev_c_loc ? prev_c_loc : "C";
+    const std::locale saved_cpp_loc = std::locale();
+
+    struct LocaleRestoreGuard {
+        std::string c_loc;
+        std::locale cpp_loc;
+        ~LocaleRestoreGuard() {
+            std::setlocale(LC_NUMERIC, c_loc.c_str());
+            std::locale::global(cpp_loc);
+        }
+    } guard{saved_c_loc, saved_cpp_loc};
+
+    static constexpr const char* kCommaLocales[] = {
+        "de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "fr_FR.utf8",
+    };
+    for (const char* loc : kCommaLocales) {
+        if (std::setlocale(LC_NUMERIC, loc) != nullptr) {
+            try {
+                std::locale::global(std::locale(loc));
+            } catch (...) {
+            }
+            break;
+        }
+    }
+
+    Json obj = Json::object();
+    obj.set("pi", 3.14159);
+    obj.set("neg", -0.125);
+    const std::string dumped = obj.dump();
+    AURRY_EXPECT_TRUE(dumped.find("3.14159") != std::string::npos);
+    AURRY_EXPECT_TRUE(dumped.find("-0.125") != std::string::npos);
+    AURRY_EXPECT_TRUE(dumped.find("3,14159") == std::string::npos);
+
+    auto parsed = Json::parse(R"({"a": 12.75, "b": -0.125, "c": 1.5e2})");
+    AURRY_EXPECT_TRUE(parsed.has_value());
+    if (parsed.has_value()) {
+        AURRY_EXPECT_TRUE(std::abs(parsed->at_or_null("a").as_double() - 12.75) < 1e-12);
+        AURRY_EXPECT_TRUE(std::abs(parsed->at_or_null("b").as_double() - (-0.125)) < 1e-12);
+        AURRY_EXPECT_TRUE(std::abs(parsed->at_or_null("c").as_double() - 150.0) < 1e-12);
+    }
+}
+
 } // namespace
 
 int main() {
     test_result();
     test_json_roundtrip();
     test_sql_utils();
+    test_json_locale_invariance();
     return aurry_test_summary("test_core");
 }

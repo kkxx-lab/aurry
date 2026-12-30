@@ -2,7 +2,6 @@
 
 #include <QByteArray>
 #include <QGuiApplication>
-#include <QStyleHints>
 
 #include <algorithm>
 
@@ -40,15 +39,6 @@ inline constexpr int kMotionShimmerCycleMs = 1200; // AurryWorkspaceCard 1.5px t
 // Desktop: silky desktopMs (140–180ms); Offscreen / Reduced-Motion: exact 0ms snap.
 [[nodiscard]] inline int motionDuration(int desktopMs) noexcept {
     return isReducedMotionEnabled() ? 0 : std::max(0, desktopMs);
-}
-
-// Qt 6.8 QStyleHints::colorScheme() system appearance query (offline, zero platform #ifdef)
-[[nodiscard]] inline bool systemPrefersDarkColorScheme() noexcept {
-    if (!QGuiApplication::instance()) return false;
-    if (const QStyleHints* hints = QGuiApplication::styleHints()) {
-        return hints->colorScheme() == Qt::ColorScheme::Dark;
-    }
-    return false;
 }
 
 } // namespace aurry::ui

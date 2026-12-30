@@ -169,10 +169,6 @@ ProfileHeaderView::ProfileHeaderView(QWidget* parent) : QHeaderView(Qt::Horizont
     setMinimumSectionSize(84);
     setDefaultSectionSize(156);
     setFixedHeight(kHeaderHeight);
-
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() {
-        viewport()->update();
-    });
 }
 
 void ProfileHeaderView::setColumns(const std::vector<ColumnSchema>& columns) {
@@ -471,7 +467,6 @@ void ProfileHeaderView::paintSection(QPainter* painter, const QRect& rect,
     if (!rect.isValid()) return;
     const auto& tm = ThemeManager::instance();
     const auto& p = tm.palette();
-    const bool isDark = (tm.mode() == ThemeMode::Dark);
 
     painter->save();
     painter->setRenderHint(QPainter::Antialiasing, true);
@@ -485,7 +480,7 @@ void ProfileHeaderView::paintSection(QPainter* painter, const QRect& rect,
     painter->fillRect(rect, p.bg_subtle);
     if (isSorted) {
         QColor sortWash = p.accent_subtle;
-        sortWash.setAlpha(isDark ? 160 : 140);
+        sortWash.setAlpha(140);
         painter->fillRect(rect, sortWash);
     } else if (isHovered && !hovered_profile_zone_) {
         painter->fillRect(rect, p.bg_hover);
@@ -656,9 +651,7 @@ void ProfileHeaderView::paintSection(QPainter* painter, const QRect& rect,
             // 5.5px sleek strip in 4-step cool-zinc tonal harmony (Direction 2A)
             static const std::array<QColor, 4> kLightSteps = {
                 QColor("#4B505A"), QColor("#747A86"), QColor("#A3A9B5"), QColor("#D2D6DF")};
-            static const std::array<QColor, 4> kDarkSteps = {
-                QColor("#B0B6C2"), QColor("#828894"), QColor("#565C68"), QColor("#353942")};
-            const auto& ramp = isDark ? kDarkSteps : kLightSteps;
+            const auto& ramp = kLightSteps;
 
             const auto segs =
                 computeStackedSegments(prof->bins, visualRect.left(), visualRect.width(), 5);
@@ -734,7 +727,7 @@ void ProfileHeaderView::paintSection(QPainter* painter, const QRect& rect,
         // Subtle calm placeholder line before streaming Stage-1 profile arrives
         painter->setPen(Qt::NoPen);
         QColor ph = p.border_hairline;
-        ph.setAlpha(isDark ? 140 : 175);
+        ph.setAlpha(175);
         painter->setBrush(ph);
         painter->drawRoundedRect(
             QRectF(visualRect.left(), visualRect.center().y() - 1.0, visualRect.width() * 0.52,

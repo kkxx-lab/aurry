@@ -564,7 +564,7 @@ void test_aurrydb_save_close_reopen_roundtrip(IPipelineCompiler* compiler, const
 
     WorkspaceState expected;
     expected.workspace_name = "全量闭环测试工程";
-    expected.theme = "dark";
+    expected.theme = "dark"; // legacy value normalized to "light" on save/load
     expected.thousand_sep_enabled = false;
     expected.active_sheet_id = "sheet_main";
 
@@ -652,7 +652,7 @@ void test_aurrydb_save_close_reopen_roundtrip(IPipelineCompiler* compiler, const
         AURRY_EXPECT_TRUE(loaded_res.has_value());
         const auto& st = loaded_res.value();
         AURRY_EXPECT_EQ(st.workspace_name, expected.workspace_name);
-        AURRY_EXPECT_EQ(st.theme, std::string("dark"));
+        AURRY_EXPECT_EQ(st.theme, std::string("light"));
         AURRY_EXPECT_FALSE(st.thousand_sep_enabled);
         AURRY_EXPECT_EQ(st.active_sheet_id, std::string("sheet_main"));
         AURRY_EXPECT_EQ(st.sources.size(), 1u);

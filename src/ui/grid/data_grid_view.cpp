@@ -148,10 +148,6 @@ public:
             updateSizeAndPaint();
             if (onSizeChanged) onSizeChanged();
         });
-
-        connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() {
-            update();
-        });
     }
 
     static constexpr int kShadowMargin = 16;
@@ -218,7 +214,6 @@ protected:
     void paintEvent(QPaintEvent*) override {
         const auto& tm = ThemeManager::instance();
         const auto& pal = tm.palette();
-        const bool isDark = (tm.mode() == ThemeMode::Dark);
 
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing, true);
@@ -230,13 +225,13 @@ protected:
 
         if (copied_toast_) {
             QColor toastBg = pal.semantic_added_bg;
-            toastBg.setAlpha(isDark ? 235 : 242);
+            toastBg.setAlpha(242);
             p.setPen(QPen(pal.semantic_added, 1.0));
             p.setBrush(toastBg);
             p.drawRoundedRect(cardRect.adjusted(0.5, 0.5, -0.5, -0.5), 15.0, 15.0);
         } else if (hovered_) {
             QColor hoverTint = pal.bg_hover;
-            hoverTint.setAlpha(isDark ? 90 : 120);
+            hoverTint.setAlpha(120);
             p.setPen(Qt::NoPen);
             p.setBrush(hoverTint);
             p.drawRoundedRect(cardRect.adjusted(1.0, 1.0, -1.0, -1.0), 14.0, 14.0);
@@ -317,10 +312,9 @@ public:
 
 protected:
     void paintEvent(QPaintEvent*) override {
-        const bool isDark = (ThemeManager::instance().mode() == ThemeMode::Dark);
         QPainter p(this);
         QLinearGradient grad(0.0, 0.0, static_cast<qreal>(width()), 0.0);
-        grad.setColorAt(0.0, QColor(0, 0, 0, isDark ? 82 : 24));
+        grad.setColorAt(0.0, QColor(0, 0, 0, 24));
         grad.setColorAt(1.0, QColor(0, 0, 0, 0));
         p.fillRect(rect(), grad);
     }
@@ -440,12 +434,11 @@ protected:
             if (vpW > kFadeW && vpH > 0) {
                 QPainter p(viewport());
                 const auto& pal = ThemeManager::instance().palette();
-                const bool isDark = (ThemeManager::instance().mode() == ThemeMode::Dark);
                 QLinearGradient grad(vpW - kFadeW, 0.0, vpW, 0.0);
                 QColor sc = pal.shadow_color;
                 sc.setAlpha(0);
                 grad.setColorAt(0.0, sc);
-                sc.setAlpha(isDark ? 56 : 16);
+                sc.setAlpha(16);
                 grad.setColorAt(1.0, sc);
                 p.fillRect(QRect(vpW - kFadeW, 0, kFadeW, vpH), grad);
             }
@@ -1385,6 +1378,10 @@ struct DataGridView::Impl {
         const uint64_t gen = queryGeneration;
         const std::string sqlStd = model->currentSql().toStdString();
         std::vector<int32_t> priorityCols = collectViewportPriorityColumns();
+        std::optional<int64_t> knownTotalRows;
+        if (!model->isTotalRowCountApproximate() && model->totalRowCount() >= 0) {
+            knownTotalRows = model->totalRowCount();
+        }
 
         engine->submit_profile_columns_brief_stream(
             scope->channel("brief"),
@@ -1396,7 +1393,9 @@ struct DataGridView::Impl {
                 [this, gen](std::vector<ColumnBriefProfile>&& batch, bool&&) {
                     if (queryGeneration != gen || externalProfilesSet) return;
                     mergeBriefProfiles(batch);
-                }));
+                }),
+            nullptr,
+            knownTotalRows);
     }
 
     void openColumnProfile(int colIdx) {
@@ -1442,6 +1441,10 @@ struct DataGridView::Impl {
 
         const uint64_t fullGen = scope->nextGen("full");
         engine->cancel_prefix(scope->channel("full"));
+        std::optional<int64_t> knownTotalRows;
+        if (!model->isTotalRowCountApproximate() && model->totalRowCount() >= 0) {
+            knownTotalRows = model->totalRowCount();
+        }
 
         engine->submit_profile_column_full(
             scope->channel("full"),
@@ -1464,7 +1467,8 @@ struct DataGridView::Impl {
                         }
                         emit q->columnProfileFailed(colName, errMsg);
                     }
-                }));
+                }),
+            knownTotalRows);
     }
 
     void openLongText(int row, int col) {
@@ -2191,8 +2195,6 @@ DataGridView::DataGridView(IQueryEngine* engine, QWidget* parent)
     connect(escShortcut, &QShortcut::activated, this, [this]() { d_->closeFindBar(); });
 
     d_->applyTheme();
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this]() { d_->applyTheme(); });
 }
 
 DataGridView::~DataGridView() = default;

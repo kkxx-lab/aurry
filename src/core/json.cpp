@@ -1,11 +1,10 @@
 #include "core/json.hpp"
 
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <iomanip>
-#include <sstream>
 #if defined(__APPLE__)
 #include <xlocale.h>
 #endif
@@ -205,17 +204,25 @@ private:
                 return Json(iv);
             }
         }
-        std::string buf(token);
+        double dv = 0.0;
+#if defined(_LIBCPP_VERSION) && _LIBCPP_VERSION < 200000
+        std::string tmp(token);
+        errno = 0;
         char* end = nullptr;
 #if defined(__APPLE__)
-        static locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", nullptr);
-        double dv = strtod_l(buf.c_str(), &end, c_loc);
+        dv = ::strtod_l(tmp.c_str(), &end, nullptr);
 #else
-        double dv = std::strtod(buf.c_str(), &end);
+        dv = std::strtod(tmp.c_str(), &end);
 #endif
-        if (!end || static_cast<size_t>(end - buf.c_str()) != buf.size()) {
+        if (errno == ERANGE || end != tmp.c_str() + tmp.size() || !std::isfinite(dv)) {
             return Error::make(ErrorCode::ParseError, "JSON 浮点数解析失败");
         }
+#else
+        auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), dv);
+        if (ec != std::errc{} || ptr != token.data() + token.size() || !std::isfinite(dv)) {
+            return Error::make(ErrorCode::ParseError, "JSON 浮点数解析失败");
+        }
+#endif
         return Json(dv);
     }
 
@@ -334,9 +341,13 @@ void dump_impl(const Json& j, std::string& out, int indent, int level) {
             if (!std::isfinite(d)) {
                 out += "null";
             } else {
-                std::ostringstream oss;
-                oss << std::setprecision(15) << d;
-                out += oss.str();
+                char buf[64];
+                auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), d);
+                if (ec == std::errc{}) {
+                    out.append(buf, static_cast<size_t>(ptr - buf));
+                } else {
+                    out += "null";
+                }
             }
             return;
         }

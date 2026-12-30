@@ -954,10 +954,6 @@ public:
         QObject::connect(rmBtn_, &QPushButton::clicked, this, [this, onRemove]() {
             if (onRemove) onRemove(this);
         });
-        QObject::connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() {
-            rmBtn_->setIcon(
-                renderIcon(IconId::Close, ThemeManager::instance().palette().text_muted, 12, 1.6));
-        });
 
         refreshFieldVisibility();
     }
@@ -1150,8 +1146,6 @@ public:
             addChildNode(sub);
             if (onChanged_) onChanged_();
         });
-        QObject::connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-                         [this]() { update(); });
 
         for (const auto& ch : init.children) {
             addChildNode(ch);
@@ -1390,7 +1384,6 @@ JoinPreflightGauge::JoinPreflightGauge(QWidget* parent)
     refreshBtn_->setCursor(Qt::PointingHandCursor);
     refreshBtn_->setFont(ThemeManager::instance().captionFont(12, true));
     connect(refreshBtn_, &QPushButton::clicked, this, &JoinPreflightGauge::refreshRequested);
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() { update(); });
 }
 
 void JoinPreflightGauge::setIdleMessage(const QString& message) {
@@ -1976,8 +1969,6 @@ public:
         connect(regexGlobalCheck_, &QCheckBox::toggled, this, [onFieldChanged](bool) { onFieldChanged(); });
         connect(splitDelimEdit_, &QLineEdit::textChanged, this, [onFieldChanged](const QString&) { onFieldChanged(); });
 
-        connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() { applyTheme(); });
-
         applyLayoutMode();
         if (existing && std::holds_alternative<ColumnOpsSpec>(existing->spec)) {
             setSpec(std::get<ColumnOpsSpec>(existing->spec));
@@ -2453,7 +2444,6 @@ public:
             treeWidget_->addConditionRow(cond);
             if (!initializing_) setDirty(true);
         });
-        connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() { applyTheme(); });
 
         applyLayoutMode();
         if (existing && std::holds_alternative<FilterSpec>(existing->spec)) {
@@ -3169,7 +3159,6 @@ public:
                 markChanged();
             }
         });
-        connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() { applyTheme(); });
 
         applyLayoutMode();
         if (existing && std::holds_alternative<ComputeWindowSpec>(existing->spec)) {
@@ -3860,7 +3849,6 @@ public:
         };
         connect(backBtn, &QPushButton::clicked, this, finishHavingSubPage);
         connect(doneHavBtn, &QPushButton::clicked, this, finishHavingSubPage);
-        connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() { applyTheme(); });
 
         applyLayoutMode();
         if (existing && std::holds_alternative<AggregatePivotSpec>(existing->spec)) {
@@ -4453,7 +4441,6 @@ public:
         connect(setRightCombo_, &QComboBox::currentTextChanged, this, [markChanged](const QString&) { markChanged(); });
         connect(setOpCombo_, &QComboBox::currentIndexChanged, this, [markChanged](int) { markChanged(); });
         connect(byNameCheck_, &QCheckBox::toggled, this, [markChanged](bool) { markChanged(); });
-        connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() { applyTheme(); });
 
         applyLayoutMode();
         reloadRightSchema();
@@ -4749,10 +4736,7 @@ private:
                 QStringLiteral("ASOF 最近邻关联需配置且仅配置 1 对排序不等式键（≥ / ≤ / > / <）。"));
             return;
         }
-        if (hasNonEqui && !isAsof) {
-            preflightGauge_->setIdleMessage(QStringLiteral("含区间 / 非等值关联条件，跳过等值扇出预检。"));
-            return;
-        }
+        (void)hasNonEqui;
 
         if (!preflightScope_) return;
         const uint64_t gen = preflightScope_->nextGen("analyze");
@@ -4774,7 +4758,8 @@ private:
                         return;
                     }
                     preflightGauge_->setReport(res.value());
-                }));
+                }),
+            jt);
     }
 
     void applyTheme() {
@@ -5054,7 +5039,6 @@ public:
             updateSampleValueLabel();
             markChanged();
         });
-        connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() { applyTheme(); });
 
         applyLayoutMode();
         if (existing && std::holds_alternative<DedupeSampleSpec>(existing->spec)) {
@@ -5366,7 +5350,6 @@ public:
         connect(limitSpin_, &QSpinBox::valueChanged, this, [markChanged](int) { markChanged(); });
         connect(offsetSpin_, &QSpinBox::valueChanged, this, [markChanged](int) { markChanged(); });
         connect(rankColCombo_, &QComboBox::currentTextChanged, this, [markChanged](const QString&) { markChanged(); });
-        connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() { applyTheme(); });
 
         applyLayoutMode();
         if (existing && std::holds_alternative<SortSliceSpec>(existing->spec)) {
@@ -5656,7 +5639,6 @@ public:
                     studio::toQ(ctx_.compiler->format_sql(studio::toStd(sqlEdit_->toPlainText()))));
             }
         });
-        connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() { applyTheme(); });
 
         applyLayoutMode();
         if (existing && std::holds_alternative<RawSqlSpec>(existing->spec)) {
@@ -5838,8 +5820,6 @@ void initStepDialogShell(AurryDialogSheet* dlg,
                      &AurrySheetFooter::setStatusText);
 
     dlg->setStyleSheet(buildStepEditorQss());
-    QObject::connect(&ThemeManager::instance(), &ThemeManager::themeChanged, dlg,
-                     [dlg](ThemeMode) { dlg->setStyleSheet(buildStepEditorQss()); });
 }
 
 } // namespace

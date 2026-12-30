@@ -66,16 +66,23 @@ public:
 
     // 列画像、关联预检与执行计划
     Result<std::vector<ColumnBriefProfile>> profile_columns_brief(
-        std::string_view sql, int32_t max_columns = 64) override;
+        std::string_view sql,
+        int32_t max_columns = 64,
+        std::optional<int64_t> known_total_rows = std::nullopt) override;
     Result<std::vector<ColumnBriefProfile>> profile_columns_brief_subset(
         std::string_view sql,
         const std::vector<int32_t>& column_indices,
-        int32_t max_columns = 64) override;
+        int32_t max_columns = 64,
+        std::optional<int64_t> known_total_rows = std::nullopt) override;
     Result<ColumnFullProfile> profile_column_full(
-        std::string_view sql, std::string_view column_name, int32_t top_n = 20) override;
+        std::string_view sql,
+        std::string_view column_name,
+        int32_t top_n = 20,
+        std::optional<int64_t> known_total_rows = std::nullopt) override;
     Result<JoinPreflightReport> analyze_join(
         std::string_view left_sql, std::string_view right_relation,
-        const std::vector<JoinKeyPair>& keys) override;
+        const std::vector<JoinKeyPair>& keys,
+        JoinType join_type = JoinType::Left) override;
     Result<ExplainNode> explain_analyze(std::string_view sql) override;
 
     // v5 异步非阻塞反应式提交接口
@@ -101,21 +108,24 @@ public:
         std::vector<int32_t> priority_columns,
         int32_t max_columns,
         std::function<void(std::vector<ColumnBriefProfile>, bool is_final)> on_batch,
-        std::function<void(Error)> on_error = nullptr) override;
+        std::function<void(Error)> on_error = nullptr,
+        std::optional<int64_t> known_total_rows = std::nullopt) override;
 
     QueryHandle submit_profile_column_full(
         std::string group_key,
         std::string sql,
         std::string column_name,
         int32_t top_n,
-        std::function<void(Result<ColumnFullProfile>)> on_done) override;
+        std::function<void(Result<ColumnFullProfile>)> on_done,
+        std::optional<int64_t> known_total_rows = std::nullopt) override;
 
     QueryHandle submit_analyze_join(
         std::string group_key,
         std::string left_sql,
         std::string right_relation,
         std::vector<JoinKeyPair> keys,
-        std::function<void(Result<JoinPreflightReport>)> on_done) override;
+        std::function<void(Result<JoinPreflightReport>)> on_done,
+        JoinType join_type = JoinType::Left) override;
 
     QueryHandle submit_explain_analyze(
         std::string group_key,

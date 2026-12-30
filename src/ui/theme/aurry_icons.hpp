@@ -24,7 +24,7 @@ enum class IconId {
     Table, ExternalView, Sheet, Hierarchy, Branch,
     Database, SqlTerminal, TableDiff,
     FolderOpen, Save, Import, Export, Plus, Refresh,
-    Search, Command, Sun, Moon, Settings, Close, Check,
+    Search, Command, Settings, Close, Check,
     ChevronDown, ChevronUp, ChevronRight, ArrowUp, ArrowDown,
     Edit, Trash, Copy, Pin, Eye, EyeOff,
     Filter, Columns, Sigma, GroupPivot, LinkJoin, Sparkles, Sort, Code,
@@ -266,31 +266,6 @@ inline void drawVectorIcon24(QPainter& p, IconId id, const QColor& color, double
             line(8.8, 8.8, 8.8, 15.2);
             line(15.2, 8.8, 15.2, 15.2);
             break;
-
-        case IconId::Sun:
-            p.drawEllipse(QPointF(12, 12), 4.0, 4.0);
-            line(12, 3.0, 12, 5.2);
-            line(12, 18.8, 12, 21.0);
-            line(3.0, 12, 5.2, 12);
-            line(18.8, 12, 21.0, 12);
-            line(5.6, 5.6, 7.2, 7.2);
-            line(16.8, 16.8, 18.4, 18.4);
-            line(18.4, 5.6, 16.8, 7.2);
-            line(7.2, 16.8, 5.6, 18.4);
-            break;
-
-        case IconId::Moon: {
-            QPainterPath mp;
-            mp.moveTo(19.8, 14.5);
-            mp.cubicTo(17.8, 15.6, 14.5, 15.2, 12.1, 12.8);
-            mp.cubicTo(9.7, 10.4, 9.2, 7.0, 10.4, 4.8);
-            mp.cubicTo(6.6, 5.4, 4.2, 8.8, 4.6, 12.8);
-            mp.cubicTo(5.0, 17.0, 8.6, 20.0, 12.8, 19.8);
-            mp.cubicTo(16.2, 19.6, 18.9, 17.4, 19.8, 14.5);
-            mp.closeSubpath();
-            p.drawPath(mp);
-            break;
-        }
 
         case IconId::Settings:
             p.drawEllipse(QPointF(12, 12), 3.0, 3.0);
@@ -934,15 +909,12 @@ inline QIcon renderIcon(IconId id, const QColor& color, int logicalPx = 16,
 
 // Aurry v5 Monolithic Precision Prism Emblem (Alabaster-Zinc x Obsidian Ink + Cobalt-Iris):
 // Crisp geometric monochrome 'A' monogram punctuated by a single surgical Cobalt-Iris fulcrum.
-// Light Mode: Machined Obsidian squircle (#13161B) + Ceramic White 'A' + Cobalt-Iris fulcrum.
-// Dark Mode:  Inverted Ceramic Alabaster squircle (#F2F4F7) + Obsidian Ink 'A' + Cobalt-Iris fulcrum
-//             (razor-sharp top-left brand sovereignty on #0D0E10 dark chrome, zero muddy grey box!).
-inline QPixmap renderBrandMark(int logicalPx = 28, bool darkMode = false,
-                               qreal dprOverride = 0.0) {
+// Machined Obsidian squircle (#13161B) + Ceramic White 'A' + Cobalt-Iris fulcrum.
+inline QPixmap renderBrandMark(int logicalPx = 28, qreal dprOverride = 0.0) {
     const int px = std::max(16, logicalPx);
     const qreal dpr = defaultIconRenderDpr(dprOverride);
     const int dprX100 = static_cast<int>(std::lround(dpr * 100.0));
-    const QString key = buildBrandCacheKey(px, darkMode, dprX100);
+    const QString key = buildBrandCacheKey(px, dprX100);
 
     QPixmap pix;
     if (QPixmapCache::find(key, &pix)) {
@@ -959,26 +931,21 @@ inline QPixmap renderBrandMark(int logicalPx = 28, bool darkMode = false,
     const double s = static_cast<double>(px) / 32.0;
     p.scale(s, s);
 
-    // 1. Machined squircle body (Light: Deep Obsidian; Dark: Inverted Ceramic Alabaster)
+    // 1. Machined squircle body (Deep Obsidian)
     const QRectF base(1.5, 1.5, 29.0, 29.0);
     QLinearGradient bgGrad(base.topLeft(), base.bottomLeft());
-    if (darkMode) {
-        bgGrad.setColorAt(0.0, QColor("#F8F9FB"));
-        bgGrad.setColorAt(1.0, QColor("#E9ECF1"));
-    } else {
-        bgGrad.setColorAt(0.0, QColor("#1C2027"));
-        bgGrad.setColorAt(1.0, QColor("#101318"));
-    }
-    p.setPen(QPen(darkMode ? QColor("#DCE0E8") : QColor("#0B0D12"), 0.85));
+    bgGrad.setColorAt(0.0, QColor("#1C2027"));
+    bgGrad.setColorAt(1.0, QColor("#101318"));
+    p.setPen(QPen(QColor("#0B0D12"), 0.85));
     p.setBrush(bgGrad);
     p.drawRoundedRect(base, 7.6, 7.6);
 
     // Subtle top machined chamfer catch
-    p.setPen(QPen(QColor(255, 255, 255, darkMode ? 175 : 34), 0.75, Qt::SolidLine, Qt::RoundCap));
+    p.setPen(QPen(QColor(255, 255, 255, 34), 0.75, Qt::SolidLine, Qt::RoundCap));
     p.drawLine(QPointF(8.4, 2.35), QPointF(23.6, 2.35));
 
     // 2. Unified architectural monochrome 'A' monogram (two crisp symmetric pillars)
-    const QColor glyphInk = darkMode ? QColor("#111318") : QColor("#F8F9FB");
+    const QColor glyphInk = QColor("#F8F9FB");
     const QColor cobaltFulcrum = QColor("#2E60DA");
 
     QPainterPath archA;

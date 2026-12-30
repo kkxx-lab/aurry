@@ -311,7 +311,6 @@ protected:
     void paintEvent(QPaintEvent*) override {
         const auto& tm = ThemeManager::instance();
         const auto& p = tm.palette();
-        const bool isDark = (tm.mode() == ThemeMode::Dark);
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing, true);
         painter.setRenderHint(QPainter::TextAntialiasing, true);
@@ -393,7 +392,7 @@ protected:
                 if (i != hovered_) barCol.setAlphaF(0.26);
             } else {
                 barCol = p.sparkline_bar;
-                barCol.setAlphaF(isDark ? 0.78 : 0.74);
+                barCol.setAlphaF(0.74);
             }
             const double rad = std::min(1.5, std::min(barW * 0.45, h * 0.45));
             QPainterPath bp;
@@ -521,7 +520,6 @@ protected:
     void paintEvent(QPaintEvent*) override {
         const auto& tm = ThemeManager::instance();
         const auto& p = tm.palette();
-        const bool isDark = (tm.mode() == ThemeMode::Dark);
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing, true);
         painter.setRenderHint(QPainter::TextAntialiasing, true);
@@ -572,7 +570,7 @@ protected:
         // Cobalt-Iris IQR box (20% tint)
         const double boxW = std::max(4.0, xQ3 - xQ1);
         QColor fill = p.accent;
-        fill.setAlpha(isDark ? 64 : 44);
+        fill.setAlpha(44);
         painter.setPen(QPen(p.accent, 1.3));
         painter.setBrush(fill);
         painter.drawRoundedRect(QRectF(xQ1, cy - 6.5, boxW, 13.0), 2.0, 2.0);
@@ -658,7 +656,6 @@ protected:
     void paintEvent(QPaintEvent*) override {
         const auto& tm = ThemeManager::instance();
         const auto& p = tm.palette();
-        const bool isDark = (tm.mode() == ThemeMode::Dark);
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing, true);
         painter.setRenderHint(QPainter::TextAntialiasing, true);
@@ -674,9 +671,9 @@ protected:
         const double barW = std::max(2.0, (r.width() - 26.0) * ratio);
         QColor fill = hovered_ ? p.accent_subtle : p.data_bar_neutral;
         if (!hovered_) {
-            fill.setAlphaF(isDark ? 0.55 : 0.45);
+            fill.setAlphaF(0.45);
         } else {
-            fill.setAlpha(isDark ? 210 : 235);
+            fill.setAlpha(235);
         }
         painter.setPen(Qt::NoPen);
         painter.setBrush(fill);
@@ -1078,12 +1075,6 @@ ColumnProfileDrawer::ColumnProfileDrawer(QWidget* parent) : QWidget(parent) {
     rootLayout->addWidget(scroll_area_, 1);
 
     applyThemeStyles();
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() {
-        applyThemeStyles();
-        if (has_profile_) {
-            rebuildUi();
-        }
-    });
 }
 
 void ColumnProfileDrawer::setShowLeftBorder(bool show) {

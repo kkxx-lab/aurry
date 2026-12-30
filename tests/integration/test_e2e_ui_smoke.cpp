@@ -147,7 +147,6 @@ int main(int argc, char* argv[]) {
     // =========================================================================
     // 1. 主窗口全链路工作流：目录刷新 -> 工作表 -> 多步流水线 -> 钻取 -> 图表
     // =========================================================================
-    ThemeManager::instance().setMode(ThemeMode::Light);
     MainWindow win(engine.get(), compiler.get(), ingest.get());
     win.resize(1440, 900);
     win.refreshCatalog();
@@ -352,7 +351,6 @@ int main(int argc, char* argv[]) {
 
         if (saveShots) {
             // 为让 EXPLAIN ANALYZE 树和 CTE SQL 都充分展示，截取 1440x900 完整窗口
-            ThemeManager::instance().setMode(ThemeMode::Light);
             pumpEventsMs(250);
             QPixmap pm = win.grab();
             AURRY_EXPECT_EQ(pm.width(), 1440);
@@ -390,7 +388,6 @@ int main(int argc, char* argv[]) {
         AURRY_EXPECT_EQ(sum.total_rows, 29);
 
         if (saveShots) {
-            ThemeManager::instance().setMode(ThemeMode::Light);
             pumpEventsMs(250);
             QPixmap pm = win.grab();
             AURRY_EXPECT_EQ(pm.width(), 1440);
@@ -407,12 +404,11 @@ int main(int argc, char* argv[]) {
     }
 
     // =========================================================================
-    // 4. Slate Dark 主窗口 + ⌘K 命令面板浮层
-    //    截图 3: command_palette_dark.png
+    // 4. 主窗口 + ⌘K 命令面板浮层
+    //    截图 3: command_palette_light.png
     // =========================================================================
     win.switchViewMode(0);
     win.activateSheet(sheetId);
-    ThemeManager::instance().setMode(ThemeMode::Dark);
     pumpEventsMs(450);
 
     bool capturedPalette = false;
@@ -438,7 +434,7 @@ int main(int argc, char* argv[]) {
                 AURRY_EXPECT_EQ(basePm.width(), 1440);
                 AURRY_EXPECT_EQ(basePm.height(), 900);
                 capturedPalette =
-                    basePm.save(shotDir.filePath(QStringLiteral("command_palette_dark.png")));
+                    basePm.save(shotDir.filePath(QStringLiteral("command_palette_light.png")));
                 AURRY_EXPECT_TRUE(capturedPalette);
             } else {
                 capturedPalette = true;
@@ -468,7 +464,6 @@ int main(int argc, char* argv[]) {
         f.close();
     }
 
-    ThemeManager::instance().setMode(ThemeMode::Light);
     win.switchViewMode(0);
     win.activateSheet(sheetId);
     pumpEventsMs(300);
@@ -507,10 +502,6 @@ int main(int argc, char* argv[]) {
     win.openImportWizard(importDemoCsv);
     AURRY_EXPECT_TRUE(capturedImportWizard);
 
-    // 恢复 Dark 主题以验证 .aurrydb 保存与跨窗口主题恢复闭环
-    ThemeManager::instance().setMode(ThemeMode::Dark);
-    pumpEventsMs(150);
-
     // =========================================================================
     // 5. .aurrydb 单文件工程保存与独立 MainWindow 重载闭环
     // =========================================================================
@@ -524,7 +515,6 @@ int main(int argc, char* argv[]) {
     AURRY_EXPECT_TRUE(win2.openWorkspaceFile(projPath));
     AURRY_EXPECT_EQ(win2.sheetCount(), 2);
     AURRY_EXPECT_TRUE(win2.activeSheetSql().contains(QStringLiteral("step_3")));
-    AURRY_EXPECT_TRUE(ThemeManager::instance().mode() == ThemeMode::Dark);
 
     // 校验 SQL 工作台标签页也完整恢复
     auto* wb2 = win2.findChild<SqlWorkbench*>();
