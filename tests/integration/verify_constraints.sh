@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SRC_ROOT="${1:-/Users/kkxx/Documents/antigravity/aurry}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -n "${1:-}" ]]; then
+    SRC_ROOT="${1}"
+else
+    DEFAULT_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel 2>/dev/null || true)"
+    if [[ -z "${DEFAULT_ROOT}" ]]; then
+        DEFAULT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+    fi
+    SRC_ROOT="${DEFAULT_ROOT}"
+fi
 BUILD_DIR="${2:-${SRC_ROOT}/build}"
 SRC_DIR="${SRC_ROOT}/src"
 BINARY="${BUILD_DIR}/aurry"
@@ -77,8 +86,8 @@ if [[ -x "${BINARY}" ]] && command -v otool >/dev/null 2>&1; then
         fi
     fi
 
-    # 逐行校验链接白名单：仅允许 macOS 系统库、Qt6 核心/GUI/Widgets/Concurrent/Svg、DuckDB、zlib、iconv、sqlite3
-    ALLOWED_RE='^(/System/Library/|/usr/lib/|@rpath/(QtCore|QtGui|QtWidgets|QtConcurrent|QtSvg|QtSvgWidgets)\.framework|.*/libduckdb[^[:space:]]*\.dylib|.*/libz[^[:space:]]*\.dylib|.*/libiconv[^[:space:]]*\.dylib|.*/libsqlite3[^[:space:]]*\.dylib)'
+    # 逐行校验链接白名单：仅允许 macOS 系统库、Qt6 核心/GUI/Widgets/Concurrent/Svg（@rpath 或 Homebrew）、DuckDB、zlib、iconv、sqlite3
+    ALLOWED_RE='^(/System/Library/|/usr/lib/|(@rpath/|(/opt/homebrew|/usr/local)/(opt/qt[^/]*/lib/|Cellar/qt[^/]*/[^/]+/lib/|lib/))(QtCore|QtGui|QtWidgets|QtConcurrent|QtSvg|QtSvgWidgets)\.framework(/|$)|.*/libduckdb[^[:space:]]*\.dylib|.*/libz[^[:space:]]*\.dylib|.*/libiconv[^[:space:]]*\.dylib|.*/libsqlite3[^[:space:]]*\.dylib)'
     UNEXPECTED=""
     while IFS= read -r line; do
         dep=$(echo "${line}" | awk '{print $1}')

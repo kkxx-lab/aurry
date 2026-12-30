@@ -35,6 +35,59 @@ public:
     virtual Result<int64_t> finish() = 0; // 提交并返回总写入行数
 };
 
+// RAII 前缀物化缓存读锁句柄：持有期间引用计数 > 0，防止并发驱逐/epoch 刷新/clear_prefix_memos 过早 DROP 表
+class PrefixMemoPin {
+public:
+    PrefixMemoPin() = default;
+    PrefixMemoPin(std::string qualified_ref, std::function<void()> on_release)
+        : qualified_ref_(std::move(qualified_ref)), on_release_(std::move(on_release)) {}
+    ~PrefixMemoPin() { reset(); }
+
+    PrefixMemoPin(const PrefixMemoPin&) = delete;
+    PrefixMemoPin& operator=(const PrefixMemoPin&) = delete;
+
+    PrefixMemoPin(PrefixMemoPin&& other) noexcept
+        : qualified_ref_(std::move(other.qualified_ref_)),
+          on_release_(std::move(other.on_release_)) {
+        other.qualified_ref_.clear();
+        other.on_release_ = nullptr;
+    }
+
+    PrefixMemoPin& operator=(PrefixMemoPin&& other) noexcept {
+        if (this != &other) {
+            reset();
+            qualified_ref_ = std::move(other.qualified_ref_);
+            on_release_ = std::move(other.on_release_);
+            other.qualified_ref_.clear();
+            other.on_release_ = nullptr;
+        }
+        return *this;
+    }
+
+    [[nodiscard]] bool valid() const noexcept { return !qualified_ref_.empty(); }
+    [[nodiscard]] explicit operator bool() const noexcept { return valid(); }
+    [[nodiscard]] const std::string& relation() const noexcept { return qualified_ref_; }
+    [[nodiscard]] const std::string& qualified_ref() const noexcept { return qualified_ref_; }
+
+    void reset() noexcept {
+        if (on_release_) {
+            auto rel = std::move(on_release_);
+            on_release_ = nullptr;
+            qualified_ref_.clear();
+            try {
+                rel();
+            } catch (...) {
+            }
+        } else {
+            qualified_ref_.clear();
+        }
+    }
+
+private:
+    std::string qualified_ref_;
+    std::function<void()> on_release_;
+};
+
 // ============================================================================
 // DuckDB 2.0 引擎抽象接口（由 aurry_engine 实现）
 // ============================================================================
@@ -230,9 +283,26 @@ public:
         return std::nullopt;
     }
 
+    [[nodiscard]] virtual std::optional<PrefixMemoPin> pin_prefix_memo(
+        std::string_view prefix_sql) {
+        auto found = lookup_prefix_memo(prefix_sql);
+        if (!found.has_value()) {
+            return std::nullopt;
+        }
+        return PrefixMemoPin(std::move(*found), nullptr);
+    }
+
     virtual Result<std::string> ensure_prefix_memo_sync(std::string_view prefix_sql) {
         (void)prefix_sql;
         return Error::make(ErrorCode::InternalError, "当前引擎未启用前缀物化缓存");
+    }
+
+    virtual Result<PrefixMemoPin> ensure_prefix_memo_pinned_sync(std::string_view prefix_sql) {
+        auto res = ensure_prefix_memo_sync(prefix_sql);
+        if (!res.has_value()) {
+            return res.error();
+        }
+        return PrefixMemoPin(std::move(res.value()), nullptr);
     }
 
     virtual QueryHandle submit_ensure_prefix_memo(
@@ -241,6 +311,16 @@ public:
         std::function<void(Result<std::string>)> on_done) {
         (void)group_key;
         auto res = ensure_prefix_memo_sync(prefix_sql);
+        if (on_done) on_done(std::move(res));
+        return QueryHandle{};
+    }
+
+    virtual QueryHandle submit_ensure_prefix_memo_pinned(
+        std::string group_key,
+        std::string prefix_sql,
+        std::function<void(Result<PrefixMemoPin>)> on_done) {
+        (void)group_key;
+        auto res = ensure_prefix_memo_pinned_sync(prefix_sql);
         if (on_done) on_done(std::move(res));
         return QueryHandle{};
     }

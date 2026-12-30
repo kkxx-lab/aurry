@@ -15,6 +15,7 @@
 #include <QClipboard>
 #include <QComboBox>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
@@ -39,6 +40,7 @@
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QTableView>
+#include <QTemporaryDir>
 #include <QTest>
 #include <QTextLayout>
 #include <QTimer>
@@ -2265,12 +2267,19 @@ int main(int argc, char* argv[]) {
     // ========================================================================
     // 7. 生成 Warm Alabaster Light v3 & Deep Smoked Obsidian Dark v3 1440×900 高清截图
     // ========================================================================
-    const QString brainDir =
-        QStringLiteral("/Users/kkxx/.gemini/antigravity/brain/d9b739d3-272e-46e2-9c6f-792398c7e911");
+    QTemporaryDir fallbackShotDir;
+    const QByteArray envShotDir = qgetenv("AURRY_UI_GRID_SHOT_DIR");
+    QString shotDir;
+    if (!envShotDir.isEmpty()) {
+        shotDir = QString::fromUtf8(envShotDir);
+    } else {
+        AURRY_EXPECT_TRUE(fallbackShotDir.isValid());
+        shotDir = fallbackShotDir.path();
+    }
     renderVerificationScreenshot(mockEngine, ThemeMode::Light,
-                                 brainDir + QStringLiteral("/ui_grid_v3_light.png"));
+                                 QDir(shotDir).filePath(QStringLiteral("ui_grid_v3_light.png")));
     renderVerificationScreenshot(mockEngine, ThemeMode::Dark,
-                                 brainDir + QStringLiteral("/ui_grid_v3_dark.png"));
+                                 QDir(shotDir).filePath(QStringLiteral("ui_grid_v3_dark.png")));
 
     return aurry_test_summary("test_ui_grid");
 }

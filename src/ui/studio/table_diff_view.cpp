@@ -739,6 +739,9 @@ TableDiffSpec TableDiffView::currentSpec() const {
         for (const auto& c : commonColumns_) {
             if (!keySet.contains(c)) spec.compare_columns.push_back(c);
         }
+        if (spec.compare_columns.empty() && !commonColumns_.empty()) {
+            spec.allow_key_only_diff = true;
+        }
     } else {
         spec.compare_columns = selectedCompareCols_;
     }
@@ -746,6 +749,14 @@ TableDiffSpec TableDiffView::currentSpec() const {
     spec.ignore_whitespace = ignoreWsCheck_->isChecked();
     spec.ignore_case = ignoreCaseCheck_->isChecked();
     spec.status_filter = studio::toStd(activeStatusFilter_);
+    if (auto itL = cachedCatalog_.schemas_by_relation.find(spec.left_relation);
+        itL != cachedCatalog_.schemas_by_relation.end()) {
+        spec.left_schema = itL->second;
+    }
+    if (auto itR = cachedCatalog_.schemas_by_relation.find(spec.right_relation);
+        itR != cachedCatalog_.schemas_by_relation.end()) {
+        spec.right_schema = itR->second;
+    }
     return spec;
 }
 
