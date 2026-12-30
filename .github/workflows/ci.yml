@@ -49,6 +49,12 @@ jobs:
           COUNT=$(find artifacts/ui_shots -maxdepth 1 -name '*.png' | wc -l | tr -d ' ')
           echo "Captured ${COUNT} UI operation screenshots."
           test "${COUNT}" -ge 50
+          test -f artifacts/ui_shots/manifest.json
+          grep -q '"o3_audit_passed": true' artifacts/ui_shots/manifest.json
+          grep -q '"dark_canvas_regressions": 0' artifacts/ui_shots/manifest.json
+          grep -q '"palette_drift_regressions": 0' artifacts/ui_shots/manifest.json
+          ! grep -q '"o3_verified": false' artifacts/ui_shots/manifest.json
+          ! grep -q '"dark_canvas": true' artifacts/ui_shots/manifest.json
 
       - name: Upload 55-shot UI visual matrix artifact
         uses: actions/upload-artifact@v4

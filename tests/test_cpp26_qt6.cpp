@@ -287,7 +287,7 @@ void testHiDpiAndMotionAndIconCache() {
 
     // 3. QPixmapCache vector icon & BrandMark caching + fractional DPR support
     QPixmapCache::clear();
-    const QColor col("#2E60DA");
+    const QColor col = ThemeManager::instance().palette().accent;
     const QPixmap p1 = renderIconPixmap(IconId::Filter, col, 16, 1.55, 2.0);
     const QPixmap p2 = renderIconPixmap(IconId::Filter, col, 16, 1.55, 2.0);
     AURRY_EXPECT_FALSE(p1.isNull());

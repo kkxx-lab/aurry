@@ -4,6 +4,7 @@
 #include "core/sql_utils.hpp"
 #include "ui/common/fast_format.hpp"
 #include "ui/common/hidpi_paint.hpp"
+#include "ui/theme/o3_palette.hpp"
 #include "ui/theme/theme_manager.hpp"
 
 #include <QPainter>
@@ -1714,7 +1715,7 @@ void GridCellDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     if (diff_highlight_mode_ && headerSv == u"_diff_status" && snap.diffKind != DiffRowKind::None) {
         QColor pillBg = p.bg_recessed;
         QColor pillFg = p.text_muted;
-        QColor pillBorder = Qt::transparent;
+        QColor pillBorder = o3::toColor(o3::kTransparent);
         if (snap.diffKind == DiffRowKind::Added) {
             pillBg = p.semantic_added_bg;
             pillFg = p.semantic_added;

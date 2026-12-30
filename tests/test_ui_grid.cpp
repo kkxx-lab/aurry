@@ -8,6 +8,7 @@
 #include "ui/theme/aurry_controls.hpp"
 #include "ui/theme/aurry_icons.hpp"
 #include "ui/theme/embedded_resources.hpp"
+#include "ui/theme/o3_palette.hpp"
 #include "ui/theme/theme_manager.hpp"
 
 #include <QApplication>
@@ -766,6 +767,7 @@ int main(int argc, char* argv[]) {
     // Verify immutable Financial Times Origami O3 Core Light palette tokens
     {
         const auto& p = theme.palette();
+        AURRY_EXPECT_TRUE(&p == &ThemeManager::instance().palette());
         AURRY_EXPECT_EQ(p.bg_canvas.name().toUpper().toStdString(), std::string("#FFF1E5"));
         AURRY_EXPECT_EQ(p.bg_chrome.name().toUpper().toStdString(), std::string("#FFF1E5"));
         AURRY_EXPECT_EQ(p.bg_recessed.name().toUpper().toStdString(), std::string("#F2DFCE"));
@@ -858,14 +860,35 @@ int main(int argc, char* argv[]) {
             AURRY_EXPECT_TRUE(wcagContrastRatio(p.accent, bg) >= 4.5);
             AURRY_EXPECT_TRUE(wcagContrastRatio(p.accent_hover, bg) >= 4.5);
         }
-        // Pill, tooltip, and CTA token pairs
+        // Pill, tooltip, selection, pressed, brand, and CTA token pairs
         AURRY_EXPECT_TRUE(wcagContrastRatio(p.text_muted, p.bg_recessed) >= 4.5); // NULL pill & kbd badge
         AURRY_EXPECT_TRUE(wcagContrastRatio(p.text_muted, p.bg_popover) >= 4.5);  // Header profile tooltip
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.text_primary, p.bg_selection) >= 4.5);
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.text_secondary, p.bg_selection) >= 4.5);
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.text_primary, p.bg_pressed) >= 4.5);
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.text_secondary, p.bg_pressed) >= 4.5);
         AURRY_EXPECT_TRUE(wcagContrastRatio(p.semantic_added, p.semantic_added_bg) >= 4.5);
         AURRY_EXPECT_TRUE(wcagContrastRatio(p.semantic_changed, p.semantic_changed_bg) >= 4.5);
         AURRY_EXPECT_TRUE(wcagContrastRatio(p.semantic_removed, p.semantic_removed_bg) >= 4.5);
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.semantic_removed, p.danger_hover) >= 4.5);
         AURRY_EXPECT_TRUE(wcagContrastRatio(p.primary_fg, p.primary_bg) >= 4.5);
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.primary_fg, p.primary_hover) >= 4.5);
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.primary_fg, p.primary_top) >= 4.5);
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.primary_fg, p.primary_bottom) >= 4.5);
         AURRY_EXPECT_TRUE(wcagContrastRatio(p.danger_primary_fg, p.danger_primary_bg) >= 4.5);
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.danger_primary_fg, p.danger_primary_hover) >= 4.5);
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.danger_primary_fg, p.danger_primary_border) >= 4.5);
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.indicator_mark, p.accent) >= 4.5);
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.indicator_mark, p.accent_hover) >= 4.5);
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.brand_glyph, p.brand_bg_top) >= 4.5);
+        AURRY_EXPECT_TRUE(wcagContrastRatio(p.brand_glyph, p.brand_bg_bottom) >= 4.5);
+        // Alpha-composited search match highlights on Paper and White
+        for (const QRgb base : {o3::kWhite, o3::kPaper}) {
+            const QColor activeBg = o3::toColor(o3::blendOver(p.search_match_active.rgba(), base));
+            const QColor inactiveBg = o3::toColor(o3::blendOver(p.search_match_inactive.rgba(), base));
+            AURRY_EXPECT_TRUE(wcagContrastRatio(p.text_primary, activeBg) >= 4.5);
+            AURRY_EXPECT_TRUE(wcagContrastRatio(p.text_primary, inactiveBg) >= 4.5);
+        }
         // Non-text sparkline indicators (>= 3.0:1 WCAG 2.1 non-text contrast)
         for (const QColor& bg : lightSurfaces) {
             AURRY_EXPECT_TRUE(wcagContrastRatio(p.sparkline_bar, bg) >= 3.0);
@@ -2310,7 +2333,7 @@ int main(int argc, char* argv[]) {
     }
 
     // ========================================================================
-    // 7. 生成 Warm Alabaster Light v3 & Deep Smoked Obsidian Dark v3 1440×900 高清截图
+    // 7. 生成 Origami O3 Light 1440×900 高清截图
     // ========================================================================
     QTemporaryDir fallbackShotDir;
     const QByteArray envShotDir = qgetenv("AURRY_UI_GRID_SHOT_DIR");
