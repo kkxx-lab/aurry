@@ -1408,6 +1408,9 @@ SqlCodeEditor::SqlCodeEditor(QWidget* parent) : QPlainTextEdit(parent) {
     popupView->setSelectionBehavior(QAbstractItemView::SelectRows);
     popupView->setItemDelegate(new SqlCompletionPopupDelegate(popupView));
     completer_->setPopup(popupView);
+    popupView->setWindowFlags(Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
+    popupView->setAttribute(Qt::WA_TranslucentBackground, true);
+    popupView->setAutoFillBackground(false);
     completionPopup_ = popupView;
 
     acDebounceTimer_ = new QTimer(this);
@@ -2073,9 +2076,17 @@ void SqlCodeEditor::applyTheme() {
         completionPopup_->setStyleSheet(
             QStringLiteral("QListView#sqlCompletionPopup {"
                            "  background:%1; border:1px solid %2; border-radius:10px;"
-                           "  padding:4px 0px; outline:none; }")
+                           "  padding:4px; outline:none; }")
                 .arg(p.bg_popover.name(), p.border_strong.name()));
-        completionPopup_->viewport()->update();
+        completionPopup_->ensurePolished();
+        if (QWidget* vp = completionPopup_->viewport()) {
+            QPalette vpPal = vp->palette();
+            vpPal.setColor(QPalette::Base, p.bg_popover);
+            vpPal.setColor(QPalette::Window, p.bg_popover);
+            vp->setPalette(vpPal);
+            vp->setAutoFillBackground(true);
+            vp->update();
+        }
     }
     highlightCurrentLine();
     lineNumberArea_->update();
