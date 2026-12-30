@@ -1801,6 +1801,383 @@ void test_v5_duckdb_superpowers_track_b(const std::string& tmp_dir) {
     }
 }
 
+void test_memo_pinning_eviction_and_concurrency() {
+    // 1. SQL 精确匹配、唯一单调表名与多读者 Pin 延迟 DROP 验证
+    {
+        auto engine = create_duckdb_engine();
+        AURRY_EXPECT_TRUE(engine->execute_ddl(
+            "CREATE TABLE memo_pin_src AS "
+            "SELECT i::BIGINT AS id, ('R' || (i % 5)::VARCHAR) AS grp, (i * 2)::DOUBLE AS val "
+            "FROM range(4000) t(i);").has_value());
+
+        const std::string sql_a = "SELECT id, grp, val FROM memo_pin_src WHERE id < 1000";
+        const std::string sql_b = "SELECT id, grp, val FROM memo_pin_src WHERE id >= 1000 AND id < 2000";
+
+        auto pin_a1_res = engine->ensure_prefix_memo_pinned_sync(sql_a);
+        AURRY_EXPECT_TRUE(pin_a1_res.has_value());
+        if (!pin_a1_res.has_value()) return;
+        PrefixMemoPin pin_a1 = std::move(pin_a1_res.value());
+        AURRY_EXPECT_TRUE(pin_a1.valid());
+
+        // 带尾分号应命中同一前缀 SQL，不重复物化
+        auto pin_a2_opt = engine->pin_prefix_memo(sql_a + ";");
+        AURRY_EXPECT_TRUE(pin_a2_opt.has_value());
+        if (!pin_a2_opt.has_value()) return;
+        PrefixMemoPin pin_a2 = std::move(*pin_a2_opt);
+        AURRY_EXPECT_EQ(pin_a1.relation(), pin_a2.relation());
+
+        // 不同 SQL 绝不误命中
+        AURRY_EXPECT_FALSE(engine->lookup_prefix_memo(sql_b).has_value());
+        auto pin_b_res = engine->ensure_prefix_memo_pinned_sync(sql_b);
+        AURRY_EXPECT_TRUE(pin_b_res.has_value());
+        if (!pin_b_res.has_value()) return;
+        PrefixMemoPin pin_b = std::move(pin_b_res.value());
+        AURRY_EXPECT_TRUE(pin_a1.relation() != pin_b.relation());
+
+        // 触发 LRU 驱逐（写入 7 个新前缀），被 Pin 的 sql_a 退出索引但表不得被提前 DROP
+        for (int i = 0; i < 7; ++i) {
+            auto r = engine->ensure_prefix_memo_sync(
+                "SELECT id FROM memo_pin_src WHERE id < " + std::to_string(200 + i));
+            AURRY_EXPECT_TRUE(r.has_value());
+        }
+        AURRY_EXPECT_FALSE(engine->lookup_prefix_memo(sql_a).has_value());
+        const std::string retired_a_ref = pin_a1.relation();
+
+        // 两个读者均仍可读
+        auto q_still_alive = engine->execute_sync("SELECT COUNT(*)::BIGINT FROM " + retired_a_ref);
+        AURRY_EXPECT_TRUE(q_still_alive.has_value());
+        if (q_still_alive.has_value() && !q_still_alive->rows.empty()) {
+            AURRY_EXPECT_EQ(q_still_alive->rows[0][0].text, std::string("1000"));
+        }
+
+        // 释放第一个 Pin 后仍有 pin_a2 活跃读者，表依然存在
+        pin_a1.reset();
+        auto q_one_reader = engine->execute_sync("SELECT COUNT(*)::BIGINT FROM " + retired_a_ref);
+        AURRY_EXPECT_TRUE(q_one_reader.has_value());
+
+        // 释放最后一个 Pin 后触发延迟 DROP，表立即消失
+        pin_a2.reset();
+        auto q_dropped = engine->execute_sync("SELECT COUNT(*)::BIGINT FROM " + retired_a_ref);
+        AURRY_EXPECT_FALSE(q_dropped.has_value());
+
+        // clear_prefix_memos() 同样不得 DROP 已 Pin 的 sql_b
+        const std::string retired_b_ref = pin_b.relation();
+        engine->clear_prefix_memos();
+        AURRY_EXPECT_FALSE(engine->lookup_prefix_memo(sql_b).has_value());
+        auto q_b_alive = engine->execute_sync("SELECT COUNT(*)::BIGINT FROM " + retired_b_ref);
+        AURRY_EXPECT_TRUE(q_b_alive.has_value());
+        pin_b.reset();
+        auto q_b_dropped = engine->execute_sync("SELECT COUNT(*)::BIGINT FROM " + retired_b_ref);
+        AURRY_EXPECT_FALSE(q_b_dropped.has_value());
+
+        // epoch 变更 + 重新物化同一 SQL 获得唯一单调新表名，旧 Pin 仍可读直至释放
+        auto pin_old_res = engine->ensure_prefix_memo_pinned_sync(sql_a);
+        AURRY_EXPECT_TRUE(pin_old_res.has_value());
+        if (!pin_old_res.has_value()) return;
+        PrefixMemoPin pin_old = std::move(pin_old_res.value());
+        const std::string old_ref = pin_old.relation();
+
+        AURRY_EXPECT_TRUE(engine->execute_ddl("CREATE TABLE memo_pin_bump (x INT);").has_value());
+        auto pin_new_res = engine->ensure_prefix_memo_pinned_sync(sql_a);
+        AURRY_EXPECT_TRUE(pin_new_res.has_value());
+        if (!pin_new_res.has_value()) return;
+        PrefixMemoPin pin_new = std::move(pin_new_res.value());
+        AURRY_EXPECT_TRUE(old_ref != pin_new.relation());
+
+        // 旧世代被 Pin 表仍可读，新表也可读
+        AURRY_EXPECT_TRUE(engine->execute_sync("SELECT COUNT(*)::BIGINT FROM " + old_ref).has_value());
+        AURRY_EXPECT_TRUE(engine->execute_sync("SELECT COUNT(*)::BIGINT FROM " + pin_new.relation()).has_value());
+        pin_old.reset();
+        AURRY_EXPECT_FALSE(engine->execute_sync("SELECT COUNT(*)::BIGINT FROM " + old_ref).has_value());
+        AURRY_EXPECT_TRUE(engine->execute_sync("SELECT COUNT(*)::BIGINT FROM " + pin_new.relation()).has_value());
+    }
+
+    // 2. 内存压力增量 LRU 驱逐：仅逐个淘汰最旧未 Pin 条目，全部被 Pin 时保持完整
+    {
+        EngineConfig low_mem_cfg;
+        low_mem_cfg.memory_limit = "32MB"; // 25% 阈值 = 8MB
+        auto engine = create_duckdb_engine(low_mem_cfg);
+        AURRY_EXPECT_TRUE(engine->execute_ddl(
+            "CREATE TABLE mem_press_src AS "
+            "SELECT i::BIGINT AS id, repeat('X', 64) AS payload "
+            "FROM range(120000) t(i);").has_value());
+
+        auto pin_keep_res = engine->ensure_prefix_memo_pinned_sync(
+            "SELECT id, payload FROM mem_press_src WHERE id < 60000");
+        AURRY_EXPECT_TRUE(pin_keep_res.has_value());
+        if (!pin_keep_res.has_value()) return;
+        PrefixMemoPin pin_keep = std::move(pin_keep_res.value());
+
+        // 写入 2 个未 Pin 的大记忆表触发 >8MB 内存压力
+        const std::string unpinned_1 = "SELECT id, payload FROM mem_press_src WHERE id >= 10000 AND id < 90000";
+        const std::string unpinned_2 = "SELECT id, payload FROM mem_press_src WHERE id >= 20000 AND id < 100000";
+        AURRY_EXPECT_TRUE(engine->ensure_prefix_memo_sync(unpinned_1).has_value());
+        AURRY_EXPECT_TRUE(engine->ensure_prefix_memo_sync(unpinned_2).has_value());
+
+        // 再写入一个新记忆表（触发 25% 内存压力检查）
+        auto pin_new_res = engine->ensure_prefix_memo_pinned_sync(
+            "SELECT id, payload FROM mem_press_src WHERE id >= 30000 AND id < 110000");
+        AURRY_EXPECT_TRUE(pin_new_res.has_value());
+        if (!pin_new_res.has_value()) return;
+        PrefixMemoPin pin_new = std::move(pin_new_res.value());
+
+        // 被 Pin 的表绝不可被内存压力误删
+        AURRY_EXPECT_TRUE(engine->execute_sync("SELECT COUNT(*)::BIGINT FROM " + pin_keep.relation()).has_value());
+        AURRY_EXPECT_TRUE(engine->execute_sync("SELECT COUNT(*)::BIGINT FROM " + pin_new.relation()).has_value());
+    }
+
+    // 3. 高并发压力测试：Interactive / Profile / Sql 三泳道并发读取被 Pin 的 __aurry_memo，
+    //    同时另一线程持续触发 LRU 驱逐、epoch 递增与 clear_prefix_memos()
+    {
+        auto engine = create_duckdb_engine();
+        AURRY_EXPECT_TRUE(engine->execute_ddl(
+            "CREATE TABLE stress_src AS "
+            "SELECT i::BIGINT AS id, (i % 10)::INT AS bucket, (i * 3)::BIGINT AS score "
+            "FROM range(5000) t(i);").has_value());
+
+        std::atomic<bool> stop{false};
+        std::atomic<int> churn_ops{0};
+        std::thread churn_thread([&]() {
+            int iter = 0;
+            while (!stop.load(std::memory_order_relaxed)) {
+                const int mod = iter % 5;
+                if (mod == 0) {
+                    engine->clear_prefix_memos();
+                } else if (mod == 1) {
+                    (void)engine->execute_ddl(
+                        "CREATE OR REPLACE TABLE stress_epoch_t AS SELECT " + std::to_string(iter) + " AS v;");
+                } else {
+                    (void)engine->ensure_prefix_memo_sync(
+                        "SELECT id, score FROM stress_src WHERE id < " + std::to_string(500 + (iter % 20) * 100));
+                }
+                ++iter;
+                churn_ops.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+
+        int successful_rounds = 0;
+        for (int round = 0; round < 18; ++round) {
+            const std::string target_sql =
+                "SELECT id, bucket, score FROM stress_src WHERE bucket = " + std::to_string(round % 10);
+            Result<PrefixMemoPin> pin_res = Error::make(ErrorCode::Cancelled, "init");
+            if (round % 2 == 0) {
+                pin_res = engine->ensure_prefix_memo_pinned_sync(target_sql);
+            } else {
+                std::promise<Result<PrefixMemoPin>> pm;
+                auto fm = pm.get_future();
+                (void)engine->submit_ensure_prefix_memo_pinned(
+                    "stress_memo_grp", target_sql,
+                    [&pm](Result<PrefixMemoPin> r) { pm.set_value(std::move(r)); });
+                AURRY_EXPECT_TRUE(fm.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+                pin_res = fm.get();
+            }
+
+            if (!pin_res.has_value()) {
+                // 物化期间若恰逢 churn_thread 递增 epoch，允许 Cancelled，绝不允许其他错误
+                AURRY_EXPECT_EQ(static_cast<int>(pin_res.error().code),
+                                static_cast<int>(ErrorCode::Cancelled));
+                continue;
+            }
+
+            PrefixMemoPin pin = std::move(pin_res.value());
+            const std::string q_memo = "SELECT COUNT(*)::BIGINT AS c FROM " + pin.relation();
+
+            std::promise<Result<QueryPage>> p1;
+            std::promise<Result<QueryResultTable>> p2, p3;
+            auto f1 = p1.get_future();
+            auto f2 = p2.get_future();
+            auto f3 = p3.get_future();
+
+            (void)engine->submit_page(
+                QueryLane::Interactive, "stress_r1_" + std::to_string(round), q_memo, 0, 10, false,
+                [&p1](Result<QueryPage> r) { p1.set_value(std::move(r)); });
+            (void)engine->submit_query(
+                QueryLane::Profile, "stress_r2_" + std::to_string(round), q_memo, 10,
+                [&p2](Result<QueryResultTable> r) { p2.set_value(std::move(r)); });
+            (void)engine->submit_query(
+                QueryLane::Sql, "stress_r3_" + std::to_string(round), q_memo, 10,
+                [&p3](Result<QueryResultTable> r) { p3.set_value(std::move(r)); });
+
+            AURRY_EXPECT_TRUE(f1.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+            AURRY_EXPECT_TRUE(f2.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+            AURRY_EXPECT_TRUE(f3.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+
+            auto r1 = f1.get();
+            auto r2 = f2.get();
+            auto r3 = f3.get();
+            // 持有 Pin 期间，任何泳道绝不可出现 Catalog/表不存在错误
+            AURRY_EXPECT_TRUE(r1.has_value());
+            AURRY_EXPECT_TRUE(r2.has_value());
+            AURRY_EXPECT_TRUE(r3.has_value());
+            if (r1.has_value() && r2.has_value() && r3.has_value()) {
+                AURRY_EXPECT_EQ(r1->rows[0][0].text, std::string("500"));
+                AURRY_EXPECT_EQ(r2->rows[0][0].text, std::string("500"));
+                AURRY_EXPECT_EQ(r3->rows[0][0].text, std::string("500"));
+                ++successful_rounds;
+            }
+            // Pin 在作用域末尾释放，触发延迟 DROP
+        }
+
+        stop.store(true, std::memory_order_relaxed);
+        churn_thread.join();
+        AURRY_EXPECT_TRUE(churn_ops.load() > 0);
+        AURRY_EXPECT_TRUE(successful_rounds > 0);
+    }
+}
+
+void test_ast_sql_classification_and_multistatement_writes(const std::string& tmp_dir) {
+    auto engine = create_duckdb_engine();
+    const std::string ws_path = (fs::path(tmp_dir) / "ast_classify.aurrydb").string();
+    AURRY_EXPECT_TRUE(engine->save_as(ws_path).has_value());
+    AURRY_EXPECT_FALSE(engine->workspace_info().dirty);
+
+    auto reset_clean = [&]() {
+        AURRY_EXPECT_TRUE(engine->save_as(ws_path).has_value());
+        AURRY_EXPECT_FALSE(engine->workspace_info().dirty);
+    };
+
+    // 1. 纯只读语句（含多语句 SELECT、WITH、EXPLAIN SELECT）不置 dirty 且不递增 mutation_epoch
+    {
+        const uint64_t ep0 = engine->mutation_epoch();
+        AURRY_EXPECT_TRUE(engine->execute_sync("SELECT 1; WITH c AS (SELECT 2 AS v) SELECT * FROM c;").has_value());
+        AURRY_EXPECT_TRUE(engine->execute_sync("EXPLAIN SELECT 1;").has_value());
+
+        std::promise<Result<QueryResultTable>> p_ro;
+        auto f_ro = p_ro.get_future();
+        (void)engine->submit_query(
+            QueryLane::Sql, "ast_ro", "SELECT 1; SELECT 2;", 10,
+            [&p_ro](Result<QueryResultTable> r) { p_ro.set_value(std::move(r)); });
+        AURRY_EXPECT_TRUE(f_ro.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        AURRY_EXPECT_TRUE(f_ro.get().has_value());
+
+        auto s_ro = engine->stream_query(
+            "WITH x AS (SELECT 42 AS a) SELECT * FROM x;",
+            [](const std::vector<ColumnSchema>&) { return Result<void>::ok(); },
+            [](const std::vector<std::vector<CellValue>>&) { return Result<void>::ok(); });
+        AURRY_EXPECT_TRUE(s_ro.has_value());
+
+        AURRY_EXPECT_FALSE(engine->workspace_info().dirty);
+        AURRY_EXPECT_EQ(engine->mutation_epoch(), ep0);
+    }
+
+    // 2. execute_sync：以 SELECT / WITH 开头的多语句写脚本（CREATE / INSERT / UPDATE / DELETE / DROP）
+    {
+        const std::vector<std::string> write_scripts = {
+            "SELECT 1; CREATE TABLE ast_t1 (id INT, name VARCHAR);",
+            "WITH seed AS (SELECT 10 AS v) SELECT * FROM seed; INSERT INTO ast_t1 VALUES (10, 'a'), (20, 'b');",
+            "SELECT * FROM ast_t1; UPDATE ast_t1 SET name = 'updated' WHERE id = 10;",
+            "WITH f AS (SELECT 20 AS v) SELECT * FROM f; DELETE FROM ast_t1 WHERE id = 20;",
+            "SELECT COUNT(*) FROM ast_t1; DROP TABLE ast_t1;"
+        };
+        for (const auto& script : write_scripts) {
+            reset_clean();
+            const uint64_t ep = engine->mutation_epoch();
+            auto res = engine->execute_sync(script);
+            AURRY_EXPECT_TRUE(res.has_value());
+            AURRY_EXPECT_TRUE(engine->workspace_info().dirty);
+            AURRY_EXPECT_TRUE(engine->mutation_epoch() > ep);
+        }
+    }
+
+    // 3. submit_query（异步）：以 SELECT / WITH 开头的多语句写脚本正确置 dirty + 递增 epoch
+    {
+        const std::vector<std::string> async_scripts = {
+            "SELECT 1; CREATE TABLE ast_async_t (id INT);",
+            "WITH c AS (SELECT 7 AS v) SELECT * FROM c; INSERT INTO ast_async_t VALUES (7);",
+            "SELECT 1; UPDATE ast_async_t SET id = 8 WHERE id = 7;",
+            "WITH c AS (SELECT 8 AS v) SELECT * FROM c; DELETE FROM ast_async_t WHERE id = 8;",
+            "SELECT 1; DROP TABLE ast_async_t;"
+        };
+        for (size_t i = 0; i < async_scripts.size(); ++i) {
+            reset_clean();
+            const uint64_t ep = engine->mutation_epoch();
+            std::promise<Result<QueryResultTable>> p;
+            auto f = p.get_future();
+            (void)engine->submit_query(
+                QueryLane::Sql, "ast_async_" + std::to_string(i), async_scripts[i], 100,
+                [&p](Result<QueryResultTable> r) { p.set_value(std::move(r)); });
+            AURRY_EXPECT_TRUE(f.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+            auto res = f.get();
+            AURRY_EXPECT_TRUE(res.has_value());
+            AURRY_EXPECT_TRUE(engine->workspace_info().dirty);
+            AURRY_EXPECT_TRUE(engine->mutation_epoch() > ep);
+        }
+    }
+
+    // 4. stream_query：以 SELECT / WITH 开头的多语句写脚本正确置 dirty + 递增 epoch
+    {
+        reset_clean();
+        const uint64_t ep1 = engine->mutation_epoch();
+        auto sr1 = engine->stream_query(
+            "SELECT 1; CREATE TABLE ast_stream_t (id INT); INSERT INTO ast_stream_t VALUES (1);",
+            [](const std::vector<ColumnSchema>&) { return Result<void>::ok(); },
+            [](const std::vector<std::vector<CellValue>>&) { return Result<void>::ok(); });
+        AURRY_EXPECT_TRUE(sr1.has_value());
+        AURRY_EXPECT_TRUE(engine->workspace_info().dirty);
+        AURRY_EXPECT_TRUE(engine->mutation_epoch() > ep1);
+
+        reset_clean();
+        const uint64_t ep2 = engine->mutation_epoch();
+        auto sr2 = engine->stream_query(
+            "WITH c AS (SELECT 1) SELECT * FROM c; DROP TABLE ast_stream_t;",
+            [](const std::vector<ColumnSchema>&) { return Result<void>::ok(); },
+            [](const std::vector<std::vector<CellValue>>&) { return Result<void>::ok(); });
+        AURRY_EXPECT_TRUE(sr2.has_value());
+        AURRY_EXPECT_TRUE(engine->workspace_info().dirty);
+        AURRY_EXPECT_TRUE(engine->mutation_epoch() > ep2);
+    }
+
+    // 5. 多语句写脚本中途失败时保守调用 mark_dirty() 使过期 memo 自动失效
+    {
+        reset_clean();
+        const std::string memo_sql = "SELECT 123 AS v";
+        AURRY_EXPECT_TRUE(engine->ensure_prefix_memo_sync(memo_sql).has_value());
+        AURRY_EXPECT_TRUE(engine->lookup_prefix_memo(memo_sql).has_value());
+        const uint64_t ep = engine->mutation_epoch();
+
+        auto partial = engine->execute_sync(
+            "SELECT 1; CREATE TABLE ast_partial_t (id INT); SELECT * FROM definitely_missing_table_xyz;");
+        AURRY_EXPECT_FALSE(partial.has_value());
+        AURRY_EXPECT_TRUE(engine->workspace_info().dirty);
+        AURRY_EXPECT_TRUE(engine->mutation_epoch() > ep);
+        AURRY_EXPECT_FALSE(engine->lookup_prefix_memo(memo_sql).has_value());
+    }
+
+    // 6. 并发 submit_query 跨多泳道写脚本通过 write_mutex_ 严格串行化
+    {
+        AURRY_EXPECT_TRUE(engine->execute_ddl("CREATE TABLE ast_serial_t (k INT);").has_value());
+        constexpr int kWrites = 20;
+        std::vector<std::promise<Result<QueryResultTable>>> promises(kWrites);
+        std::vector<std::future<Result<QueryResultTable>>> futures;
+        futures.reserve(kWrites);
+        const QueryLane lanes[4] = {
+            QueryLane::Interactive, QueryLane::Profile, QueryLane::Sql, QueryLane::CatalogIo};
+
+        for (int i = 0; i < kWrites; ++i) {
+            futures.push_back(promises[static_cast<size_t>(i)].get_future());
+            const std::string sql =
+                "WITH w AS (SELECT " + std::to_string(i) + " AS n) SELECT * FROM w; "
+                "INSERT INTO ast_serial_t VALUES (" + std::to_string(i) + ");";
+            (void)engine->submit_query(
+                lanes[i % 4], "ast_serial_" + std::to_string(i), sql, 10,
+                [&promises, i](Result<QueryResultTable> r) {
+                    promises[static_cast<size_t>(i)].set_value(std::move(r));
+                });
+        }
+        for (int i = 0; i < kWrites; ++i) {
+            AURRY_EXPECT_TRUE(futures[static_cast<size_t>(i)].wait_for(std::chrono::seconds(5)) ==
+                              std::future_status::ready);
+            auto r = futures[static_cast<size_t>(i)].get();
+            AURRY_EXPECT_TRUE(r.has_value());
+        }
+        auto cnt = engine->execute_sync("SELECT COUNT(*)::BIGINT FROM ast_serial_t");
+        AURRY_EXPECT_TRUE(cnt.has_value());
+        if (cnt.has_value() && !cnt->rows.empty()) {
+            AURRY_EXPECT_EQ(cnt->rows[0][0].text, std::to_string(kWrites));
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1817,6 +2194,8 @@ int main() {
     test_one_million_row_benchmark();
     test_v5_reactive_engine_upgrades(tmp_dir);
     test_v5_duckdb_superpowers_track_b(tmp_dir);
+    test_memo_pinning_eviction_and_concurrency();
+    test_ast_sql_classification_and_multistatement_writes(tmp_dir);
 
     std::error_code ec;
     fs::remove_all(tmp_dir, ec);
