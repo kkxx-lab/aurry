@@ -1,6 +1,7 @@
 # Build outputs & CMake artifacts
 build/
 out/
+artifacts/
 .cache/
 compile_commands.json
 CMakeUserPresets.json

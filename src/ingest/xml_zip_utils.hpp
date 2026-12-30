@@ -5,9 +5,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <locale.h>
 #include <string>
 #include <string_view>
+#if defined(__APPLE__)
 #include <xlocale.h>
+#endif
 
 namespace aurry::ingest_detail {
 

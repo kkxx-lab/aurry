@@ -266,6 +266,11 @@ aurry_add_unit_test(test_cpp26_qt6 tests/test_cpp26_qt6.cpp aurry_ui_grid Qt6::T
 aurry_add_unit_test(test_ui_grid tests/test_ui_grid.cpp aurry_ui_grid Qt6::Test)
 aurry_add_unit_test(test_ui_studio tests/test_ui_studio.cpp aurry_ui_studio Qt6::Test)
 
+# 自动化 55+ 张全页面/全操作离屏截图矩阵工具（供 CI 与 Stitch Loop 视觉验收）
+add_executable(aurry_capture_matrix tests/capture_ui_matrix.cpp)
+target_include_directories(aurry_capture_matrix PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(aurry_capture_matrix PRIVATE aurry_ui_studio Qt6::Test)
+
 set_tests_properties(test_cpp26_qt6 test_ui_grid test_ui_studio PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )

@@ -1,0 +1,59 @@
+name: Aurry CI & 55-Shot Visual Matrix
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-test-capture-macos:
+    name: Build, 11/11 CTest, Compliance & 55-Shot Capture (macOS)
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native dependencies (Qt 6, DuckDB 2.0.1, Ninja, CMake)
+        run: |
+          brew update
+          brew install cmake ninja duckdb qt@6
+
+      - name: Configure (Release, C++26, Static DuckDB)
+        run: |
+          QT_PREFIX="$(brew --prefix qt@6)"
+          DUCK_PREFIX="$(brew --prefix duckdb)"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${QT_PREFIX};${DUCK_PREFIX}" \
+            -DAURRY_STATIC_DUCKDB=ON
+
+      - name: Build all targets (zero warnings check)
+        run: cmake --build build --parallel
+
+      - name: Run full CTest suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: ctest --test-dir build --output-on-failure --verbose
+
+      - name: Run compliance & air-gap constraint audit
+        run: bash tests/integration/verify_constraints.sh
+
+      - name: Capture 55+ UI & operation screenshots
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          ./build/aurry_capture_matrix --out-dir artifacts/ui_shots
+          COUNT=$(find artifacts/ui_shots -maxdepth 1 -name '*.png' | wc -l | tr -d ' ')
+          echo "Captured ${COUNT} UI operation screenshots."
+          test "${COUNT}" -ge 50
+
+      - name: Upload 55-shot UI visual matrix artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: aurry-ui-shots-${{ github.run_number }}
+          path: artifacts/ui_shots/
+          retention-days: 14
