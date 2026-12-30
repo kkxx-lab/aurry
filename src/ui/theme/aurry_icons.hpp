@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ui/common/hidpi_paint.hpp"
+#include "ui/theme/o3_palette.hpp"
 #include "ui/theme/theme_manager.hpp"
 
 #include <QColor>
@@ -880,7 +881,7 @@ inline QPixmap renderIconPixmap(IconId id, const QColor& color, int logicalPx = 
     const int physPx = std::max(1, static_cast<int>(std::lround(static_cast<qreal>(px) * dpr)));
     pix = QPixmap(physPx, physPx);
     pix.setDevicePixelRatio(dpr);
-    pix.fill(Qt::transparent);
+    pix.fill(o3::toColor(o3::kTransparent));
 
     QPainter painter(&pix);
     painter.setRenderHint(QPainter::Antialiasing, true);
@@ -926,7 +927,7 @@ inline QPixmap renderBrandMark(int logicalPx = 28, qreal dprOverride = 0.0) {
     const int physPx = std::max(1, static_cast<int>(std::lround(static_cast<qreal>(px) * dpr)));
     pix = QPixmap(physPx, physPx);
     pix.setDevicePixelRatio(dpr);
-    pix.fill(Qt::transparent);
+    pix.fill(o3::toColor(o3::kTransparent));
 
     QPainter p(&pix);
     p.setRenderHint(QPainter::Antialiasing, true);

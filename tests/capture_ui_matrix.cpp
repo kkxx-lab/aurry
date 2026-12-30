@@ -14,6 +14,7 @@
 #include "ui/studio/step_editors.hpp"
 #include "ui/studio/table_diff_view.hpp"
 #include "ui/theme/aurry_controls.hpp"
+#include "ui/theme/o3_palette.hpp"
 #include "ui/theme/theme_manager.hpp"
 
 #include <QAbstractItemView>
@@ -25,6 +26,7 @@
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
+#include <QImage>
 #include <QItemSelectionModel>
 #include <QKeyEvent>
 #include <QLineEdit>
@@ -42,6 +44,7 @@
 #include <QTreeWidget>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -52,13 +55,198 @@ using namespace aurry::ui;
 
 namespace {
 
+struct ShotO3Audit {
+    bool o3Verified = false;
+    bool darkCanvas = false;
+    double meanLuminance = 0.0;
+    double lightPixelRatio = 0.0;
+    double darkPixelRatio = 0.0;
+    double o3PaletteMatchRatio = 0.0;
+    double o3SurfaceRatio = 0.0;
+    double legacyDriftRatio = 0.0;
+};
+
 struct ShotRecord {
     QString filename;
     QString category;
     QString description;
     int width = 0;
     int height = 0;
+    ShotO3Audit audit;
 };
+
+inline int rgbChebyshevDist(QRgb a, QRgb b) noexcept {
+    const int dr = std::abs(qRed(a) - qRed(b));
+    const int dg = std::abs(qGreen(a) - qGreen(b));
+    const int db = std::abs(qBlue(a) - qBlue(b));
+    return std::max({dr, dg, db});
+}
+
+inline QRgb lerpRgbChannel(QRgb a, QRgb b, double t) noexcept {
+    const int r = static_cast<int>(std::lround(qRed(a) * (1.0 - t) + qRed(b) * t));
+    const int g = static_cast<int>(std::lround(qGreen(a) * (1.0 - t) + qGreen(b) * t));
+    const int bl = static_cast<int>(std::lround(qBlue(a) * (1.0 - t) + qBlue(b) * t));
+    return qRgb(r, g, bl);
+}
+
+ShotO3Audit auditImageForO3(const QImage& rawImg) {
+    ShotO3Audit res;
+    if (rawImg.isNull() || rawImg.width() <= 0 || rawImg.height() <= 0) {
+        res.darkCanvas = true;
+        return res;
+    }
+
+    const QImage img = (rawImg.format() == QImage::Format_ARGB32)
+                           ? rawImg
+                           : rawImg.convertToFormat(QImage::Format_ARGB32);
+
+    // Canonical Origami O3 surfaces (including scrim-composited Paper/White)
+    static const std::array<QRgb, 7> kO3LightSurfaces = {
+        o3::kPaper,
+        o3::kWhite,
+        o3::kWheat,
+        o3::kBlack5,
+        o3::kBlack10,
+        o3::blendOver(o3::kScrimOverlay, o3::kPaper),
+        o3::blendOver(o3::kScrimOverlay, o3::kWhite),
+    };
+
+    // Canonical Origami O3 tokens + key alpha-composited states + accent AA midpoints
+    static const std::vector<QRgb> kO3ReferenceColors = []() {
+        std::vector<QRgb> refs = {
+            o3::kPaper,       o3::kWhite,       o3::kWheat,        o3::kBlack5,
+            o3::kBlack10,     o3::kSky,         o3::kTeal100,      o3::kJade100,
+            o3::kMandarin100, o3::kClaret100,   o3::kBlack90,      o3::kBlack80,
+            o3::kBlack70,     o3::kBlack60,     o3::kBlack30,      o3::kBlack20,
+            o3::kSlate,       o3::kTeal,        o3::kTeal40,       o3::kOxford,
+            o3::kOxford50,    o3::kClaret,      o3::kClaret40,     o3::kCrimson,
+            o3::kJade,        o3::kJade40,      o3::kMandarin,     o3::kMandarin40,
+            o3::kVelvet,
+        };
+        const std::array<QRgb, 2> bases = {o3::kPaper, o3::kWhite};
+        const std::array<QRgb, 7> overlays = {
+            o3::kScrimOverlay,
+            o3::kSearchMatchActive,
+            o3::kSearchMatchInactive,
+            o3::kScrollHandle,
+            o3::kScrollHandleHover,
+            o3::kSegmentHoverWash,
+            o3::kTealFocusRing,
+        };
+        for (const QRgb base : bases) {
+            for (const QRgb ov : overlays) {
+                refs.push_back(o3::blendOver(ov, base));
+            }
+        }
+        // Standard Qt font/vector anti-aliasing midpoints between O3 accents and light surfaces
+        const std::array<QRgb, 7> accents = {
+            o3::kTeal, o3::kOxford, o3::kClaret, o3::kCrimson,
+            o3::kJade, o3::kMandarin, o3::kVelvet,
+        };
+        for (const QRgb base : bases) {
+            for (const QRgb acc : accents) {
+                refs.push_back(lerpRgbChannel(acc, base, 0.25));
+                refs.push_back(lerpRgbChannel(acc, base, 0.50));
+                refs.push_back(lerpRgbChannel(acc, base, 0.75));
+            }
+        }
+        return refs;
+    }();
+
+    // Legacy Alabaster-Zinc / Cobalt-Iris sentinel signatures (must not dominate canvas)
+    static constexpr std::array<QRgb, 3> kLegacyDriftSentinels = {
+        qRgb(0xF4, 0xF5, 0xF7), // legacy Alabaster-Zinc cool canvas
+        qRgb(0x2E, 0x5B, 0xFF), // legacy Cobalt-Iris primary accent
+        qRgb(0x2E, 0x60, 0xDA), // legacy Cobalt-Iris secondary accent
+    };
+
+    const int w = img.width();
+    const int h = img.height();
+    uint64_t totalPixels = 0;
+    uint64_t lightPixels = 0;
+    uint64_t darkPixels = 0;
+    uint64_t o3MatchedPixels = 0;
+    uint64_t o3SurfacePixels = 0;
+    uint64_t legacyDriftPixels = 0;
+    double lumSum = 0.0;
+
+    for (int y = 0; y < h; ++y) {
+        const auto* row = reinterpret_cast<const QRgb*>(img.constScanLine(y));
+        for (int x = 0; x < w; ++x) {
+            const QRgb rawPx = row[x];
+            const QRgb px = (qAlpha(rawPx) >= 255) ? rawPx : o3::blendOver(rawPx, o3::kPaper);
+            ++totalPixels;
+
+            const double lum = o3::relativeLuminance(px);
+            lumSum += lum;
+            if (lum >= 0.50) ++lightPixels;
+            if (lum < 0.18) ++darkPixels;
+
+            bool isLegacy = false;
+            for (const QRgb leg : kLegacyDriftSentinels) {
+                if (rgbChebyshevDist(px, leg) <= 4) {
+                    isLegacy = true;
+                    break;
+                }
+            }
+            if (isLegacy) {
+                ++legacyDriftPixels;
+            }
+
+            bool isO3Surface = false;
+            for (const QRgb surf : kO3LightSurfaces) {
+                if (rgbChebyshevDist(px, surf) <= 10) {
+                    isO3Surface = true;
+                    break;
+                }
+            }
+            if (isO3Surface) {
+                ++o3SurfacePixels;
+                ++o3MatchedPixels;
+                continue;
+            }
+
+            // Warm-neutral / achromatic anti-aliasing ramp (tolerates Qt font subpixel AA & shadows)
+            const int r = qRed(px);
+            const int g = qGreen(px);
+            const int b = qBlue(px);
+            const int chroma = std::max({r, g, b}) - std::min({r, g, b});
+            if (!isLegacy && chroma <= 32 && r >= b - 8) {
+                ++o3MatchedPixels;
+                continue;
+            }
+
+            bool matchedRef = false;
+            for (const QRgb ref : kO3ReferenceColors) {
+                if (rgbChebyshevDist(px, ref) <= 12) {
+                    matchedRef = true;
+                    break;
+                }
+            }
+            if (matchedRef) {
+                ++o3MatchedPixels;
+            }
+        }
+    }
+
+    if (totalPixels == 0) {
+        res.darkCanvas = true;
+        return res;
+    }
+
+    const double invTotal = 1.0 / static_cast<double>(totalPixels);
+    res.meanLuminance = lumSum * invTotal;
+    res.lightPixelRatio = static_cast<double>(lightPixels) * invTotal;
+    res.darkPixelRatio = static_cast<double>(darkPixels) * invTotal;
+    res.o3PaletteMatchRatio = static_cast<double>(o3MatchedPixels) * invTotal;
+    res.o3SurfaceRatio = static_cast<double>(o3SurfacePixels) * invTotal;
+    res.legacyDriftRatio = static_cast<double>(legacyDriftPixels) * invTotal;
+
+    res.darkCanvas = (res.meanLuminance < 0.35 || res.darkPixelRatio > 0.50 || res.lightPixelRatio < 0.25);
+    res.o3Verified = (!res.darkCanvas && res.o3PaletteMatchRatio >= 0.70 &&
+                      res.o3SurfaceRatio >= 0.25 && res.legacyDriftRatio < 0.05);
+    return res;
+}
 
 void pumpEventsMs(int ms) {
     QElapsedTimer t;
@@ -224,39 +412,96 @@ public:
 
     [[nodiscard]] const std::vector<ShotRecord>& records() const noexcept { return records_; }
 
+    [[nodiscard]] size_t darkCanvasRegressionCount() const noexcept {
+        size_t count = 0;
+        for (const auto& r : records_) {
+            if (r.audit.darkCanvas) ++count;
+        }
+        return count;
+    }
+
+    [[nodiscard]] size_t paletteDriftRegressionCount() const noexcept {
+        size_t count = 0;
+        for (const auto& r : records_) {
+            if (!r.audit.o3Verified) ++count;
+        }
+        return count;
+    }
+
+    [[nodiscard]] bool allShotsO3Verified() const noexcept {
+        return !records_.empty() && darkCanvasRegressionCount() == 0 &&
+               paletteDriftRegressionCount() == 0;
+    }
+
     void writeReports() const {
-        // 1. manifest.json
+        const size_t darkRegressions = darkCanvasRegressionCount();
+        const size_t driftRegressions = paletteDriftRegressionCount();
+        const bool auditPassed = records_.size() >= 50 && darkRegressions == 0 && driftRegressions == 0;
+
+        // 1. manifest.json (with per-shot O3 palette & dark-canvas verification metadata)
         QFile mf(outDir_.filePath(QStringLiteral("manifest.json")));
         if (mf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
             QTextStream ts(&mf);
-            ts << "{\n  \"count\": " << records_.size() << ",\n  \"screenshots\": [\n";
+            ts << "{\n"
+               << "  \"count\": " << records_.size() << ",\n"
+               << "  \"min_required\": 50,\n"
+               << "  \"theme\": \"origami-o3-light\",\n"
+               << "  \"o3_audit_passed\": " << (auditPassed ? "true" : "false") << ",\n"
+               << "  \"dark_canvas_regressions\": " << darkRegressions << ",\n"
+               << "  \"palette_drift_regressions\": " << driftRegressions << ",\n"
+               << "  \"screenshots\": [\n";
             for (size_t i = 0; i < records_.size(); ++i) {
                 const auto& r = records_[i];
-                ts << "    {\"file\": \"" << r.filename << "\", \"category\": \"" << r.category
-                   << "\", \"description\": \"" << r.description << "\", \"width\": " << r.width
-                   << ", \"height\": " << r.height << "}"
-                   << (i + 1 < records_.size() ? "," : "") << "\n";
+                ts << "    {\"file\": \"" << r.filename
+                   << "\", \"category\": \"" << r.category
+                   << "\", \"description\": \"" << r.description
+                   << "\", \"width\": " << r.width
+                   << ", \"height\": " << r.height
+                   << ", \"o3_verified\": " << (r.audit.o3Verified ? "true" : "false")
+                   << ", \"dark_canvas\": " << (r.audit.darkCanvas ? "true" : "false")
+                   << ", \"mean_luminance\": " << QString::number(r.audit.meanLuminance, 'f', 4)
+                   << ", \"light_pixel_ratio\": " << QString::number(r.audit.lightPixelRatio, 'f', 4)
+                   << ", \"dark_pixel_ratio\": " << QString::number(r.audit.darkPixelRatio, 'f', 4)
+                   << ", \"o3_palette_match_ratio\": " << QString::number(r.audit.o3PaletteMatchRatio, 'f', 4)
+                   << ", \"o3_surface_ratio\": " << QString::number(r.audit.o3SurfaceRatio, 'f', 4)
+                   << ", \"legacy_drift_ratio\": " << QString::number(r.audit.legacyDriftRatio, 'f', 4)
+                   << "}" << (i + 1 < records_.size() ? "," : "") << "\n";
             }
             ts << "  ]\n}\n";
         }
 
-        // 2. index.html contact sheet
+        // 2. index.html contact sheet styled dynamically from ThemeManager::instance().palette()
+        const auto& pal = ThemeManager::instance().palette();
         QFile hf(outDir_.filePath(QStringLiteral("index.html")));
         if (hf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
             QTextStream ts(&hf);
             ts << "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
-               << "<title>Aurry UI Operation Matrix (" << records_.size() << " shots)</title>"
-               << "<style>body{font-family:system-ui,-apple-system,sans-serif;background:#f4f5f7;color:#111318;margin:24px;}"
+               << "<title>Aurry Origami O3 UI Operation Matrix (" << records_.size() << " shots)</title>"
+               << "<style>body{font-family:system-ui,-apple-system,sans-serif;background:"
+               << pal.bg_canvas.name() << ";color:" << pal.text_primary.name() << ";margin:24px;}"
                << "h1{font-size:20px;margin:0 0 16px;} .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(440px,1fr));gap:16px;}"
-               << ".card{background:#fff;border:1px solid #e5e7eb;border-radius:10px;overflow:hidden;}"
-               << ".card img{width:100%;display:block;border-bottom:1px solid #e5e7eb;}"
-               << ".meta{padding:10px 12px;font-size:13px;} .tag{color:#6a6d73;font-size:12px;margin-right:8px;}</style></head><body>"
-               << "<h1>Aurry UI Operation Matrix — " << records_.size() << " Screenshots</h1><div class=\"grid\">\n";
+               << ".card{background:" << pal.bg_surface.name() << ";border:1px solid "
+               << pal.border_hairline.name() << ";border-radius:10px;overflow:hidden;}"
+               << ".card img{width:100%;display:block;border-bottom:1px solid "
+               << pal.border_hairline.name() << ";}"
+               << ".meta{padding:10px 12px;font-size:13px;} .tag{color:"
+               << pal.text_muted.name() << ";font-size:12px;margin-right:8px;}"
+               << ".badge-pass{display:inline-block;padding:1px 6px;border-radius:4px;font-size:11px;font-weight:600;background:"
+               << pal.semantic_added_bg.name() << ";color:" << pal.semantic_added.name() << ";margin-left:6px;}"
+               << ".badge-fail{display:inline-block;padding:1px 6px;border-radius:4px;font-size:11px;font-weight:600;background:"
+               << pal.semantic_removed_bg.name() << ";color:" << pal.semantic_removed.name() << ";margin-left:6px;}"
+               << "</style></head><body>"
+               << "<h1>Aurry Origami O3 UI Operation Matrix — " << records_.size()
+               << " Screenshots</h1><div class=\"grid\">\n";
             for (const auto& r : records_) {
                 ts << "<div class=\"card\"><a href=\"" << r.filename << "\"><img src=\"" << r.filename
                    << "\" loading=\"lazy\"></a><div class=\"meta\"><span class=\"tag\">[" << r.category
-                   << "]</span><strong>" << r.filename << "</strong><br>" << r.description
-                   << " (" << r.width << "×" << r.height << ")</div></div>\n";
+                   << "]</span><strong>" << r.filename << "</strong>"
+                   << "<span class=\"" << (r.audit.o3Verified ? "badge-pass\">O3 PASS" : "badge-fail\">O3 FAIL")
+                   << "</span><br>" << r.description
+                   << " (" << r.width << "×" << r.height
+                   << ", L=" << QString::number(r.audit.meanLuminance, 'f', 2)
+                   << ", O3=" << QString::number(r.audit.o3PaletteMatchRatio * 100.0, 'f', 1) << "%)</div></div>\n";
             }
             ts << "</div></body></html>\n";
         }
@@ -267,7 +512,16 @@ private:
                     const QString& category, const QString& desc) {
         const QString fullPath = outDir_.filePath(filename);
         if (!pm.isNull() && pm.save(fullPath)) {
-            records_.push_back(ShotRecord{filename, category, desc, pm.width(), pm.height()});
+            const ShotO3Audit audit = auditImageForO3(pm.toImage());
+            records_.push_back(ShotRecord{filename, category, desc, pm.width(), pm.height(), audit});
+            if (!audit.o3Verified) {
+                std::fprintf(stderr,
+                             "[capture_ui_matrix] FAIL O3 audit for %s: dark_canvas=%d mean_lum=%.3f "
+                             "light=%.3f dark=%.3f o3_match=%.3f o3_surf=%.3f legacy_drift=%.3f\n",
+                             filename.toUtf8().constData(), audit.darkCanvas ? 1 : 0,
+                             audit.meanLuminance, audit.lightPixelRatio, audit.darkPixelRatio,
+                             audit.o3PaletteMatchRatio, audit.o3SurfaceRatio, audit.legacyDriftRatio);
+            }
         } else {
             std::fprintf(stderr, "[capture_ui_matrix] WARN: failed to save %s\n",
                          filename.toUtf8().constData());
@@ -981,7 +1235,22 @@ int main(int argc, char* argv[]) {
     }
 
     cap.writeReports();
-    std::fprintf(stdout, "[capture_ui_matrix] Captured %zu screenshots into %s\n",
-                 cap.records().size(), outDir.absolutePath().toUtf8().constData());
-    return cap.records().size() >= 55 ? 0 : 2;
+    std::fprintf(stdout,
+                 "[capture_ui_matrix] Captured %zu single-light screenshots into %s "
+                 "(dark_canvas_regressions=%zu, palette_drift_regressions=%zu)\n",
+                 cap.records().size(), outDir.absolutePath().toUtf8().constData(),
+                 cap.darkCanvasRegressionCount(), cap.paletteDriftRegressionCount());
+    if (cap.records().size() < 50) {
+        std::fprintf(stderr, "[capture_ui_matrix] ERROR: captured %zu screenshots (< 50 required)\n",
+                     cap.records().size());
+        return 2;
+    }
+    if (!cap.allShotsO3Verified()) {
+        std::fprintf(stderr,
+                     "[capture_ui_matrix] ERROR: Origami O3 pixel audit failed "
+                     "(dark_canvas_regressions=%zu, palette_drift_regressions=%zu)\n",
+                     cap.darkCanvasRegressionCount(), cap.paletteDriftRegressionCount());
+        return 3;
+    }
+    return 0;
 }

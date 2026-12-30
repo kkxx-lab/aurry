@@ -14,6 +14,7 @@
 #include "ui/studio/pipeline_panel.hpp"
 #include "ui/studio/sql_workbench.hpp"
 #include "ui/studio/table_diff_view.hpp"
+#include "ui/theme/o3_palette.hpp"
 #include "ui/theme/theme_manager.hpp"
 
 #include <QApplication>
@@ -484,12 +485,21 @@ int main(int argc, char* argv[]) {
     AURRY_EXPECT_TRUE(win.saveWorkspaceAs(projPath));
     AURRY_EXPECT_TRUE(QFile::exists(projPath));
 
+    const auto* palBeforeReload = &ThemeManager::instance().palette();
     auto engine2 = create_duckdb_engine();
     auto ingest2 = create_ingest_service(engine2.get());
     MainWindow win2(engine2.get(), compiler.get(), ingest2.get());
     AURRY_EXPECT_TRUE(win2.openWorkspaceFile(projPath));
     AURRY_EXPECT_EQ(win2.sheetCount(), 2);
     AURRY_EXPECT_TRUE(win2.activeSheetSql().contains(QStringLiteral("step_3")));
+
+    // 校验 .aurrydb 重载后严格保持不可变单浅色 Origami O3 调色板
+    const auto& palAfterReload = ThemeManager::instance().palette();
+    AURRY_EXPECT_TRUE(&palAfterReload == palBeforeReload);
+    AURRY_EXPECT_EQ(palAfterReload.bg_canvas.rgb(), o3::kPaper);
+    AURRY_EXPECT_EQ(palAfterReload.bg_surface.rgb(), o3::kWhite);
+    AURRY_EXPECT_EQ(palAfterReload.text_primary.rgb(), o3::kBlack80);
+    AURRY_EXPECT_EQ(palAfterReload.accent.rgb(), o3::kTeal);
 
     // 校验 SQL 工作台标签页也完整恢复
     auto* wb2 = win2.findChild<SqlWorkbench*>();

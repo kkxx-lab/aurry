@@ -1049,7 +1049,7 @@ void testMainWindowFullIntegrationAndScreenshots(IQueryEngine* engine,
     AURRY_EXPECT_EQ(win.currentViewMode(), 0);
     AURRY_EXPECT_TRUE(win.thousandSeparatorEnabled());
 
-    // 先在空工作表状态渲染高颜值 Light & Dark Welcome 上下文感知画布截图
+    // 先在空工作表状态渲染高颜值 Origami O3 Light Welcome 上下文感知画布截图
     const QByteArray shotDirEnv = qgetenv("AURRY_CAPTURE_SCREENSHOT_DIR");
     win.refreshCatalog();
     win.show();
@@ -1185,7 +1185,7 @@ void testMainWindowFullIntegrationAndScreenshots(IQueryEngine* engine,
     AURRY_EXPECT_TRUE(win.isInspectorVisible());
     AURRY_EXPECT_EQ(win.currentInspectorTab(), 2);
 
-    // 截图 2 & 3: Light Chart Open & Leica Basalt Dark (含画像 Tab 2) + 1440x900 浮层步骤编辑截图
+    // 截图 2: Origami O3 Light Chart Open + 1440x900 浮层步骤编辑截图
     if (!shotDirEnv.isEmpty()) {
         QDir outDir(QString::fromUtf8(shotDirEnv));
         outDir.mkpath(QStringLiteral("."));

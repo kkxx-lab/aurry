@@ -61,6 +61,153 @@ else
 fi
 
 # ----------------------------------------------------------------------------
+# 2b. Origami O3 色彩静态门禁：src/ui/ 中（除 o3_palette.hpp 外）禁止硬编码颜色
+# ----------------------------------------------------------------------------
+UI_DIR="${SRC_DIR}/ui"
+O3_PALETTE_FILE="${UI_DIR}/theme/o3_palette.hpp"
+
+# 使用 POSIX awk 去除 C/C++ 注释（保留行号与字符串字面量，避免注释中的编号或 XML 命名空间误报）
+strip_cpp_comments_with_lines() {
+    awk '
+    FNR == 1 { in_block = 0; in_raw = 0; }
+    {
+        line = $0
+        n = length(line)
+        out = ""
+        in_str = 0
+        in_chr = 0
+        i = 1
+        while (i <= n) {
+            c = substr(line, i, 1)
+            c2 = (i < n) ? substr(line, i, 2) : ""
+            if (in_block) {
+                if (c2 == "*/") {
+                    in_block = 0
+                    i += 2
+                } else {
+                    i++
+                }
+                continue
+            }
+            if (in_raw) {
+                if (c2 == "/*") {
+                    in_block = 1
+                    i += 2
+                    continue
+                }
+                if (c2 == ")\"") {
+                    in_raw = 0
+                    out = out c2
+                    i += 2
+                    continue
+                }
+                out = out c
+                i++
+                continue
+            }
+            if (in_str) {
+                out = out c
+                if (c == "\\" && i < n) {
+                    out = out substr(line, i + 1, 1)
+                    i += 2
+                    continue
+                }
+                if (c == "\"") {
+                    in_str = 0
+                }
+                i++
+                continue
+            }
+            if (in_chr) {
+                out = out c
+                if (c == "\\" && i < n) {
+                    out = out substr(line, i + 1, 1)
+                    i += 2
+                    continue
+                }
+                if (c == "\047") {
+                    in_chr = 0
+                }
+                i++
+                continue
+            }
+            if (c2 == "//") {
+                break
+            }
+            if (c2 == "/*") {
+                in_block = 1
+                i += 2
+                continue
+            }
+            if (c == "R" && i + 2 <= n && substr(line, i, 3) == "R\"(") {
+                in_raw = 1
+                out = out "R\"("
+                i += 3
+                continue
+            }
+            if (c == "\"") {
+                in_str = 1
+                out = out c
+                i++
+                continue
+            }
+            if (c == "\047") {
+                in_chr = 1
+                out = out c
+                i++
+                continue
+            }
+            out = out c
+            i++
+        }
+        printf "%s:%d:%s\n", FILENAME, FNR, out
+    }
+    ' "$@"
+}
+
+if [[ -d "${UI_DIR}" ]]; then
+    UI_FILES=()
+    UI_NON_PALETTE_FILES=()
+    while IFS= read -r ui_file; do
+        [[ -z "${ui_file}" ]] && continue
+        UI_FILES+=("${ui_file}")
+        if [[ "${ui_file}" != "${O3_PALETTE_FILE}" ]]; then
+            UI_NON_PALETTE_FILES+=("${ui_file}")
+        fi
+    done < <(find "${UI_DIR}" -type f \( -name '*.hpp' -o -name '*.h' -o -name '*.cpp' -o -name '*.cc' \) | sort)
+
+    COLOR_HEX_PATTERN='#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})([^0-9a-zA-Z_]|$)'
+    COLOR_FUNC_PATTERN='(^|[^[:alnum:]_])(rgba?\([[:space:]]*[0-9]|QColor([[:space:]]+[A-Za-z_][A-Za-z0-9_]*)?[[:space:]]*(\(|\{)[[:space:]]*[0-9]|QColor::from(Rgb|Rgba|RgbF|Hsl|HslF|Hsv|HsvF)([^[:alnum:]_]|$)|Qt::(color0|color1|black|white|darkGray|gray|lightGray|red|green|blue|cyan|magenta|yellow|darkRed|darkGreen|darkBlue|darkCyan|darkMagenta|darkYellow|transparent)([^[:alnum:]_]|$)|(lerpColorRgb|blendColor)([^[:alnum:]_]|$))'
+    COLOR_PATTERN="(${COLOR_HEX_PATTERN}|${COLOR_FUNC_PATTERN})"
+
+    COLOR_HITS=""
+    if [[ "${#UI_NON_PALETTE_FILES[@]}" -gt 0 ]]; then
+        COLOR_HITS=$(strip_cpp_comments_with_lines "${UI_NON_PALETTE_FILES[@]}" | grep -E "${COLOR_PATTERN}" || true)
+    fi
+
+    if [[ -n "${COLOR_HITS}" ]]; then
+        fail "在 src/ui/（o3_palette.hpp 之外）检测到禁止的硬编码颜色字面量或颜色构造:\n${COLOR_HITS}"
+    else
+        pass "Origami O3 色彩门禁通过：src/ui/ 除 o3_palette.hpp 外零硬编码颜色/构造"
+    fi
+
+    # ------------------------------------------------------------------------
+    # 2c. 单浅色模式静态门禁：src/ui/ 中禁止深色模式符号回归
+    # ------------------------------------------------------------------------
+    DARK_PATTERN='(^|[^[:alnum:]_])(ThemeMode::Dark|isDark|darkMode|themeToggleBtn|toggleTheme)([^[:alnum:]_]|$)'
+    DARK_HITS=""
+    if [[ "${#UI_FILES[@]}" -gt 0 ]]; then
+        DARK_HITS=$(strip_cpp_comments_with_lines "${UI_FILES[@]}" | grep -E "${DARK_PATTERN}" || true)
+    fi
+
+    if [[ -n "${DARK_HITS}" ]]; then
+        fail "在 src/ui/ 中检测到禁止的深色模式符号:\n${DARK_HITS}"
+    else
+        pass "单浅色模式门禁通过：src/ui/ 零深色模式符号（ThemeMode::Dark / isDark / darkMode / themeToggleBtn / toggleTheme）"
+    fi
+fi
+
+# ----------------------------------------------------------------------------
 # 3. 确认可执行文件存在且可执行
 # ----------------------------------------------------------------------------
 if [[ ! -x "${BINARY}" ]]; then
