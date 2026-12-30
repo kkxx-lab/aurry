@@ -1163,6 +1163,172 @@ void test_universal_table_diff(IQueryEngine* engine, IPipelineCompiler* compiler
     AURRY_EXPECT_EQ(sc["删除"], 1);
     AURRY_EXPECT_EQ(sc["变更"], 1); // 仅 K2
     AURRY_EXPECT_EQ(sc["一致"], 2); // K1 + K4
+
+    // 9.2 宽表跨类型（INT32/INT64/DECIMAL/DOUBLE >= 4 列）：汇总与明细严格一致
+    AURRY_EXPECT_TRUE(engine->execute_ddl(R"SQL(
+        CREATE OR REPLACE TABLE diff_wide_l AS
+        SELECT * FROM (VALUES
+            (1::INTEGER, 10::INTEGER, 100.50::DECIMAL(18,2), 1.25::DOUBLE, 'ok'::VARCHAR),
+            (2::INTEGER, 20::INTEGER, 200.00::DECIMAL(18,2), 2.50::DOUBLE, 'old'::VARCHAR),
+            (3::INTEGER, 30::INTEGER, 300.00::DECIMAL(18,2), 3.75::DOUBLE, 'del'::VARCHAR)
+        ) AS t(pk, c_int, c_dec, c_flt, c_txt);
+        CREATE OR REPLACE TABLE diff_wide_r AS
+        SELECT * FROM (VALUES
+            (1::BIGINT, 10::BIGINT, 100.5::DOUBLE, 1.25::DECIMAL(18,2), 'ok'::VARCHAR),
+            (2::BIGINT, 20::BIGINT, 201.0::DOUBLE, 2.50::DECIMAL(18,2), 'new'::VARCHAR),
+            (4::BIGINT, 40::BIGINT, 400.0::DOUBLE, 4.00::DECIMAL(18,2), 'add'::VARCHAR)
+        ) AS t(pk, c_int, c_dec, c_flt, c_txt);
+    )SQL").has_value());
+    {
+        TableDiffSpec wide;
+        wide.left_relation = "diff_wide_l";
+        wide.right_relation = "diff_wide_r";
+        wide.key_columns = {"pk"};
+        wide.compare_columns = {"c_int", "c_dec", "c_flt", "c_txt"};
+
+        auto w_sum = engine->execute_sync(*compiler->compile_table_diff_summary(wide));
+        auto w_det = engine->execute_sync(*compiler->compile_table_diff(wide));
+        AURRY_EXPECT_TRUE(w_sum.has_value());
+        AURRY_EXPECT_TRUE(w_det.has_value());
+
+        std::unordered_map<std::string, int64_t> sum_counts;
+        for (const auto& r : w_sum->rows) sum_counts[r[0].text] = cell_to_i64(r[1]);
+        std::unordered_map<std::string, int64_t> det_counts;
+        for (const auto& r : w_det->rows) det_counts[r[0].text]++;
+
+        AURRY_EXPECT_EQ(sum_counts["一致"], 1);
+        AURRY_EXPECT_EQ(sum_counts["变更"], 1);
+        AURRY_EXPECT_EQ(sum_counts["删除"], 1);
+        AURRY_EXPECT_EQ(sum_counts["新增"], 1);
+        AURRY_EXPECT_EQ(det_counts["一致"], sum_counts["一致"]);
+        AURRY_EXPECT_EQ(det_counts["变更"], sum_counts["变更"]);
+        AURRY_EXPECT_EQ(det_counts["删除"], sum_counts["删除"]);
+        AURRY_EXPECT_EQ(det_counts["新增"], sum_counts["新增"]);
+    }
+
+    // 9.3 重复键与 NULL 键压力测试（每侧 100 条重复键 + 100 条 NULL 键，杜绝笛卡尔爆炸）
+    AURRY_EXPECT_TRUE(engine->execute_ddl(R"SQL(
+        CREATE OR REPLACE TABLE diff_dup_l AS
+        SELECT 'DUP'::VARCHAR AS pk, i::INTEGER AS v FROM range(100) t(i)
+        UNION ALL
+        SELECT NULL::VARCHAR AS pk, i::INTEGER AS v FROM range(100) t(i)
+        UNION ALL
+        SELECT 'ASYM'::VARCHAR AS pk, i::INTEGER AS v FROM range(3) t(i);
+
+        CREATE OR REPLACE TABLE diff_dup_r AS
+        SELECT 'DUP'::VARCHAR AS pk, i::INTEGER AS v FROM range(100) t(i)
+        UNION ALL
+        SELECT NULL::VARCHAR AS pk, i::INTEGER AS v FROM range(100) t(i)
+        UNION ALL
+        SELECT 'ASYM'::VARCHAR AS pk, i::INTEGER AS v FROM range(2) t(i);
+    )SQL").has_value());
+    {
+        TableDiffSpec dup;
+        dup.left_relation = "diff_dup_l";
+        dup.right_relation = "diff_dup_r";
+        dup.key_columns = {"pk"};
+        dup.compare_columns = {"v"};
+
+        auto d_sum = engine->execute_sync(*compiler->compile_table_diff_summary(dup));
+        auto d_det = engine->execute_sync(*compiler->compile_table_diff(dup));
+        AURRY_EXPECT_TRUE(d_sum.has_value());
+        AURRY_EXPECT_TRUE(d_det.has_value());
+        AURRY_EXPECT_EQ(d_det->rows.size(), 203u); // 100 DUP + 100 NULL + max(3,2) ASYM
+
+        std::unordered_map<std::string, int64_t> dc;
+        for (const auto& r : d_sum->rows) dc[r[0].text] = cell_to_i64(r[1]);
+        AURRY_EXPECT_EQ(dc["一致"], 202);
+        AURRY_EXPECT_EQ(dc["删除"], 1);
+        AURRY_EXPECT_EQ(dc["新增"], 0);
+        AURRY_EXPECT_EQ(dc["变更"], 0);
+    }
+
+    // 9.4 数值容差精度保护：>53-bit BIGINT 精确比较 + VARCHAR 前导零编码不误判相等
+    AURRY_EXPECT_TRUE(engine->execute_ddl(R"SQL(
+        CREATE OR REPLACE TABLE diff_prec_l AS
+        SELECT * FROM (VALUES
+            (1, 9007199254740992::BIGINT, '00100'::VARCHAR, 100.00::DECIMAL(18,2)),
+            (2, 9007199254740992::BIGINT, '00200'::VARCHAR, 200.00::DECIMAL(18,2))
+        ) AS t(pk, big_id, code, amt);
+        CREATE OR REPLACE TABLE diff_prec_r AS
+        SELECT * FROM (VALUES
+            (1, 9007199254740993::BIGINT, '100'::VARCHAR,   100.005::DECIMAL(18,3)),
+            (2, 9007199254740992::BIGINT, '00200'::VARCHAR, 200.005::DECIMAL(18,3))
+        ) AS t(pk, big_id, code, amt);
+    )SQL").has_value());
+    {
+        // 无 schema 元数据（走 typeof() 运行时保护）
+        TableDiffSpec prec;
+        prec.left_relation = "diff_prec_l";
+        prec.right_relation = "diff_prec_r";
+        prec.key_columns = {"pk"};
+        prec.compare_columns = {"big_id", "code", "amt"};
+        prec.numeric_tolerance = 0.01;
+
+        auto p_det = engine->execute_sync(*compiler->compile_table_diff(prec));
+        auto p_sum = engine->execute_sync(*compiler->compile_table_diff_summary(prec));
+        AURRY_EXPECT_TRUE(p_det.has_value());
+        AURRY_EXPECT_TRUE(p_sum.has_value());
+
+        std::unordered_map<std::string, std::string> p_status, p_changed;
+        for (const auto& r : p_det->rows) {
+            p_status[r[2].text] = r[0].text;
+            p_changed[r[2].text] = r[1].text;
+        }
+        AURRY_EXPECT_EQ(p_status["1"], std::string("变更"));
+        AURRY_EXPECT_EQ(p_changed["1"], std::string("big_id,code"));
+        AURRY_EXPECT_EQ(p_status["2"], std::string("一致"));
+
+        // 带 schema 元数据 + 空 compare_columns 自动解析共同非键列
+        TableDiffSpec auto_cols;
+        auto_cols.left_relation = "diff_prec_l";
+        auto_cols.right_relation = "diff_prec_r";
+        auto_cols.key_columns = {"pk"};
+        auto_cols.numeric_tolerance = 0.01;
+        auto_cols.left_schema = {
+            {"pk", "INTEGER", LogicalCategory::Integer, false, false},
+            {"big_id", "BIGINT", LogicalCategory::Integer, true, false},
+            {"code", "VARCHAR", LogicalCategory::Text, true, true},
+            {"amt", "DECIMAL(18,2)", LogicalCategory::Decimal, true, false},
+        };
+        auto_cols.right_schema = {
+            {"pk", "INTEGER", LogicalCategory::Integer, false, false},
+            {"big_id", "BIGINT", LogicalCategory::Integer, true, false},
+            {"code", "VARCHAR", LogicalCategory::Text, true, true},
+            {"amt", "DECIMAL(18,3)", LogicalCategory::Decimal, true, false},
+        };
+        auto a_sum = engine->execute_sync(*compiler->compile_table_diff_summary(auto_cols));
+        AURRY_EXPECT_TRUE(a_sum.has_value());
+        std::unordered_map<std::string, int64_t> ac;
+        for (const auto& r : a_sum->rows) ac[r[0].text] = cell_to_i64(r[1]);
+        AURRY_EXPECT_EQ(ac["变更"], 1);
+        AURRY_EXPECT_EQ(ac["一致"], 1);
+    }
+
+    // 9.5 内部列别名防冲突：用户表含 __aurry_l_exists 列仍可正常编译执行
+    AURRY_EXPECT_TRUE(engine->execute_ddl(R"SQL(
+        CREATE OR REPLACE TABLE diff_clash_l AS
+        SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS t(pk, "__aurry_l_exists");
+        CREATE OR REPLACE TABLE diff_clash_r AS
+        SELECT * FROM (VALUES (1, 'a'), (2, 'c')) AS t(pk, "__aurry_l_exists");
+    )SQL").has_value());
+    {
+        TableDiffSpec clash;
+        clash.left_relation = "diff_clash_l";
+        clash.right_relation = "diff_clash_r";
+        clash.key_columns = {"pk"};
+        clash.compare_columns = {"__aurry_l_exists"};
+
+        auto c_det = engine->execute_sync(*compiler->compile_table_diff(clash));
+        auto c_sum = engine->execute_sync(*compiler->compile_table_diff_summary(clash));
+        AURRY_EXPECT_TRUE(c_det.has_value());
+        AURRY_EXPECT_TRUE(c_sum.has_value());
+        AURRY_EXPECT_EQ(c_det->rows.size(), 2u);
+        std::unordered_map<std::string, int64_t> cc;
+        for (const auto& r : c_sum->rows) cc[r[0].text] = cell_to_i64(r[1]);
+        AURRY_EXPECT_EQ(cc["一致"], 1);
+        AURRY_EXPECT_EQ(cc["变更"], 1);
+    }
 }
 
 // ----------------------------------------------------------------------------

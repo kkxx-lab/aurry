@@ -1458,6 +1458,9 @@ Json PipelineCodec::diff_spec_to_json(const TableDiffSpec& spec) {
     o.set("ignore_whitespace", spec.ignore_whitespace);
     o.set("ignore_case", spec.ignore_case);
     o.set("status_filter", spec.status_filter);
+    if (spec.allow_key_only_diff) {
+        o.set("allow_key_only_diff", true);
+    }
     return o;
 }
 
@@ -1472,6 +1475,7 @@ Result<TableDiffSpec> PipelineCodec::diff_spec_from_json(const Json& json) {
     AURRY_TRY(iw, get_bool(json, "ignore_whitespace", false));
     AURRY_TRY(ic, get_bool(json, "ignore_case", false));
     AURRY_TRY(sf, get_string(json, "status_filter", false));
+    AURRY_TRY(key_only, get_bool(json, "allow_key_only_diff", false));
     if (tol < 0.0) {
         return Error::make(ErrorCode::ParseError, "数值容差 numeric_tolerance 不能为负数");
     }
@@ -1486,6 +1490,7 @@ Result<TableDiffSpec> PipelineCodec::diff_spec_from_json(const Json& json) {
     spec.ignore_whitespace = iw;
     spec.ignore_case = ic;
     spec.status_filter = std::move(sf);
+    spec.allow_key_only_diff = key_only;
     return spec;
 }
 

@@ -58,6 +58,11 @@ struct CsvImportOptions {
     int32_t skip_rows = -1;        // -1 表示自动嗅探前导说明行
     bool protect_long_ids = true;  // 自动保护长编码/前导零为 VARCHAR
     std::vector<std::string> force_varchar_columns;
+    bool store_rejects = false;    // 仅 ManagedTable 生效：将异常行写入 DuckDB 拒收表而非中断导入
+    std::string rejects_table = {}; // 空表示默认使用 <target_name>_rejects
+    int64_t rejects_limit = 0;     // <= 0 表示不限制拒收表记录数
+    char escape_char = '\0';       // '\0' 表示自动嗅探转义符
+    char comment_char = '\0';      // '\0' 表示自动嗅探注释行前缀
 };
 
 struct XlsxSheetInfo {
@@ -133,6 +138,8 @@ struct ImportResult {
     double elapsed_ms = 0.0;
     std::vector<std::string> protected_id_columns;
     std::vector<std::string> created_relations = {};
+    int64_t rejected_row_count = 0;
+    std::string rejects_table_name = {};
 };
 
 enum class ExportFormat : uint8_t {
