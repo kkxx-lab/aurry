@@ -32,6 +32,9 @@ namespace pipeline {
 // 为未显式命名的聚合指标生成确定性中文/安全默认别名
 [[nodiscard]] std::string default_agg_alias(const AggSpec& agg);
 
+// 解析聚合步骤的有效分组列顺序（统一 SqlCompiler 与 DrillCompiler 对 Rollup / Cube / GroupingSets 的列序与 GROUPING_ID 位序）
+[[nodiscard]] std::vector<std::string> effective_grouping_columns(const AggregatePivotSpec& spec);
+
 // 安全格式化浮点数（不依赖 locale，避免科学计数法异常）
 [[nodiscard]] std::string format_double_clean(double v);
 

@@ -764,7 +764,8 @@ void test_drill_compiler() {
         };
         auto res = compiler->compile_drill_through(p, req);
         AURRY_EXPECT_TRUE(res.has_value());
-        AURRY_EXPECT_TRUE(contains(*res, "_pre_agg AS"));
+        AURRY_EXPECT_FALSE(contains(*res, "_pre_agg"));
+        AURRY_EXPECT_TRUE(contains(*res, "SELECT *\nFROM step_1"));
         AURRY_EXPECT_TRUE(contains(*res, "CAST(\"region\" AS VARCHAR) = '华东'"));
         AURRY_EXPECT_FALSE(contains(*res, "\"category\" IS NULL"));
         AURRY_EXPECT_FALSE(contains(*res, "_rollup_level"));
@@ -796,7 +797,8 @@ void test_drill_compiler() {
         };
         auto res = compiler->compile_drill_through(p, req);
         AURRY_EXPECT_TRUE(res.has_value());
-        AURRY_EXPECT_TRUE(contains(*res, "SELECT *\nFROM _pre_agg"));
+        AURRY_EXPECT_FALSE(contains(*res, "_pre_agg"));
+        AURRY_EXPECT_TRUE(contains(*res, "SELECT *\nFROM step_1"));
         AURRY_EXPECT_FALSE(contains(*res, "\nWHERE "));
     }
 
@@ -858,9 +860,225 @@ void test_drill_compiler() {
 
         auto res = compiler->compile_hierarchy_drill(p, 1, hd, st);
         AURRY_EXPECT_TRUE(res.has_value());
-        AURRY_EXPECT_TRUE(contains(*res, "STRFTIME(CAST(\"order_date\" AS TIMESTAMP), '%Y') = '2025'"));
-        AURRY_EXPECT_TRUE(contains(*res, "QUARTER(CAST(\"order_date\" AS TIMESTAMP))"));
-        AURRY_EXPECT_TRUE(contains(*res, "STRFTIME(CAST(\"order_date\" AS TIMESTAMP), '%Y-%m') AS \"月\""));
+        AURRY_EXPECT_TRUE(contains(*res, "STRFTIME(TRY_CAST(\"order_date\" AS TIMESTAMP), '%Y') = '2025'"));
+        AURRY_EXPECT_TRUE(contains(*res, "QUARTER(TRY_CAST(\"order_date\" AS TIMESTAMP))"));
+        AURRY_EXPECT_TRUE(contains(*res, "STRFTIME(TRY_CAST(\"order_date\" AS TIMESTAMP), '%Y-%m') AS \"月\""));
+        AURRY_EXPECT_FALSE(contains(*res, "(CAST(\"order_date\" AS TIMESTAMP)"));
+    }
+
+    // 9.6 effective_grouping_columns + GROUPING SETS（空 group_by）位序解码与 _rollup_level 对齐
+    {
+        PipelineDef p_gs;
+        p_gs.source_relation = "orders";
+        AggregatePivotSpec gs;
+        gs.mode = AggregateMode::GroupBy;
+        gs.group_by = {}; // 仅在 grouping_sets 中声明维度
+        gs.grouping_mode = GroupingMode::GroupingSets;
+        gs.grouping_sets = {{"region", "category"}, {"region"}, {"channel"}, {}};
+        gs.aggregations = {{AggFunc::Sum, "amount", "s"}};
+        p_gs.steps.push_back(PipelineStep{"gs1", StepKind::AggregatePivot, "自定义分组集", true, gs});
+
+        const auto eff_cols = pipeline::effective_grouping_columns(gs);
+        AURRY_EXPECT_EQ(eff_cols.size(), size_t{3});
+        AURRY_EXPECT_EQ(eff_cols[0], std::string("region"));
+        AURRY_EXPECT_EQ(eff_cols[1], std::string("category"));
+        AURRY_EXPECT_EQ(eff_cols[2], std::string("channel"));
+
+        auto compiled = compiler->compile(p_gs);
+        AURRY_EXPECT_TRUE(compiled.has_value());
+        AURRY_EXPECT_TRUE(contains(compiled->sql,
+                                   "GROUPING_ID(\"region\", \"category\", \"channel\") AS \"_rollup_level\""));
+
+        // _rollup_level = 3 (binary 011 -> region 保留, category & channel 上卷)
+        DrillThroughRequest req;
+        req.agg_step_index = 0;
+        req.group_filters = {
+            {"region", CellValue::from_text("华东")},
+            {"category", CellValue::null_val()},
+            {"channel", CellValue::null_val()},
+            {"_rollup_level", CellValue::from_text("3")},
+        };
+        auto r = compiler->compile_drill_through(p_gs, req);
+        AURRY_EXPECT_TRUE(r.has_value());
+        AURRY_EXPECT_TRUE(contains(*r, "CAST(\"region\" AS VARCHAR) = '华东'"));
+        AURRY_EXPECT_FALSE(contains(*r, "\"category\" IS NULL"));
+        AURRY_EXPECT_FALSE(contains(*r, "\"channel\" IS NULL"));
+
+        // _rollup_level = 6 (binary 110 -> region & category 上卷, channel 保留)
+        DrillThroughRequest req2;
+        req2.agg_step_index = 0;
+        req2.group_filters = {
+            {"region", CellValue::null_val()},
+            {"category", CellValue::null_val()},
+            {"channel", CellValue::from_text("线上")},
+            {"_rollup_level", CellValue::from_text("6")},
+        };
+        auto r2 = compiler->compile_drill_through(p_gs, req2);
+        AURRY_EXPECT_TRUE(r2.has_value());
+        AURRY_EXPECT_FALSE(contains(*r2, "\"region\" IS NULL"));
+        AURRY_EXPECT_FALSE(contains(*r2, "\"category\" IS NULL"));
+        AURRY_EXPECT_TRUE(contains(*r2, "CAST(\"channel\" AS VARCHAR) = '线上'"));
+    }
+
+    // 9.7 缺失 _rollup_level 时，GroupingMode::Rollup 与 GroupingMode::Cube 占位符回退检测
+    {
+        // Rollup（仅设置 grouping_mode = Rollup，rollup bool = false）
+        PipelineDef p_ru;
+        p_ru.source_relation = "orders";
+        AggregatePivotSpec ru;
+        ru.mode = AggregateMode::GroupBy;
+        ru.group_by = {"region", "category"};
+        ru.grouping_mode = GroupingMode::Rollup;
+        ru.rollup = false;
+        ru.aggregations = {{AggFunc::CountAll, "", "cnt"}};
+        p_ru.steps.push_back(PipelineStep{"ru1", StepKind::AggregatePivot, "上卷", true, ru});
+
+        DrillThroughRequest req_ru;
+        req_ru.agg_step_index = 0;
+        req_ru.group_filters = {
+            {"region", CellValue::null_val()},       // 真实 NULL（在非空 category 左侧）
+            {"category", CellValue::from_text("电子")},
+        };
+        auto r_ru_real_null = compiler->compile_drill_through(p_ru, req_ru);
+        AURRY_EXPECT_TRUE(r_ru_real_null.has_value());
+        AURRY_EXPECT_TRUE(contains(*r_ru_real_null, "\"region\" IS NULL"));
+        AURRY_EXPECT_TRUE(contains(*r_ru_real_null, "CAST(\"category\" AS VARCHAR) = '电子'"));
+
+        req_ru.group_filters = {
+            {"region", CellValue::from_text("华东")},
+            {"category", CellValue::from_text("(小计)")},
+        };
+        auto r_ru_sub = compiler->compile_drill_through(p_ru, req_ru);
+        AURRY_EXPECT_TRUE(r_ru_sub.has_value());
+        AURRY_EXPECT_TRUE(contains(*r_ru_sub, "CAST(\"region\" AS VARCHAR) = '华东'"));
+        AURRY_EXPECT_FALSE(contains(*r_ru_sub, "category"));
+
+        // Cube（缺失 _rollup_level 时左侧上卷占位符/NULL 也应被跳过）
+        PipelineDef p_cb = p_ru;
+        auto cb = ru;
+        cb.grouping_mode = GroupingMode::Cube;
+        p_cb.steps[0].spec = cb;
+
+        DrillThroughRequest req_cb;
+        req_cb.agg_step_index = 0;
+        req_cb.group_filters = {
+            {"region", CellValue::from_text("(小计)")},
+            {"category", CellValue::from_text("数码")},
+        };
+        auto r_cb = compiler->compile_drill_through(p_cb, req_cb);
+        AURRY_EXPECT_TRUE(r_cb.has_value());
+        AURRY_EXPECT_FALSE(contains(*r_cb, "region"));
+        AURRY_EXPECT_TRUE(contains(*r_cb, "CAST(\"category\" AS VARCHAR) = '数码'"));
+    }
+
+    // 9.8 类型化穿透过滤（Integer / Decimal / Boolean / Date / Timestamp / Text / NULL / untyped fallback）
+    {
+        DrillThroughRequest req;
+        req.agg_step_index = 1;
+        req.group_filters = {
+            {"qty", CellValue::from_text("42")},
+            {"amount", CellValue::from_text("1250.50")},
+            {"is_vip", CellValue::from_text("true")},
+            {"order_date", CellValue::from_text("2025-01-15")},
+            {"created_at", CellValue::from_text("2025-01-15 10:20:30")},
+            {"region", CellValue::from_text("华东")},
+            {"nullable_col", CellValue::null_val()},
+            {"untyped_col", CellValue::from_text("legacy")},
+        };
+        req.column_types = {
+            {"qty", LogicalCategory::Integer},
+            {"amount", LogicalCategory::Decimal},
+            {"is_vip", LogicalCategory::Boolean},
+            {"order_date", LogicalCategory::Date},
+            {"created_at", LogicalCategory::Timestamp},
+            {"region", LogicalCategory::Text},
+            {"category", LogicalCategory::Text},
+        };
+        req.pivot_filter = std::make_pair(std::string("category"), std::string("办公"));
+
+        auto res = compiler->compile_drill_through(p, req);
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_TRUE(contains(*res, "(\"qty\" = 42)"));
+        AURRY_EXPECT_TRUE(contains(*res, "(\"amount\" = 1250.50)"));
+        AURRY_EXPECT_TRUE(contains(*res, "(\"is_vip\" = TRUE)"));
+        AURRY_EXPECT_TRUE(contains(*res, "(\"order_date\" = DATE '2025-01-15')"));
+        AURRY_EXPECT_TRUE(contains(*res, "(\"created_at\" = TIMESTAMP '2025-01-15 10:20:30')"));
+        AURRY_EXPECT_TRUE(contains(*res, "(\"region\" = '华东')"));
+        AURRY_EXPECT_TRUE(contains(*res, "(\"category\" = '办公')"));
+        AURRY_EXPECT_TRUE(contains(*res, "(\"nullable_col\" IS NULL)"));
+        AURRY_EXPECT_TRUE(contains(*res, "(CAST(\"untyped_col\" AS VARCHAR) = 'legacy')"));
+        AURRY_EXPECT_FALSE(contains(*res, "CAST(\"qty\" AS VARCHAR)"));
+        AURRY_EXPECT_FALSE(contains(*res, "CAST(\"order_date\" AS VARCHAR)"));
+        AURRY_EXPECT_FALSE(contains(*res, "CAST(\"region\" AS VARCHAR)"));
+    }
+
+    // 9.9 DatePart 叶节点穿透（祖先路径 + 叶节点均使用 TRY_CAST）与 ColumnPath 类型化路径过滤
+    {
+        DimensionHierarchy hd;
+        hd.id = "hd_leaf";
+        hd.name = "下单日期层级";
+        hd.source_relation = "orders";
+        hd.kind = HierarchyKind::DatePart;
+        hd.date_column = "order_date";
+        hd.levels = {
+            {"年", "", "year"},
+            {"季度", "", "quarter"},
+            {"月", "", "month"},
+            {"日", "", "day"},
+        };
+        DrillThroughRequest req;
+        req.agg_step_index = 1;
+        req.hierarchy = hd;
+        req.hierarchy_filters = {
+            {0, "年", "2025", false},
+            {1, "季度", "2025-Q1", false},
+            {2, "月", "2025-02", false},
+            {3, "日", "2025-02-14", false},
+        };
+        auto res = compiler->compile_drill_through(p, req);
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_TRUE(contains(*res, "STRFTIME(TRY_CAST(\"order_date\" AS TIMESTAMP), '%Y') = '2025'"));
+        AURRY_EXPECT_TRUE(contains(*res, "QUARTER(TRY_CAST(\"order_date\" AS TIMESTAMP))"));
+        AURRY_EXPECT_TRUE(contains(*res, "STRFTIME(TRY_CAST(\"order_date\" AS TIMESTAMP), '%Y-%m') = '2025-02'"));
+        AURRY_EXPECT_TRUE(contains(*res, "STRFTIME(TRY_CAST(\"order_date\" AS TIMESTAMP), '%Y-%m-%d') = '2025-02-14'"));
+
+        // ColumnPath 带 column_category 类型化过滤
+        DimensionHierarchy hc;
+        hc.id = "hc_typed";
+        hc.name = "编号层级";
+        hc.source_relation = "orders";
+        hc.kind = HierarchyKind::ColumnPath;
+        hc.levels = {{"年份", "yr", ""}, {"城市", "city", ""}};
+        DrillState st_typed;
+        st_typed.active = true;
+        st_typed.hierarchy_id = "hc_typed";
+        st_typed.current_level = 1;
+        st_typed.path_filters = {{0, "年份", "2025", false, LogicalCategory::Integer}};
+        auto r_hc = compiler->compile_hierarchy_drill(p, 1, hc, st_typed);
+        AURRY_EXPECT_TRUE(r_hc.has_value());
+        AURRY_EXPECT_TRUE(contains(*r_hc, "(\"yr\" = 2025)"));
+        AURRY_EXPECT_FALSE(contains(*r_hc, "CAST(\"yr\" AS VARCHAR)"));
+    }
+
+    // 9.10 compile_drill_through_from_memo 空白回退与去冗余 _pre_agg CTE
+    {
+        DrillThroughRequest req;
+        req.agg_step_index = 1;
+        req.group_filters = {{"region", CellValue::from_text("华东")}};
+        req.column_types = {{"region", LogicalCategory::Text}};
+
+        auto ws_fallback = compiler->compile_drill_through_from_memo(p, req, "   \t\n  ");
+        auto normal = compiler->compile_drill_through(p, req);
+        AURRY_EXPECT_TRUE(ws_fallback.has_value());
+        AURRY_EXPECT_TRUE(normal.has_value());
+        AURRY_EXPECT_EQ(*ws_fallback, *normal);
+
+        auto trimmed_memo =
+            compiler->compile_drill_through_from_memo(p, req, "  __aurry_memo.m_pre  \n");
+        AURRY_EXPECT_TRUE(trimmed_memo.has_value());
+        AURRY_EXPECT_FALSE(contains(*trimmed_memo, "_pre_agg"));
+        AURRY_EXPECT_TRUE(contains(*trimmed_memo, "SELECT *\nFROM \"__aurry_memo\".\"m_pre\""));
+        AURRY_EXPECT_TRUE(contains(*trimmed_memo, "(\"region\" = '华东')"));
     }
 }
 

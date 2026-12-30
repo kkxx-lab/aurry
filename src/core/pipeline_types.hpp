@@ -446,6 +446,7 @@ struct DrillPathFilter {
     std::string label;
     std::string value;
     bool is_null = false;
+    std::optional<LogicalCategory> column_category = std::nullopt;
 };
 
 struct DrillState {
@@ -459,6 +460,9 @@ struct DrillThroughRequest {
     int32_t agg_step_index = -1; // AggregatePivot 步骤下标
     std::vector<std::pair<std::string, CellValue>> group_filters;
     std::optional<std::pair<std::string, std::string>> pivot_filter; // (pivot_col, pivot_val)
+    std::unordered_map<std::string, LogicalCategory> column_types;   // 可选：列语义类型提示（避免 CAST AS VARCHAR 阻断 zonemap）
+    std::optional<DimensionHierarchy> hierarchy;                     // 可选：层级叶节点穿透（支持 DatePart / ColumnPath）
+    std::vector<DrillPathFilter> hierarchy_filters;                  // 可选：层级叶节点穿透路径过滤（含叶节点）
 };
 
 // ============================================================================

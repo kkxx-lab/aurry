@@ -1098,6 +1098,47 @@ void test_drill_through_and_hierarchies(IQueryEngine* engine, IPipelineCompiler*
         AURRY_EXPECT_EQ(r_d->rows.size(), 2u);
         AURRY_EXPECT_EQ(r_d->rows[0][0].text, std::string("2025-02-14"));
         AURRY_EXPECT_TRUE(approx_eq(cell_to_double(r_d->rows[0][2]), 500.0));
+
+        // 8h. DatePart 叶节点穿透 + 脏日期字符串（TRY_CAST 容错不报错，仅返回精确匹配日明细）
+        AURRY_EXPECT_TRUE(engine->execute_ddl(R"SQL(
+            CREATE OR REPLACE TABLE dirty_dates AS
+            SELECT * FROM (VALUES
+                (1, '2025-02-14', 100),
+                (2, '2025-02-14', 200),
+                (3, '2025-02-20', 300),
+                (4, 'not-a-date', 400),
+                (5, '',           500)
+            ) AS t(id, order_date, amount);
+        )SQL").has_value());
+
+        PipelineDef dirty_pipe;
+        dirty_pipe.source_relation = "dirty_dates";
+        AggregatePivotSpec dagg;
+        dagg.mode = AggregateMode::GroupBy;
+        dagg.group_by = {"order_date"};
+        dagg.aggregations = {{AggFunc::Sum, "amount", "total_amt"}};
+        dirty_pipe.steps.push_back(PipelineStep{"da0", StepKind::AggregatePivot, "汇总", true, dagg});
+
+        // 层级下钻在含脏日期时不应抛转换错误
+        auto r_dirty_y = engine->execute_sync(
+            *compiler->compile_hierarchy_drill(dirty_pipe, 0, dh, DrillState{true, dh.id, 0, {}}));
+        AURRY_EXPECT_TRUE(r_dirty_y.has_value());
+
+        // 叶节点穿透 2025 -> 2025-Q1 -> 2025-02 -> 2025-02-14 应仅返回 id=1,2 两行
+        DrillThroughRequest dreq;
+        dreq.agg_step_index = 0;
+        dreq.hierarchy = dh;
+        dreq.hierarchy_filters = {
+            DrillPathFilter{0, "年", "2025", false},
+            DrillPathFilter{1, "季度", "2025-Q1", false},
+            DrillPathFilter{2, "月", "2025-02", false},
+            DrillPathFilter{3, "日", "2025-02-14", false},
+        };
+        auto dirty_leaf_sql = compiler->compile_drill_through(dirty_pipe, dreq);
+        AURRY_EXPECT_TRUE(dirty_leaf_sql.has_value());
+        auto dirty_leaf_res = engine->execute_sync(*dirty_leaf_sql);
+        AURRY_EXPECT_TRUE(dirty_leaf_res.has_value());
+        AURRY_EXPECT_EQ(dirty_leaf_res->rows.size(), 2u);
     }
 }
 

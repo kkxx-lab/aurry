@@ -275,7 +275,9 @@ int main(int argc, char* argv[]) {
         emit analysisGrid->drillThroughRequested(0, 0, rowVals);
         pumpEventsMs(250);
         AURRY_EXPECT_TRUE(drillBar->isDrillThroughActive());
-        AURRY_EXPECT_TRUE(win.activeSheetSql().contains(QStringLiteral("_pre_agg")));
+        AURRY_EXPECT_FALSE(win.activeSheetSql().contains(QStringLiteral("_pre_agg")));
+        AURRY_EXPECT_TRUE(win.activeSheetSql().contains(QStringLiteral("SELECT *\nFROM ")));
+        AURRY_EXPECT_TRUE(win.activeSheetSql().contains(QStringLiteral("\"region\"")));
         emit drillBar->exitDrillThroughRequested();
         pumpEventsMs(200);
         AURRY_EXPECT_FALSE(drillBar->isDrillThroughActive());
