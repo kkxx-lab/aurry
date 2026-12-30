@@ -35,7 +35,6 @@ int main(int argc, char* argv[]) {
     }
 
     auto& theme = aurry::ui::ThemeManager::instance();
-    theme.setMode(aurry::ui::ThemeMode::Light);
     theme.applyToApplication(&app);
     app.setStyleSheet(theme.buildStylesheet() + QLatin1Char('\n') +
                       aurry::ui::studio::buildStudioChromeQss());

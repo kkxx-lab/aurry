@@ -344,8 +344,6 @@ HierarchyEditorDialog::HierarchyEditorDialog(const QString& sourceRelation,
         saveCurrentEditorToItem();
         accept();
     });
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this](ThemeMode) { applyTheme(); });
 
     applyTheme();
     reloadList();
@@ -615,8 +613,6 @@ DrillBar::DrillBar(QWidget* parent) : QWidget(parent) {
     connect(branchTimeTravelBtn_, &QPushButton::clicked, this,
             &DrillBar::branchCurrentPreviewRequested);
     connect(exitTimeTravelBtn_, &QPushButton::clicked, this, &DrillBar::exitTimeTravelRequested);
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this](ThemeMode) { applyTheme(); });
 
     applyTheme();
     updateVisibility();

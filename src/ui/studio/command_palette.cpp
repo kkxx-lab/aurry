@@ -96,9 +96,6 @@ IconId inferCommandIcon(const PaletteCommand& c) {
     if (id.contains(QStringLiteral("sql"))) return IconId::SqlTerminal;
     if (id.contains(QStringLiteral("diff"))) return IconId::TableDiff;
     if (id.contains(QStringLiteral("analysis"))) return IconId::Table;
-    if (id.contains(QStringLiteral("theme"))) {
-        return ThemeManager::instance().mode() == ThemeMode::Dark ? IconId::Sun : IconId::Moon;
-    }
     if (id.contains(QStringLiteral("hier"))) return IconId::Hierarchy;
     if (id.startsWith(QStringLiteral("rel_"))) return IconId::Table;
     if (id.startsWith(QStringLiteral("sheet_"))) return IconId::Sheet;
@@ -141,9 +138,6 @@ QString inferCommandSubtitle(const PaletteCommand& c) {
     }
     if (id == QStringLiteral("save_ws")) {
         return QStringLiteral("将全部工作表、流水线与视图状态写入单文件工程");
-    }
-    if (id.contains(QStringLiteral("theme"))) {
-        return QStringLiteral("在浅色宣纸普鲁士蓝与深色徕卡玄岩外观间切换");
     }
     if (id == QStringLiteral("toggle_sep")) {
         return QStringLiteral("开启或关闭表格数值与统计读数的千分位分隔符");
@@ -200,7 +194,6 @@ public:
                const QModelIndex& index) const override {
         const auto& tm = ThemeManager::instance();
         const auto& p = tm.palette();
-        const bool isDark = (tm.mode() == ThemeMode::Dark);
         const qreal dpr = painterDpr(*painter);
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing, true);
@@ -213,18 +206,12 @@ public:
         // v5 Zero-Colored-Stripe Craft Law: Raycast/Linear neutral elevated capsule (ZERO 2px blue left rail!)
         if (selected) {
             const QRectF snapped = snapStrokeRect(rowRect, dpr, 1.0);
-            painter->setPen(QPen(isDark ? p.border_control : p.border_hairline, 1.0));
-            painter->setBrush(isDark ? p.bg_elevated : p.bg_hover);
+            painter->setPen(QPen(p.border_hairline, 1.0));
+            painter->setBrush(p.bg_hover);
             painter->drawRoundedRect(snapped, 7.0, 7.0);
-
-            if (isDark && p.specular_top.alpha() > 0 && snapped.width() > 16.0) {
-                painter->setPen(QPen(p.specular_top, 1.0, Qt::SolidLine, Qt::RoundCap));
-                painter->drawLine(QPointF(snapped.left() + 7.0, snapped.top() + 0.75),
-                                  QPointF(snapped.right() - 7.0, snapped.top() + 0.75));
-            }
         } else if (hovered) {
             QColor wash = p.bg_hover;
-            wash.setAlpha(isDark ? 135 : 120);
+            wash.setAlpha(120);
             painter->setPen(Qt::NoPen);
             painter->setBrush(wash);
             painter->drawRoundedRect(rowRect, 7.0, 7.0);
@@ -251,7 +238,7 @@ public:
                                : std::max(26, kfm.horizontalAdvance(capText) + 12);
             const QRectF kRect(rightEdge - kw, rowRect.center().y() - 10.0, kw, 20.0);
             painter->setPen(QPen(p.border_hairline, 1.0));
-            painter->setBrush(isDark ? p.bg_recessed : p.bg_surface);
+            painter->setBrush(p.bg_surface);
             painter->drawRoundedRect(snapStrokeRect(kRect, dpr, 1.0), 4.0, 4.0);
             painter->setFont(kf);
             painter->setPen(selected ? p.text_secondary : p.text_muted);
@@ -425,8 +412,6 @@ CommandPalette::CommandPalette(QWidget* parent)
         if (!item) return;
         triggerIndex(item->data(kRoleFilteredIdx).toInt());
     });
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this](ThemeMode) { applyTheme(); });
 
     applyTheme();
 }

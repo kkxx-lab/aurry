@@ -113,7 +113,6 @@ void AurryCraftStyle::drawPrimitive(PrimitiveElement element, const QStyleOption
 
     const auto& tm = ThemeManager::instance();
     const auto& pal = tm.palette();
-    const bool isDark = (tm.mode() == ThemeMode::Dark);
     const bool enabled = (option->state & QStyle::State_Enabled) != 0;
     const bool hovered = (option->state & QStyle::State_MouseOver) != 0;
     const bool sunken = (option->state & QStyle::State_Sunken) != 0;
@@ -188,8 +187,7 @@ void AurryCraftStyle::drawPrimitive(PrimitiveElement element, const QStyleOption
                 painter->setPen(Qt::NoPen);
                 painter->drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 4.0, 4.0);
 
-                const QColor markCol =
-                    enabled ? (isDark ? QColor("#0E1014") : QColor("#FFFFFF")) : pal.bg_surface;
+                const QColor markCol = enabled ? QColor("#FFFFFF") : pal.bg_surface;
                 painter->setPen(QPen(markCol, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
                 painter->setBrush(Qt::NoBrush);
                 if (partial) {
@@ -236,8 +234,7 @@ void AurryCraftStyle::drawPrimitive(PrimitiveElement element, const QStyleOption
 
                 // Crisp centered HiDPI inner dot (eliminates blurry QSS border-blob artifacts)
                 painter->setPen(Qt::NoPen);
-                painter->setBrush(enabled ? (isDark ? QColor("#0E1014") : QColor("#FFFFFF"))
-                                          : pal.bg_surface);
+                painter->setBrush(enabled ? QColor("#FFFFFF") : pal.bg_surface);
                 const qreal dotR = std::max(2.2, side * 0.19);
                 painter->drawEllipse(r.center(), dotR, dotR);
             } else {
@@ -547,167 +544,83 @@ void ThemeManager::applyToApplication(QApplication* app) {
     app->setStyleSheet(buildStylesheet());
 }
 
-void ThemeManager::setMode(ThemeMode mode) {
-    const bool changed = (mode_ != mode);
-    mode_ = mode;
-    rebuildPalette();
-    applyToApplication(qApp);
-    if (changed) {
-        emit themeChanged(mode_);
-    }
-}
-
-void ThemeManager::toggle() {
-    setMode(mode_ == ThemeMode::Light ? ThemeMode::Dark : ThemeMode::Light);
-}
-
 void ThemeManager::rebuildPalette() {
-    if (mode_ == ThemeMode::Light) {
-        // Aurry v5 Light — Direction 2A "Alabaster-Zinc & Obsidian Ink + Cobalt-Iris"
-        // OKLCH 100% sRGB in-gamut, 100% WCAG AA/AAA (>= 4.53:1 across surface/chrome/tinted fills)
-        palette_ = ThemePalette{
-            .bg_canvas = QColor("#F4F5F7"),
-            .bg_surface = QColor("#FFFFFF"),
-            .bg_subtle = QColor("#F8F9FB"),
-            .bg_hover = QColor("#EFEFF3"),
-            .bg_selection = QColor("#EAEFF8"),
-            .border_hairline = QColor("#E5E7EB"),
-            .border_strong = QColor("#C5C9D3"),
-            .text_primary = QColor("#111318"),
-            .text_secondary = QColor("#4B505A"),
-            .text_muted = QColor("#6A6D73"),
-            .accent = QColor("#2E60DA"),
-            .accent_hover = QColor("#1F4EC4"),
-            .accent_subtle = QColor("#EEF3FD"),
-            .semantic_added = QColor("#12805C"),
-            .semantic_added_bg = QColor("#EDF8F3"),
-            .semantic_changed = QColor("#A85E08"),
-            .semantic_changed_bg = QColor("#FDF6EC"),
-            .semantic_removed = QColor("#C43342"),
-            .semantic_removed_bg = QColor("#FDF0F2"),
-            .sparkline_bar = QColor("#848A96"),
-            .sparkline_bar_hover = QColor("#2E60DA"),
-            .null_bar = QColor("#C97C24"),
-            .bg_chrome = QColor("#F4F5F7"),
-            .bg_recessed = QColor("#ECEEF2"),
-            .bg_elevated = QColor("#FFFFFF"),
-            .bg_popover = QColor("#FFFFFF"),
-            .bg_pressed = QColor("#E3E5EB"),
-            .border_control = QColor("#D5D8DF"),
-            .grid_line = QColor("#F0F2F5"),
-            .specular_top = QColor(255, 255, 255, 190),
-            .text_faint = QColor("#9BA0A8"),
-            .primary_bg = QColor("#13161B"),
-            .primary_hover = QColor("#232730"),
-            .primary_fg = QColor("#FFFFFF"),
-            .chart_series = {
-                QColor("#2E60DA"), // 0: Cobalt-Iris
-                QColor("#228676"), // 1: Crisp Mineral Teal
-                QColor("#CC7219"), // 2: Clean Amber
-                QColor("#C43D4D"), // 3: Modern Coral-Crimson
-                QColor("#8459BB"), // 4: Muted Orchid-Slate
-                QColor("#767B82"), // 5: Cool Graphite
-            },
-            .border_accent = QColor(46, 96, 218, 71),
-            .primary_top = QColor("#1A1E25"),
-            .primary_bottom = QColor("#0F1217"),
-            .primary_border = QColor("#0B0D12"),
-            .primary_shadow = QColor(0, 0, 0, 0),
-            .control_top = QColor("#FFFFFF"),
-            .control_bottom = QColor("#FAFBFD"),
-            .ambient_glow = QColor(0, 0, 0, 0),
-            .shadow_color = QColor("#0F1216"),
-            .chart_ramp = {
-                QColor("#2E60DA"), // Rank #1 Cobalt-Iris Focus
-                QColor("#5F86D0"),
-                QColor("#8CA6D0"),
-                QColor("#B6BBC2"), // Below-Focus Cool-Zinc
-                QColor("#D5D9E2"),
-            },
-            .data_bar_neutral = QColor("#D5D9E2"),
-            .sql_function = QColor("#6755A5"),
-        };
-    } else {
-        // Aurry v5 Dark — Direction 2A "Obsidian Ink & Ceramic Chalk + Luminous Cobalt"
-        // OKLCH 100% sRGB in-gamut, 100% WCAG AA/AAA (>= 4.76:1 across surface/chrome/tinted fills)
-        palette_ = ThemePalette{
-            .bg_canvas = QColor("#0D0E10"),
-            .bg_surface = QColor("#151619"),
-            .bg_subtle = QColor("#1A1C20"),
-            .bg_hover = QColor("#22252B"),
-            .bg_selection = QColor("#1E2534"),
-            .border_hairline = QColor("#262930"),
-            .border_strong = QColor("#3D424D"),
-            .text_primary = QColor("#F0F2F5"),
-            .text_secondary = QColor("#A6ACB8"),
-            .text_muted = QColor("#7D8390"),
-            .accent = QColor("#729EFD"),
-            .accent_hover = QColor("#8FB3FB"),
-            .accent_subtle = QColor("#1B2438"),
-            .semantic_added = QColor("#4FC894"),
-            .semantic_added_bg = QColor("#13261E"),
-            .semantic_changed = QColor("#EEAC53"),
-            .semantic_changed_bg = QColor("#2B2012"),
-            .semantic_removed = QColor("#F4767E"),
-            .semantic_removed_bg = QColor("#301A1D"),
-            .sparkline_bar = QColor("#636976"),
-            .sparkline_bar_hover = QColor("#729EFD"),
-            .null_bar = QColor("#E7A64C"),
-            .bg_chrome = QColor("#0D0E10"),
-            .bg_recessed = QColor("#0F1013"),
-            .bg_elevated = QColor("#212328"),
-            .bg_popover = QColor("#1A1C21"),
-            .bg_pressed = QColor("#2A2E36"),
-            .border_control = QColor("#31353E"),
-            .grid_line = QColor("#1D1F25"),
-            .specular_top = QColor(255, 255, 255, 18),
-            .text_faint = QColor("#525763"),
-            .primary_bg = QColor("#EBEDEF"),
-            .primary_hover = QColor("#FFFFFF"),
-            .primary_fg = QColor("#0E1014"),
-            .chart_series = {
-                QColor("#729EFD"), // 0: Luminous Cobalt
-                QColor("#4BC7AF"), // 1: Crisp Mineral Teal
-                QColor("#EEAC53"), // 2: Clean Amber
-                QColor("#F4767E"), // 3: Modern Coral-Crimson
-                QColor("#BB99EE"), // 4: Muted Orchid-Slate
-                QColor("#84888E"), // 5: Cool Graphite
-            },
-            .border_accent = QColor(114, 158, 253, 87),
-            .primary_top = QColor("#F4F5F7"),
-            .primary_bottom = QColor("#E3E5E9"),
-            .primary_border = QColor("#F7F8FA"),
-            .primary_shadow = QColor(0, 0, 0, 0),
-            .control_top = QColor("#202227"),
-            .control_bottom = QColor("#1B1D22"),
-            .ambient_glow = QColor(0, 0, 0, 0),
-            .shadow_color = QColor("#000000"),
-            .chart_ramp = {
-                QColor("#729EFD"), // Rank #1 Luminous Cobalt Focus
-                QColor("#5E7DBD"),
-                QColor("#4B628B"),
-                QColor("#494C51"), // Below-Focus Obsidian Graphite
-                QColor("#36383C"),
-            },
-            .data_bar_neutral = QColor("#323742"),
-            .sql_function = QColor("#B2A4F1"),
-        };
-    }
+    // Aurry v5 Light — Direction 2A "Alabaster-Zinc & Obsidian Ink + Cobalt-Iris"
+    // OKLCH 100% sRGB in-gamut, 100% WCAG AA/AAA (>= 4.53:1 across surface/chrome/tinted fills)
+    palette_ = ThemePalette{
+        .bg_canvas = QColor("#F4F5F7"),
+        .bg_surface = QColor("#FFFFFF"),
+        .bg_subtle = QColor("#F8F9FB"),
+        .bg_hover = QColor("#EFEFF3"),
+        .bg_selection = QColor("#EAEFF8"),
+        .border_hairline = QColor("#E5E7EB"),
+        .border_strong = QColor("#C5C9D3"),
+        .text_primary = QColor("#111318"),
+        .text_secondary = QColor("#4B505A"),
+        .text_muted = QColor("#6A6D73"),
+        .accent = QColor("#2E60DA"),
+        .accent_hover = QColor("#1F4EC4"),
+        .accent_subtle = QColor("#EEF3FD"),
+        .semantic_added = QColor("#12805C"),
+        .semantic_added_bg = QColor("#EDF8F3"),
+        .semantic_changed = QColor("#A85E08"),
+        .semantic_changed_bg = QColor("#FDF6EC"),
+        .semantic_removed = QColor("#C43342"),
+        .semantic_removed_bg = QColor("#FDF0F2"),
+        .sparkline_bar = QColor("#848A96"),
+        .sparkline_bar_hover = QColor("#2E60DA"),
+        .null_bar = QColor("#C97C24"),
+        .bg_chrome = QColor("#F4F5F7"),
+        .bg_recessed = QColor("#ECEEF2"),
+        .bg_elevated = QColor("#FFFFFF"),
+        .bg_popover = QColor("#FFFFFF"),
+        .bg_pressed = QColor("#E3E5EB"),
+        .border_control = QColor("#D5D8DF"),
+        .grid_line = QColor("#F0F2F5"),
+        .specular_top = QColor(255, 255, 255, 190),
+        .text_faint = QColor("#9BA0A8"),
+        .primary_bg = QColor("#13161B"),
+        .primary_hover = QColor("#232730"),
+        .primary_fg = QColor("#FFFFFF"),
+        .chart_series = {
+            QColor("#2E60DA"), // 0: Cobalt-Iris
+            QColor("#228676"), // 1: Crisp Mineral Teal
+            QColor("#CC7219"), // 2: Clean Amber
+            QColor("#C43D4D"), // 3: Modern Coral-Crimson
+            QColor("#8459BB"), // 4: Muted Orchid-Slate
+            QColor("#767B82"), // 5: Cool Graphite
+        },
+        .border_accent = QColor(46, 96, 218, 71),
+        .primary_top = QColor("#1A1E25"),
+        .primary_bottom = QColor("#0F1217"),
+        .primary_border = QColor("#0B0D12"),
+        .primary_shadow = QColor(0, 0, 0, 0),
+        .control_top = QColor("#FFFFFF"),
+        .control_bottom = QColor("#FAFBFD"),
+        .ambient_glow = QColor(0, 0, 0, 0),
+        .shadow_color = QColor("#0F1216"),
+        .chart_ramp = {
+            QColor("#2E60DA"), // Rank #1 Cobalt-Iris Focus
+            QColor("#5F86D0"),
+            QColor("#8CA6D0"),
+            QColor("#B6BBC2"), // Below-Focus Cool-Zinc
+            QColor("#D5D9E2"),
+        },
+        .data_bar_neutral = QColor("#D5D9E2"),
+        .sql_function = QColor("#6755A5"),
+    };
 }
 
 QString ThemeManager::buildStylesheet() const {
     const auto& p = palette_;
-    const bool isDark = (mode_ == ThemeMode::Dark);
 
-    const QString dangerHover = isDark ? QStringLiteral("#402125") : QStringLiteral("#FCE2E5");
-    const QString dangerPrimaryBg = isDark ? QStringLiteral("#CF4553") : p.semantic_removed.name();
-    const QString dangerPrimaryHover = isDark ? QStringLiteral("#DF5563") : QStringLiteral("#AD2736");
-    const QString dangerPrimaryBorder = isDark ? p.semantic_removed.name() : QStringLiteral("#99222F");
+    const QString dangerHover = QStringLiteral("#FCE2E5");
+    const QString dangerPrimaryBg = p.semantic_removed.name();
+    const QString dangerPrimaryHover = QStringLiteral("#AD2736");
+    const QString dangerPrimaryBorder = QStringLiteral("#99222F");
     const QString dangerPrimaryFg = QStringLiteral("#FFFFFF");
-    const QString scrollHandle = isDark ? QStringLiteral("rgba(166, 172, 184, 0.24)")
-                                        : QStringLiteral("rgba(17, 19, 24, 0.16)");
-    const QString scrollHandleHover = isDark ? QStringLiteral("rgba(166, 172, 184, 0.42)")
-                                             : QStringLiteral("rgba(17, 19, 24, 0.30)");
+    const QString scrollHandle = QStringLiteral("rgba(17, 19, 24, 0.16)");
+    const QString scrollHandleHover = QStringLiteral("rgba(17, 19, 24, 0.30)");
 
     QString qss;
     qss.reserve(12288);

@@ -495,13 +495,12 @@ private:
     std::atomic<int> page_requests_{0};
 };
 
-void renderVerificationScreenshot(MockQueryEngine& engine, ThemeMode mode,
+void renderVerificationScreenshot(MockQueryEngine& engine,
                                   const QString& outputPath) {
     QFileInfo fi(outputPath);
     QDir().mkpath(fi.dir().absolutePath());
 
     auto& theme = ThemeManager::instance();
-    theme.setMode(mode);
 
     QWidget window;
     window.resize(1440, 900);
@@ -523,7 +522,7 @@ void renderVerificationScreenshot(MockQueryEngine& engine, ThemeMode mode,
     topLay->setSpacing(10);
 
     auto* brandMark = new QLabel(topBar);
-    brandMark->setPixmap(renderBrandMark(22, mode == ThemeMode::Dark));
+    brandMark->setPixmap(renderBrandMark(22));
     brandMark->setStyleSheet(QStringLiteral("border: none; background: transparent;"));
     topLay->addWidget(brandMark);
 
@@ -533,9 +532,7 @@ void renderVerificationScreenshot(MockQueryEngine& engine, ThemeMode mode,
     topLay->addWidget(brand);
 
     auto* subtitle = new QLabel(
-        QStringLiteral("/  销售明细表 · 10,000,000 行虚拟分页 · %1")
-            .arg(mode == ThemeMode::Light ? QStringLiteral("宣纸普鲁士蓝 Light")
-                                          : QStringLiteral("徕卡玄岩 Dark")),
+        QStringLiteral("/  销售明细表 · 10,000,000 行虚拟分页 · 宣纸普鲁士蓝 Light"),
         topBar);
     subtitle->setStyleSheet(QStringLiteral("color: %1; border: none; font-size: 12px;")
                                 .arg(p.text_secondary.name()));
@@ -570,10 +567,10 @@ void renderVerificationScreenshot(MockQueryEngine& engine, ThemeMode mode,
     auto* chart = new ExploratoryChartWidget(&engine, splitter);
     chart->setCloseButtonVisible(true);
     ChartSpec spec;
-    spec.type = (mode == ThemeMode::Light) ? ChartType::Bar : ChartType::Boxplot;
+    spec.type = ChartType::Bar;
     spec.x_column = "区域";
     spec.y_column = "成交金额";
-    spec.title = (mode == ThemeMode::Light) ? "各区域成交金额排行" : "各区域成交金额箱线分布";
+    spec.title = "各区域成交金额排行";
     chart->setChartSpec(spec);
     chart->setSourceQuery(QStringLiteral("SELECT * FROM sales_orders"),
                           MockQueryEngine::sampleColumns());
@@ -616,31 +613,21 @@ void renderVerificationScreenshot(MockQueryEngine& engine, ThemeMode mode,
     QTest::qWait(150);
     QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
 
-    // Select a multi-cell numeric region in Light mode to showcase Floating Glass SelectionHudPill
-    if (mode == ThemeMode::Light) {
-        if (auto* tv = grid->findChild<QTableView*>()) {
-            if (auto* sm = tv->selectionModel(); sm && tv->model() && tv->model()->rowCount() > 6) {
-                tv->setCurrentIndex(tv->model()->index(1, 3));
-                QItemSelection sel(tv->model()->index(1, 3), tv->model()->index(4, 4));
-                sm->select(sel, QItemSelectionModel::ClearAndSelect);
-            }
-        }
-        // Spotlight hover on 2nd horizontal ranked bar ("华南") + 0ms cross-brushing in grid!
-        for (QObject* child : chart->children()) {
-            if (auto* w = qobject_cast<QWidget*>(child);
-                w && w->objectName().isEmpty() && w->height() > 160) {
-                QTest::mouseMove(w, QPoint(static_cast<int>(w->width() * 0.35),
-                                           static_cast<int>(w->height() * 0.36)));
-                break;
-            }
+    // Select a multi-cell numeric region to showcase Floating Glass SelectionHudPill
+    if (auto* tv = grid->findChild<QTableView*>()) {
+        if (auto* sm = tv->selectionModel(); sm && tv->model() && tv->model()->rowCount() > 6) {
+            tv->setCurrentIndex(tv->model()->index(1, 3));
+            QItemSelection sel(tv->model()->index(1, 3), tv->model()->index(4, 4));
+            sm->select(sel, QItemSelectionModel::ClearAndSelect);
         }
     }
-
-    // In Dark mode showcase Reforged ColumnProfileDrawer alongside Boxplot + vector legend
-    if (mode == ThemeMode::Dark) {
-        if (auto* hdr = grid->findChild<ProfileHeaderView*>()) {
-            emit hdr->sectionProfileClicked(3);
-            QTest::qWait(120);
+    // Spotlight hover on 2nd horizontal ranked bar ("华南") + 0ms cross-brushing in grid!
+    for (QObject* child : chart->children()) {
+        if (auto* w = qobject_cast<QWidget*>(child);
+            w && w->objectName().isEmpty() && w->height() > 160) {
+            QTest::mouseMove(w, QPoint(static_cast<int>(w->width() * 0.35),
+                                       static_cast<int>(w->height() * 0.36)));
+            break;
         }
     }
     QTest::qWait(60);
@@ -698,7 +685,6 @@ int main(int argc, char* argv[]) {
     auto& theme = ThemeManager::instance();
     theme.applyToApplication(&app);
     AURRY_EXPECT_TRUE(theme.isCraftStyleInstalled());
-    AURRY_EXPECT_TRUE(theme.mode() == ThemeMode::Light);
 
     // Verify Light ("Alabaster-Zinc & Obsidian Ink + Cobalt-Iris") exact v5 Direction 2A tokens
     {
@@ -764,7 +750,7 @@ int main(int argc, char* argv[]) {
                       IconId::Branch, IconId::Database, IconId::SqlTerminal, IconId::TableDiff,
                       IconId::FolderOpen, IconId::Save, IconId::Import, IconId::Export,
                       IconId::Plus, IconId::Refresh, IconId::Search, IconId::Command,
-                      IconId::Sun, IconId::Moon, IconId::Filter, IconId::ChartBar,
+                      IconId::Filter, IconId::ChartBar,
                       IconId::ChartLine, IconId::ChartScatter, IconId::ChartBox,
                       IconId::UploadCloud, IconId::Maximize,
                       IconId::LocalImport, IconId::SidebarLeft, IconId::SidebarRight,
@@ -777,95 +763,28 @@ int main(int argc, char* argv[]) {
         AURRY_EXPECT_EQ(pm.width(), 32);
         AURRY_EXPECT_FALSE(renderIcon(id, theme.palette().accent, 16).isNull());
     }
-    QPixmap brandLight = renderBrandMark(28, false);
-    QPixmap brandDark = renderBrandMark(56, true);
-    AURRY_EXPECT_FALSE(brandLight.isNull());
-    AURRY_EXPECT_EQ(brandLight.width(), 56);
-    AURRY_EXPECT_FALSE(brandDark.isNull());
-    AURRY_EXPECT_EQ(brandDark.width(), 112);
+    QPixmap brand28 = renderBrandMark(28);
+    QPixmap brand56 = renderBrandMark(56);
+    AURRY_EXPECT_FALSE(brand28.isNull());
+    AURRY_EXPECT_EQ(brand28.width(), 56);
+    AURRY_EXPECT_FALSE(brand56.isNull());
+    AURRY_EXPECT_EQ(brand56.width(), 112);
 
-    QSignalSpy themeSpy(&theme, &ThemeManager::themeChanged);
-    theme.toggle();
-    AURRY_EXPECT_TRUE(theme.mode() == ThemeMode::Dark);
-    AURRY_EXPECT_EQ(themeSpy.count(), 1);
-
-    // Verify Dark ("Obsidian Ink & Ceramic Chalk + Luminous Cobalt") exact v5 Direction 2A tokens
-    {
-        const auto& p = theme.palette();
-        AURRY_EXPECT_EQ(p.bg_canvas.name().toUpper().toStdString(), std::string("#0D0E10"));
-        AURRY_EXPECT_EQ(p.bg_chrome.name().toUpper().toStdString(), std::string("#0D0E10"));
-        AURRY_EXPECT_EQ(p.bg_recessed.name().toUpper().toStdString(), std::string("#0F1013"));
-        AURRY_EXPECT_EQ(p.bg_surface.name().toUpper().toStdString(), std::string("#151619"));
-        AURRY_EXPECT_EQ(p.bg_subtle.name().toUpper().toStdString(), std::string("#1A1C20"));
-        AURRY_EXPECT_EQ(p.bg_elevated.name().toUpper().toStdString(), std::string("#212328"));
-        AURRY_EXPECT_EQ(p.bg_popover.name().toUpper().toStdString(), std::string("#1A1C21"));
-        AURRY_EXPECT_EQ(p.bg_hover.name().toUpper().toStdString(), std::string("#22252B"));
-        AURRY_EXPECT_EQ(p.bg_pressed.name().toUpper().toStdString(), std::string("#2A2E36"));
-        AURRY_EXPECT_EQ(p.bg_selection.name().toUpper().toStdString(), std::string("#1E2534"));
-        AURRY_EXPECT_EQ(p.border_hairline.name().toUpper().toStdString(), std::string("#262930"));
-        AURRY_EXPECT_EQ(p.border_control.name().toUpper().toStdString(), std::string("#31353E"));
-        AURRY_EXPECT_EQ(p.border_strong.name().toUpper().toStdString(), std::string("#3D424D"));
-        AURRY_EXPECT_EQ(p.grid_line.name().toUpper().toStdString(), std::string("#1D1F25"));
-        AURRY_EXPECT_EQ(p.text_primary.name().toUpper().toStdString(), std::string("#F0F2F5"));
-        AURRY_EXPECT_EQ(p.text_secondary.name().toUpper().toStdString(), std::string("#A6ACB8"));
-        AURRY_EXPECT_EQ(p.text_muted.name().toUpper().toStdString(), std::string("#7D8390"));
-        AURRY_EXPECT_EQ(p.text_faint.name().toUpper().toStdString(), std::string("#525763"));
-        AURRY_EXPECT_EQ(p.accent.name().toUpper().toStdString(), std::string("#729EFD"));
-        AURRY_EXPECT_EQ(p.accent_hover.name().toUpper().toStdString(), std::string("#8FB3FB"));
-        AURRY_EXPECT_EQ(p.accent_subtle.name().toUpper().toStdString(), std::string("#1B2438"));
-        AURRY_EXPECT_EQ(p.primary_bg.name().toUpper().toStdString(), std::string("#EBEDEF"));
-        AURRY_EXPECT_EQ(p.primary_hover.name().toUpper().toStdString(), std::string("#FFFFFF"));
-        AURRY_EXPECT_EQ(p.primary_top.name().toUpper().toStdString(), std::string("#F4F5F7"));
-        AURRY_EXPECT_EQ(p.primary_bottom.name().toUpper().toStdString(), std::string("#E3E5E9"));
-        AURRY_EXPECT_EQ(p.primary_border.name().toUpper().toStdString(), std::string("#F7F8FA"));
-        AURRY_EXPECT_EQ(p.primary_fg.name().toUpper().toStdString(), std::string("#0E1014"));
-        AURRY_EXPECT_EQ(p.primary_shadow.alpha(), 0);
-        AURRY_EXPECT_EQ(p.control_top.name().toUpper().toStdString(), std::string("#202227"));
-        AURRY_EXPECT_EQ(p.control_bottom.name().toUpper().toStdString(), std::string("#1B1D22"));
-        AURRY_EXPECT_EQ(p.ambient_glow.alpha(), 0);
-        AURRY_EXPECT_EQ(p.shadow_color.name().toUpper().toStdString(), std::string("#000000"));
-        AURRY_EXPECT_EQ(p.semantic_added.name().toUpper().toStdString(), std::string("#4FC894"));
-        AURRY_EXPECT_EQ(p.semantic_added_bg.name().toUpper().toStdString(), std::string("#13261E"));
-        AURRY_EXPECT_EQ(p.semantic_changed.name().toUpper().toStdString(), std::string("#EEAC53"));
-        AURRY_EXPECT_EQ(p.semantic_changed_bg.name().toUpper().toStdString(), std::string("#2B2012"));
-        AURRY_EXPECT_EQ(p.semantic_removed.name().toUpper().toStdString(), std::string("#F4767E"));
-        AURRY_EXPECT_EQ(p.semantic_removed_bg.name().toUpper().toStdString(), std::string("#301A1D"));
-        AURRY_EXPECT_EQ(p.sparkline_bar.name().toUpper().toStdString(), std::string("#636976"));
-        AURRY_EXPECT_EQ(p.sparkline_bar_hover.name().toUpper().toStdString(), std::string("#729EFD"));
-        AURRY_EXPECT_EQ(p.null_bar.name().toUpper().toStdString(), std::string("#E7A64C"));
-        AURRY_EXPECT_EQ(p.data_bar_neutral.name().toUpper().toStdString(), std::string("#323742"));
-        AURRY_EXPECT_EQ(p.sql_function.name().toUpper().toStdString(), std::string("#B2A4F1"));
-        AURRY_EXPECT_EQ(p.chart_ramp[0].name().toUpper().toStdString(), std::string("#729EFD"));
-        AURRY_EXPECT_EQ(p.chart_ramp[1].name().toUpper().toStdString(), std::string("#5E7DBD"));
-        AURRY_EXPECT_EQ(p.chart_ramp[2].name().toUpper().toStdString(), std::string("#4B628B"));
-        AURRY_EXPECT_EQ(p.chart_ramp[3].name().toUpper().toStdString(), std::string("#494C51"));
-        AURRY_EXPECT_EQ(p.chart_ramp[4].name().toUpper().toStdString(), std::string("#36383C"));
-        AURRY_EXPECT_EQ(p.chart_series[0].name().toUpper().toStdString(), std::string("#729EFD"));
-        AURRY_EXPECT_EQ(p.chart_series[1].name().toUpper().toStdString(), std::string("#4BC7AF"));
-        AURRY_EXPECT_EQ(p.chart_series[2].name().toUpper().toStdString(), std::string("#EEAC53"));
-        AURRY_EXPECT_EQ(p.chart_series[3].name().toUpper().toStdString(), std::string("#F4767E"));
-        AURRY_EXPECT_EQ(p.chart_series[4].name().toUpper().toStdString(), std::string("#BB99EE"));
-        AURRY_EXPECT_EQ(p.chart_series[5].name().toUpper().toStdString(), std::string("#84888E"));
-    }
-
-    const QString darkQss = theme.buildStylesheet();
-    AURRY_EXPECT_TRUE(darkQss.contains(QStringLiteral("QPushButton[variant=\"primary\"]")));
-    AURRY_EXPECT_TRUE(darkQss.contains(QStringLiteral("QPushButton[variant=\"accent\"]")));
-    AURRY_EXPECT_TRUE(darkQss.contains(QStringLiteral("QPushButton[variant=\"ghost\"]")));
-    AURRY_EXPECT_TRUE(darkQss.contains(QStringLiteral("QPushButton[variant=\"danger\"]")));
-    AURRY_EXPECT_TRUE(darkQss.contains(QStringLiteral("QTableView")));
-    AURRY_EXPECT_TRUE(darkQss.contains(QStringLiteral("QHeaderView")));
-    AURRY_EXPECT_TRUE(darkQss.contains(QStringLiteral("QScrollBar:vertical")));
-    AURRY_EXPECT_TRUE(darkQss.contains(QStringLiteral("QAbstractScrollArea::corner")));
-    AURRY_EXPECT_TRUE(darkQss.contains(QStringLiteral("QStatusBar")));
-    AURRY_EXPECT_TRUE(darkQss.contains(QStringLiteral("QProgressBar")));
-    AURRY_EXPECT_TRUE(darkQss.contains(QStringLiteral("\"Inter\"")));
-    AURRY_EXPECT_TRUE(darkQss.contains(QStringLiteral("\"IBM Plex Sans SC\"")));
-    AURRY_EXPECT_TRUE(darkQss.contains(QStringLiteral("\"JetBrains Mono\"")));
-    AURRY_EXPECT_FALSE(darkQss.contains(QStringLiteral("url("))); // ZERO disk PNG URLs!
-
-    theme.setMode(ThemeMode::Light);
-    AURRY_EXPECT_TRUE(theme.mode() == ThemeMode::Light);
+    const QString lightQss = theme.buildStylesheet();
+    AURRY_EXPECT_TRUE(lightQss.contains(QStringLiteral("QPushButton[variant=\"primary\"]")));
+    AURRY_EXPECT_TRUE(lightQss.contains(QStringLiteral("QPushButton[variant=\"accent\"]")));
+    AURRY_EXPECT_TRUE(lightQss.contains(QStringLiteral("QPushButton[variant=\"ghost\"]")));
+    AURRY_EXPECT_TRUE(lightQss.contains(QStringLiteral("QPushButton[variant=\"danger\"]")));
+    AURRY_EXPECT_TRUE(lightQss.contains(QStringLiteral("QTableView")));
+    AURRY_EXPECT_TRUE(lightQss.contains(QStringLiteral("QHeaderView")));
+    AURRY_EXPECT_TRUE(lightQss.contains(QStringLiteral("QScrollBar:vertical")));
+    AURRY_EXPECT_TRUE(lightQss.contains(QStringLiteral("QAbstractScrollArea::corner")));
+    AURRY_EXPECT_TRUE(lightQss.contains(QStringLiteral("QStatusBar")));
+    AURRY_EXPECT_TRUE(lightQss.contains(QStringLiteral("QProgressBar")));
+    AURRY_EXPECT_TRUE(lightQss.contains(QStringLiteral("\"Inter\"")));
+    AURRY_EXPECT_TRUE(lightQss.contains(QStringLiteral("\"IBM Plex Sans SC\"")));
+    AURRY_EXPECT_TRUE(lightQss.contains(QStringLiteral("\"JetBrains Mono\"")));
+    AURRY_EXPECT_FALSE(lightQss.contains(QStringLiteral("url("))); // ZERO disk PNG URLs!
 
     // Embedded Stack C UI & Mono fonts + >= 12px CJK floor / >= 11px pure-Latin micro-tag floor
     const QFont uf = theme.uiFont(13, false);
@@ -2123,14 +2042,10 @@ int main(int argc, char* argv[]) {
             QCoreApplication::processEvents();
             AURRY_EXPECT_TRUE(priorInput->hasFocus());
 
-            // Verify neutral ink veil colors in Light & Dark (Aurry v5 Direction 2A)
+            // Verify neutral ink veil color in Light mode (Aurry v5 Direction 2A)
             {
                 AurryDimScrim probeScrim;
-                theme.setMode(ThemeMode::Light);
                 AURRY_EXPECT_TRUE(probeScrim.scrimColor() == QColor(15, 18, 22, 56));
-                theme.setMode(ThemeMode::Dark);
-                AURRY_EXPECT_TRUE(probeScrim.scrimColor() == QColor(0, 0, 0, 128));
-                theme.setMode(ThemeMode::Light);
             }
 
             // Tier 4 Spotlight (dismissOnOutsideClick = true, topOffsetRatio = 0.14)
@@ -2277,10 +2192,8 @@ int main(int argc, char* argv[]) {
         AURRY_EXPECT_TRUE(fallbackShotDir.isValid());
         shotDir = fallbackShotDir.path();
     }
-    renderVerificationScreenshot(mockEngine, ThemeMode::Light,
+    renderVerificationScreenshot(mockEngine,
                                  QDir(shotDir).filePath(QStringLiteral("ui_grid_v3_light.png")));
-    renderVerificationScreenshot(mockEngine, ThemeMode::Dark,
-                                 QDir(shotDir).filePath(QStringLiteral("ui_grid_v3_dark.png")));
 
     return aurry_test_summary("test_ui_grid");
 }

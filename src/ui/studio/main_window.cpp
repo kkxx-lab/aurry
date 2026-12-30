@@ -168,8 +168,6 @@ public:
             QObject::connect(scrollArea_->verticalScrollBar(), &QScrollBar::rangeChanged, this,
                              [this](int, int) { syncGeometry(); });
         }
-        QObject::connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-                         [this](ThemeMode) { update(); });
         syncGeometry();
     }
 
@@ -275,8 +273,6 @@ public:
         connect(footer_, &AurrySheetFooter::cancelRequested, this, [this]() {
             if (onCancel_) onCancel_();
         });
-        connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-                [this](ThemeMode) { applyTheme(); });
 
         applyTheme();
     }
@@ -1023,7 +1019,6 @@ struct MainWindow::Impl {
     QPushButton* importBtn = nullptr;
     QFrame* topRightSep = nullptr;
     QPushButton* inspectorToggleBtn = nullptr;
-    QPushButton* themeToggleBtn = nullptr;
 
     // 2. 232px 无缝左目录（无硬底横线 + 悬停微收起键 + 中性抬升胶囊）
     AurryHairlineSplitter* bodySplitter = nullptr;
@@ -2158,7 +2153,6 @@ struct MainWindow::Impl {
     void refreshThemeStyles() {
         const auto& tm = ThemeManager::instance();
         const auto& p = tm.palette();
-        const bool dark = (tm.mode() == ThemeMode::Dark);
 
         QString qss = tm.buildStylesheet() + QLatin1Char('\n') + studio::buildStudioChromeQss();
         if (qApp) {
@@ -2166,9 +2160,9 @@ struct MainWindow::Impl {
         }
         q->setStyleSheet(studio::buildStudioChromeQss());
 
-        // 46px 无缝顶栏图标与升级版单色几何 BrandMark（深色自动反转陶瓷白底）
+        // 46px 无缝顶栏图标与升级版单色几何 BrandMark
         catalogToggleBtn->setIcon(renderIcon(IconId::SidebarLeft, p.text_secondary, 15, 1.55));
-        brandIcon->setPixmap(renderBrandMark(24, dark));
+        brandIcon->setPixmap(renderBrandMark(24));
         brandTitle->setFont(tm.uiFont(14, QFont::DemiBold));
         brandTitle->setStyleSheet(
             QStringLiteral("color:%1; font-weight:600; font-size:14px; background:transparent;")
@@ -2185,8 +2179,6 @@ struct MainWindow::Impl {
             cmdSearchIcon->setPixmap(renderIconPixmap(IconId::Search, p.text_muted, 13, 1.6));
         }
         importBtn->setIcon(renderIcon(IconId::Plus, p.primary_fg, 12, 1.85));
-        themeToggleBtn->setIcon(
-            renderIcon(dark ? IconId::Sun : IconId::Moon, p.text_secondary, 15, 1.6));
 
         // 左侧目录刷新与悬停收起图标
         refreshCatBtn->setIcon(renderIcon(IconId::Refresh, p.text_secondary, 13, 1.55));
@@ -2195,9 +2187,9 @@ struct MainWindow::Impl {
         }
         if (catalogHeaderBar) catalogHeaderBar->update();
 
-        // Welcome 10px 浮动工作室画布（Direction 2A 极净白瓷/深曜石 + 单色玄墨/陶瓷小 CTA）
+        // Welcome 10px 浮动工作室画布（Direction 2A 极净白瓷 + 单色玄墨小 CTA）
         if (welcomeBrandMark) {
-            welcomeBrandMark->setPixmap(renderBrandMark(38, dark));
+            welcomeBrandMark->setPixmap(renderBrandMark(38));
         }
         if (welcomeTitleLabel) {
             welcomeTitleLabel->setFont(tm.displayFont(26));
@@ -3239,13 +3231,6 @@ struct MainWindow::Impl {
                         QStringLiteral("持久化数据表、步骤流水线与 SQL 标签页"),
                         QStringLiteral("⌘S"), QStringLiteral("save workspace"),
                         [this]() { q->saveWorkspace(); }, IconId::Save});
-        cmds.push_back({QStringLiteral("toggle_theme"), QStringLiteral("操作"),
-                        QStringLiteral("切换浅色 (宣纸) / 深色 (玄岩) 外观"),
-                        QStringLiteral("在宣纸普鲁士蓝与徕卡玄岩暗房之间即时切换"),
-                        QStringLiteral("⌘⇧D"), QStringLiteral("theme dark light"),
-                        [this]() { q->toggleTheme(); },
-                        ThemeManager::instance().mode() == ThemeMode::Dark ? IconId::Sun
-                                                                           : IconId::Moon});
         cmds.push_back({QStringLiteral("toggle_sep"), QStringLiteral("操作"),
                         QStringLiteral("切换数值千分位分隔符"),
                         QStringLiteral("控制网格中金额与数量列的千分位格式展示"),
@@ -3466,12 +3451,6 @@ MainWindow::MainWindow(IQueryEngine* engine,
     d_->topRightSep = new QFrame(topRightZone);
     d_->topRightSep->setFixedSize(1, 14);
 
-    d_->themeToggleBtn = new QPushButton(topRightZone);
-    d_->themeToggleBtn->setObjectName(QStringLiteral("iconOnlyBtn"));
-    d_->themeToggleBtn->setFixedSize(28, 28);
-    d_->themeToggleBtn->setIconSize(QSize(15, 15));
-    d_->themeToggleBtn->setToolTip(QStringLiteral("切换浅色 (Alabaster) / 深色 (Obsidian) 外观 (⌘⇧D)"));
-
     d_->catalogToggleBtn = new QPushButton(topRightZone);
     d_->catalogToggleBtn->setObjectName(QStringLiteral("iconOnlyBtn"));
     d_->catalogToggleBtn->setCheckable(true);
@@ -3500,8 +3479,6 @@ MainWindow::MainWindow(IQueryEngine* engine,
     rightLay->addSpacing(8);
     rightLay->addWidget(d_->topRightSep, 0, Qt::AlignVCenter);
     rightLay->addSpacing(6);
-    rightLay->addWidget(d_->themeToggleBtn, 0, Qt::AlignVCenter);
-    rightLay->addSpacing(2);
     rightLay->addWidget(d_->catalogToggleBtn, 0, Qt::AlignVCenter);
     rightLay->addSpacing(2);
     rightLay->addWidget(d_->inspectorToggleBtn, 0, Qt::AlignVCenter);
@@ -3751,7 +3728,7 @@ MainWindow::MainWindow(IQueryEngine* engine,
     footerRow->setSpacing(12);
 
     d_->welcomeFooterLegend = new QLabel(
-        QStringLiteral("⌘K 命令面板  ·  ⌘I 导入数据  ·  ⌘V 粘贴建表  ·  ⌘E 导出  ·  ⌘⇧D 外观"), monograph);
+        QStringLiteral("⌘K 命令面板  ·  ⌘I 导入数据  ·  ⌘V 粘贴建表  ·  ⌘E 导出"), monograph);
 
     footerRow->addWidget(d_->welcomeFooterLegend);
     footerRow->addStretch(1);
@@ -3948,7 +3925,6 @@ MainWindow::MainWindow(IQueryEngine* engine,
             &MainWindow::switchViewMode);
     connect(d_->cmdPaletteBtn, &QPushButton::clicked, this, &MainWindow::openCommandPalette);
     connect(d_->importBtn, &QPushButton::clicked, this, [this]() { openImportWizard(); });
-    connect(d_->themeToggleBtn, &QPushButton::clicked, this, &MainWindow::toggleTheme);
     connect(d_->thousandSepSwitch, &AurryToggleSwitch::toggled, this,
             &MainWindow::setThousandSeparatorEnabled);
 
@@ -4671,11 +4647,8 @@ MainWindow::MainWindow(IQueryEngine* engine,
                           QStringLiteral("已请求取消当前查询"), false);
     });
 
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this](ThemeMode) { d_->refreshThemeStyles(); });
-
     // =========================================================================
-    // 5. 全局快捷键注册（⌘B / ⌘\ / ⌘G / ⌘K / ⌘1-3 / ⌘⇧D）
+    // 5. 全局快捷键注册（⌘B / ⌘\ / ⌘G / ⌘K / ⌘1-3）
     // =========================================================================
     auto bindKey = [this](const QKeySequence& seq, auto fn) {
         auto* sc = new QShortcut(seq, this);
@@ -4705,7 +4678,6 @@ MainWindow::MainWindow(IQueryEngine* engine,
     bindKey(QKeySequence(QStringLiteral("Ctrl+1")), [this]() { switchViewMode(0); });
     bindKey(QKeySequence(QStringLiteral("Ctrl+2")), [this]() { switchViewMode(1); });
     bindKey(QKeySequence(QStringLiteral("Ctrl+3")), [this]() { switchViewMode(2); });
-    bindKey(QKeySequence(QStringLiteral("Ctrl+Shift+D")), [this]() { toggleTheme(); });
     bindKey(QKeySequence::Undo, [this]() {
         if (currentViewMode() != 0 || d_->isOnWelcomeView() || Impl::hasTextInputFocus()) return;
         undoActiveSheet();
@@ -4773,7 +4745,7 @@ bool MainWindow::openWorkspaceFile(const QString& path) {
         d_->state = WorkspaceState{};
     }
 
-    ThemeManager::instance().setMode(d_->state.theme == "dark" ? ThemeMode::Dark : ThemeMode::Light);
+    d_->state.theme = "light";
     setThousandSeparatorEnabled(d_->state.thousand_sep_enabled);
     d_->sqlWorkbench->restoreTabs(d_->state.sql_tabs);
 
@@ -4800,7 +4772,7 @@ bool MainWindow::saveWorkspace() {
     if (info.is_scratch || info.file_path.empty()) {
         return saveWorkspaceAs();
     }
-    d_->state.theme = (ThemeManager::instance().mode() == ThemeMode::Dark) ? "dark" : "light";
+    d_->state.theme = "light";
     d_->state.sql_tabs = d_->sqlWorkbench->exportTabs();
     auto sv = d_->engine->save_workspace_state(d_->state);
     if (!sv.has_value()) {
@@ -4834,7 +4806,7 @@ bool MainWindow::saveWorkspaceAs(const QString& path) {
     }
 
     d_->state.workspace_name = studio::toStd(QFileInfo(targetPath).completeBaseName());
-    d_->state.theme = (ThemeManager::instance().mode() == ThemeMode::Dark) ? "dark" : "light";
+    d_->state.theme = "light";
     d_->state.sql_tabs = d_->sqlWorkbench->exportTabs();
     (void)d_->engine->save_workspace_state(d_->state);
 
@@ -5224,12 +5196,6 @@ void MainWindow::openCommandPalette() {
     CommandPalette palette(this);
     palette.setCommands(d_->buildPaletteCommands());
     palette.openPalette();
-}
-
-void MainWindow::toggleTheme() {
-    ThemeManager::instance().toggle();
-    d_->state.theme = (ThemeManager::instance().mode() == ThemeMode::Dark) ? "dark" : "light";
-    d_->markDirty();
 }
 
 void MainWindow::setThousandSeparatorEnabled(bool enabled) {

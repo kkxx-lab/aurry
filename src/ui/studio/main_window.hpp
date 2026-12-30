@@ -42,7 +42,6 @@ public:
     void openClipboardImportWizard(const QString& initialText = {});
     void openExportDialog();
     void openCommandPalette();
-    void toggleTheme();
     void setThousandSeparatorEnabled(bool enabled);
     [[nodiscard]] bool thousandSeparatorEnabled() const;
     [[nodiscard]] QString activeSheetSql() const;

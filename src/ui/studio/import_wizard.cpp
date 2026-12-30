@@ -644,9 +644,6 @@ ImportWizard::ImportWizard(IIngestService* ingest, IQueryEngine* engine, QWidget
         }
     });
 
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this](ThemeMode) { applyTheme(); });
-
     applyTheme();
 }
 

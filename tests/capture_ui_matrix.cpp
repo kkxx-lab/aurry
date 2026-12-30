@@ -362,7 +362,6 @@ int main(int argc, char* argv[]) {
     auto ingest = create_ingest_service(engine.get());
 
     CaptureRunner cap(outDir);
-    ThemeManager::instance().setMode(ThemeMode::Light);
 
     MainWindow win(engine.get(), compiler.get(), ingest.get());
     win.resize(1440, 900);

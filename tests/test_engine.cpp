@@ -260,7 +260,7 @@ void test_workspace_save_as_and_roundtrip(const std::string& tmp_dir) {
     // 构造全量 WorkspaceState（覆盖所有 6 张 _aurry_* 元数据表与 8 类步骤）
     WorkspaceState st;
     st.workspace_name = "年度数据工作区";
-    st.theme = "dark";
+    st.theme = "dark"; // legacy input is normalized to "light" on save/load
     st.thousand_sep_enabled = false;
     st.active_sheet_id = "sh_1";
 
@@ -502,7 +502,7 @@ void test_workspace_save_as_and_roundtrip(const std::string& tmp_dir) {
     AURRY_EXPECT_TRUE(loaded.has_value());
     if (loaded.has_value()) {
         AURRY_EXPECT_EQ(loaded->workspace_name, std::string("年度数据工作区"));
-        AURRY_EXPECT_EQ(loaded->theme, std::string("dark"));
+        AURRY_EXPECT_EQ(loaded->theme, std::string("light"));
         AURRY_EXPECT_FALSE(loaded->thousand_sep_enabled);
         AURRY_EXPECT_EQ(loaded->active_sheet_id, std::string("sh_1"));
         AURRY_EXPECT_EQ(loaded->sources.size(), static_cast<size_t>(2));
@@ -524,6 +524,18 @@ void test_workspace_save_as_and_roundtrip(const std::string& tmp_dir) {
         AURRY_EXPECT_EQ(loaded->sql_tabs[0].params.size(), static_cast<size_t>(1));
         AURRY_EXPECT_EQ(loaded->sql_tabs[0].params[0].value, std::string("500"));
         AURRY_EXPECT_EQ(loaded->bookmarks.size(), static_cast<size_t>(1));
+    }
+
+    // 显式写入旧版 _aurry_meta.theme = 'dark'，验证打开旧工作区文件不报错且归一化为 "light"
+    {
+        auto upd = engine2->execute_sync(
+            "UPDATE _aurry_meta SET value = 'dark' WHERE key = 'theme';");
+        AURRY_EXPECT_TRUE(upd.has_value());
+        auto legacyLoaded = engine2->load_workspace_state();
+        AURRY_EXPECT_TRUE(legacyLoaded.has_value());
+        if (legacyLoaded.has_value()) {
+            AURRY_EXPECT_EQ(legacyLoaded->theme, std::string("light"));
+        }
     }
 
     // 另存覆盖一个已有目标文件，验证原子覆盖无残留临时文件

@@ -19,11 +19,6 @@ class QWidget;
 
 namespace aurry::ui {
 
-enum class ThemeMode {
-    Light = 0, // Alabaster-Zinc & Obsidian Ink + Cobalt-Iris 极清冷银 · 玄墨精工（默认）
-    Dark = 1,  // Obsidian Ink & Ceramic Chalk + Luminous Cobalt 玄岩黑曜 · 瓷白精工（一键切换）
-};
-
 struct ThemePalette {
     // 22 core fields (preserved 100% for backward compatibility)
     QColor bg_canvas;
@@ -108,10 +103,6 @@ class ThemeManager : public QObject {
 public:
     static ThemeManager& instance();
 
-    [[nodiscard]] ThemeMode mode() const noexcept { return mode_; }
-    void setMode(ThemeMode mode);
-    void toggle();
-
     // Ensures embedded fonts/i18n are registered and AurryCraftStyle (Fusion) is installed on app.
     void applyToApplication(QApplication* app = nullptr);
     [[nodiscard]] bool isCraftStyleInstalled() const noexcept { return !craftStyle_.isNull(); }
@@ -126,16 +117,12 @@ public:
     [[nodiscard]] QFont monoFont(double pixelSize = 13.0, bool bold = false) const;
     [[nodiscard]] QFont codeFont(int pixelSize = 13, bool bold = false) const;
 
-signals:
-    void themeChanged(aurry::ui::ThemeMode mode);
-
 private:
     explicit ThemeManager(QObject* parent = nullptr);
     void rebuildPalette();
     void ensureCraftStyleInstalled(QApplication* app);
     void ensureFontFamiliesInitialized() const;
 
-    ThemeMode mode_ = ThemeMode::Light;
     ThemePalette palette_;
     QPointer<AurryCraftStyle> craftStyle_;
     const QApplication* styledApp_ = nullptr;

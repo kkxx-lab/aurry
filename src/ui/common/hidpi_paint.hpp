@@ -129,7 +129,7 @@ inline void drawSnappedVerticalRule(QPainter& p, qreal x, qreal y1, qreal y2,
 }
 
 // Stack-formatted QPixmapCache key for BrandMark emblem
-[[nodiscard]] inline QString buildBrandCacheKey(int logicalPx, bool darkMode, int dprX100) {
+[[nodiscard]] inline QString buildBrandCacheKey(int logicalPx, int dprX100) {
     char buf[40];
     char* p = buf;
     char* const end = buf + sizeof(buf);
@@ -137,8 +137,6 @@ inline void drawSnappedVerticalRule(QPainter& p, qreal x, qreal y1, qreal y2,
     *p++ = 'b';
     *p++ = '_';
     if (auto [n1, ec1] = std::to_chars(p, end, logicalPx, 10); ec1 == std::errc{}) p = n1;
-    *p++ = '_';
-    *p++ = darkMode ? '1' : '0';
     *p++ = '_';
     if (auto [n2, ec2] = std::to_chars(p, end, dprX100, 10); ec2 == std::errc{}) p = n2;
     return QString::fromLatin1(buf, static_cast<qsizetype>(p - buf));

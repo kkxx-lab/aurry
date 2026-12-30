@@ -796,8 +796,6 @@ PipelineRibbon::PipelineRibbon(QWidget* parent) : QWidget(parent) {
     });
     connect(sqlBtn_, &QPushButton::clicked, this, &PipelineRibbon::inspectSqlRequested);
     connect(exportBtn_, &QPushButton::clicked, this, &PipelineRibbon::exportRequested);
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this](ThemeMode) { applyTheme(); });
 
     applyTheme();
 }
@@ -1624,8 +1622,6 @@ PipelinePanel::PipelinePanel(QWidget* parent) : QWidget(parent) {
         clearProfile();
         setInspectorTab(0);
     });
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this](ThemeMode) { applyTheme(); });
 
     applyTheme();
 }

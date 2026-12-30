@@ -296,15 +296,14 @@ void testHiDpiAndMotionAndIconCache() {
     AURRY_EXPECT_EQ(p15.width(), 24);
     AURRY_EXPECT_TRUE(std::abs(p15.devicePixelRatio() - 1.5) < 1e-6);
 
-    const QPixmap bmL1 = renderBrandMark(24, false, 2.0);
-    const QPixmap bmL2 = renderBrandMark(24, false, 2.0);
-    const QPixmap bmD = renderBrandMark(24, true, 2.0);
+    const QPixmap bmL1 = renderBrandMark(24, 2.0);
+    const QPixmap bmL2 = renderBrandMark(24, 2.0);
+    const QPixmap bm32 = renderBrandMark(32, 2.0);
     AURRY_EXPECT_EQ(bmL1.cacheKey(), bmL2.cacheKey());
-    AURRY_EXPECT_TRUE(bmL1.cacheKey() != bmD.cacheKey());
+    AURRY_EXPECT_TRUE(bmL1.cacheKey() != bm32.cacheKey());
 
     // 4. ThemeManager Direction 2A OKLCH color preservation + O(1) QFont cache
     auto& tm = ThemeManager::instance();
-    tm.setMode(ThemeMode::Light);
     AURRY_EXPECT_EQ(tm.palette().bg_chrome.name().toUpper().toStdString(), std::string("#F4F5F7"));
     AURRY_EXPECT_EQ(tm.palette().primary_bg.name().toUpper().toStdString(), std::string("#13161B"));
     AURRY_EXPECT_EQ(tm.palette().accent.name().toUpper().toStdString(), std::string("#2E60DA"));

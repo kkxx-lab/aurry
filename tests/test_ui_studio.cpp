@@ -146,7 +146,7 @@ void seedUniversalTables(IQueryEngine* engine) {
 void testCommandPalette() {
     CommandPalette pal;
     bool triggeredImport = false;
-    bool triggeredTheme = false;
+    bool triggeredExport = false;
 
     pal.setCommands({
         PaletteCommand{QStringLiteral("import"), QStringLiteral("数据"),
@@ -157,10 +157,10 @@ void testCommandPalette() {
                        QStringLiteral("切换到 SQL 工作台"), QString(),
                        QStringLiteral("⌘2"), QStringLiteral("sql workbench"), {},
                        IconId::SqlTerminal},
-        PaletteCommand{QStringLiteral("theme"), QStringLiteral("外观"),
-                       QStringLiteral("切换浅色/深色主题"), QString(),
-                       QStringLiteral("⌘⇧D"), QStringLiteral("dark light theme"),
-                       [&]() { triggeredTheme = true; }, IconId::Moon},
+        PaletteCommand{QStringLiteral("export"), QStringLiteral("数据"),
+                       QStringLiteral("导出分析结果"), QString(),
+                       QStringLiteral("⌘E"), QStringLiteral("export parquet"),
+                       [&]() { triggeredExport = true; }, IconId::Export},
         PaletteCommand{QStringLiteral("rel_orders_2025"), QStringLiteral("数据表"),
                        QStringLiteral("分析数据表：orders_2025"), QStringLiteral("新建分析工作表"),
                        QString(), QStringLiteral("table orders"), {}, IconId::Table},
@@ -203,11 +203,11 @@ void testCommandPalette() {
     AURRY_EXPECT_FALSE(pal.grab().isNull());
     pal.hide();
 
-    pal.setFilterText(QStringLiteral("深色"));
+    pal.setFilterText(QStringLiteral("导出"));
     AURRY_EXPECT_EQ(pal.filteredCount(), 1);
-    AURRY_EXPECT_EQ(pal.filteredCommandIds().first().toStdString(), std::string("theme"));
+    AURRY_EXPECT_EQ(pal.filteredCommandIds().first().toStdString(), std::string("export"));
     AURRY_EXPECT_TRUE(pal.triggerIndex(0));
-    AURRY_EXPECT_TRUE(triggeredTheme);
+    AURRY_EXPECT_TRUE(triggeredExport);
     AURRY_EXPECT_FALSE(triggeredImport);
 
     pal.setFilterText(QStringLiteral("csv"));
@@ -447,16 +447,10 @@ void testAllEightStepEditors(IQueryEngine* engine, IPipelineCompiler* compiler) 
         if (!shotDirEnv.isEmpty()) {
             QDir outDir(QString::fromUtf8(shotDirEnv));
             outDir.mkpath(QStringLiteral("."));
-            ThemeManager::instance().setMode(ThemeMode::Light);
             dlg.show();
             pumpEventsMs(150);
             AURRY_EXPECT_TRUE(
                 dlg.grab().save(outDir.filePath(QStringLiteral("v4_step_join_preflight_light.png"))));
-            ThemeManager::instance().setMode(ThemeMode::Dark);
-            pumpEventsMs(120);
-            AURRY_EXPECT_TRUE(
-                dlg.grab().save(outDir.filePath(QStringLiteral("v4_step_join_preflight_dark.png"))));
-            ThemeManager::instance().setMode(ThemeMode::Light);
             dlg.hide();
         }
 
@@ -1022,7 +1016,6 @@ void testImportWizardAndExportDialog(IIngestService* ingest, IQueryEngine* engin
 void testMainWindowFullIntegrationAndScreenshots(IQueryEngine* engine,
                                                  IPipelineCompiler* compiler,
                                                  IIngestService* ingest) {
-    ThemeManager::instance().setMode(ThemeMode::Light);
     MainWindow win(engine, compiler, ingest);
     win.resize(1440, 900);
     AURRY_EXPECT_TRUE(win.windowTitle().contains("Aurry"));
@@ -1053,16 +1046,8 @@ void testMainWindowFullIntegrationAndScreenshots(IQueryEngine* engine,
         QDir outDir(QString::fromUtf8(shotDirEnv));
         outDir.mkpath(QStringLiteral("."));
 
-        ThemeManager::instance().setMode(ThemeMode::Light);
         pumpEventsMs(200);
         AURRY_EXPECT_TRUE(win.grab().save(outDir.filePath(QStringLiteral("v3_welcome_light.png"))));
-
-        ThemeManager::instance().setMode(ThemeMode::Dark);
-        pumpEventsMs(200);
-        AURRY_EXPECT_TRUE(win.grab().save(outDir.filePath(QStringLiteral("v3_welcome_dark.png"))));
-
-        ThemeManager::instance().setMode(ThemeMode::Light);
-        pumpEventsMs(120);
     }
 
     QString sid = win.createSheetFromRelation(QStringLiteral("orders_2025"),
@@ -1139,7 +1124,6 @@ void testMainWindowFullIntegrationAndScreenshots(IQueryEngine* engine,
     pumpEventsMs(450);
     if (!shotDirEnv.isEmpty()) {
         QDir outDir(QString::fromUtf8(shotDirEnv));
-        ThemeManager::instance().setMode(ThemeMode::Light);
         pumpEventsMs(250);
         AURRY_EXPECT_TRUE(
             win.grab().save(outDir.filePath(QStringLiteral("v3_studio_focus_light.png"))));
@@ -1180,21 +1164,11 @@ void testMainWindowFullIntegrationAndScreenshots(IQueryEngine* engine,
         outDir.mkpath(QStringLiteral("."));
 
         win.setInspectorVisible(false);
-        ThemeManager::instance().setMode(ThemeMode::Light);
         pumpEventsMs(300);
         AURRY_EXPECT_TRUE(
             win.grab().save(outDir.filePath(QStringLiteral("v3_studio_chart_light.png"))));
 
-        // Dark 展示：切换深色 + 在右侧检查器 Tab 2 展示 amount 列画像
-        ThemeManager::instance().setMode(ThemeMode::Dark);
-        win.setInspectorVisible(true);
-        win.setInspectorTab(2);
-        pumpEventsMs(300);
-        AURRY_EXPECT_TRUE(
-            win.grab().save(outDir.filePath(QStringLiteral("v3_studio_dark.png"))));
-
         // 1440x900 Light 合成浮层展示：FilterStepDialog（2px 逻辑轨 + 实时筛选摘要）与 JoinSetOpStepDialog（双匹配率仪表）
-        ThemeManager::instance().setMode(ThemeMode::Light);
         win.setInspectorVisible(false);
         win.setActiveSheetChartVisible(false);
         pumpEventsMs(250);
@@ -1286,11 +1260,6 @@ void testMainWindowFullIntegrationAndScreenshots(IQueryEngine* engine,
     win.setInspectorTab(0);
     AURRY_EXPECT_EQ(win.currentInspectorTab(), 0);
 
-    win.toggleTheme();
-    AURRY_EXPECT_TRUE(ThemeManager::instance().mode() == ThemeMode::Dark);
-    win.toggleTheme();
-    AURRY_EXPECT_TRUE(ThemeManager::instance().mode() == ThemeMode::Light);
-
     // 验证 Add #4 (每工作表 Undo/Redo)、Add #5 (⌘F 全表筛选)、Add #3 (列头动作 find_dups)
     AURRY_EXPECT_TRUE(win.canUndoActiveSheet());
     AURRY_EXPECT_TRUE(win.undoActiveSheet());
@@ -1337,7 +1306,6 @@ void testMainWindowFullIntegrationAndScreenshots(IQueryEngine* engine,
     // 验证 Lane M3/M5 Tier 3：非模态右侧步骤编辑抽屉（与实时 DataGridView 并排、无幕布阻断、应用步骤、脏草稿守卫 + 1440x900 实机截图）
     AURRY_EXPECT_TRUE(AurryToastHost::forWidget(&win) != nullptr);
     {
-        ThemeManager::instance().setMode(ThemeMode::Light);
         win.setInspectorVisible(false);
         win.setActiveSheetChartVisible(false);
         pumpEventsMs(180);
@@ -1357,14 +1325,6 @@ void testMainWindowFullIntegrationAndScreenshots(IQueryEngine* engine,
             outDir.mkpath(QStringLiteral("."));
             AURRY_EXPECT_TRUE(
                 win.grab().save(outDir.filePath(QStringLiteral("v4_nonmodal_drawer_light.png"))));
-
-            ThemeManager::instance().setMode(ThemeMode::Dark);
-            pumpEventsMs(200);
-            AURRY_EXPECT_TRUE(
-                win.grab().save(outDir.filePath(QStringLiteral("v4_nonmodal_drawer_dark.png"))));
-
-            ThemeManager::instance().setMode(ThemeMode::Light);
-            pumpEventsMs(120);
         }
 
         // 未修改草稿直接关闭，零拦截
@@ -1471,27 +1431,17 @@ void testHarmonyInvariantsAndShowcase(IQueryEngine* engine,
         AURRY_EXPECT_TRUE(showcaseDir.mkpath(QStringLiteral(".")));
     }
 
-    ThemeManager::instance().setMode(ThemeMode::Light);
     MainWindow win(engine, compiler, ingest);
     win.resize(1440, 900);
     win.refreshCatalog();
     win.show();
     pumpEventsMs(220);
 
-    // Showcase 01 & 02: Welcome Light & Dark (1440x900)
+    // Showcase 01: Welcome Light (1440x900)
     if (saveShowcase) {
-        ThemeManager::instance().setMode(ThemeMode::Light);
         pumpEventsMs(180);
         AURRY_EXPECT_TRUE(
             win.grab().save(showcaseDir.filePath(QStringLiteral("01_welcome_light.png"))));
-
-        ThemeManager::instance().setMode(ThemeMode::Dark);
-        pumpEventsMs(180);
-        AURRY_EXPECT_TRUE(
-            win.grab().save(showcaseDir.filePath(QStringLiteral("02_welcome_dark.png"))));
-
-        ThemeManager::instance().setMode(ThemeMode::Light);
-        pumpEventsMs(120);
     }
 
     auto* topBar = win.findChild<QWidget*>(QStringLiteral("studioTopBar"));
@@ -1686,7 +1636,6 @@ void testHarmonyInvariantsAndShowcase(IQueryEngine* engine,
 
     // Showcase 08: SQL Workbench + Compact EXPLAIN Waterfall + Single StatusBar
     if (saveShowcase) {
-        ThemeManager::instance().setMode(ThemeMode::Light);
         pumpEventsMs(160);
         AURRY_EXPECT_TRUE(win.grab().save(
             showcaseDir.filePath(QStringLiteral("08_sql_workbench_explain_light.png"))));
@@ -1726,7 +1675,6 @@ void testHarmonyInvariantsAndShowcase(IQueryEngine* engine,
 
     // Showcase 09: Table Diff Light (40px command bar + 50px ledger KPI + 4px composition bar)
     if (saveShowcase) {
-        ThemeManager::instance().setMode(ThemeMode::Light);
         pumpEventsMs(180);
         AURRY_EXPECT_TRUE(
             win.grab().save(showcaseDir.filePath(QStringLiteral("09_table_diff_light.png"))));
@@ -1922,19 +1870,11 @@ void testHarmonyInvariantsAndShowcase(IQueryEngine* engine,
         win.setActiveSheetChartVisible(false);
 
         // 03: Analysis Focus Light
-        ThemeManager::instance().setMode(ThemeMode::Light);
         pumpEventsMs(260);
         AURRY_EXPECT_TRUE(win.grab().save(
             showcaseDir.filePath(QStringLiteral("03_analysis_focus_light.png"))));
 
-        // 04: Analysis Focus Dark
-        ThemeManager::instance().setMode(ThemeMode::Dark);
-        pumpEventsMs(220);
-        AURRY_EXPECT_TRUE(win.grab().save(
-            showcaseDir.filePath(QStringLiteral("04_analysis_focus_dark.png"))));
-
         // 05: Analysis Chart Light
-        ThemeManager::instance().setMode(ThemeMode::Light);
         ChartSpec barSpec;
         barSpec.type = ChartType::Bar;
         barSpec.x_column = "province";
@@ -1956,8 +1896,7 @@ void testHarmonyInvariantsAndShowcase(IQueryEngine* engine,
         win.closeStepEditorDrawer(false);
         pumpEventsMs(100);
 
-        // 07: Analysis Inspector Tab 2 Profile Dark (62px header aligned with Datum H3)
-        ThemeManager::instance().setMode(ThemeMode::Dark);
+        // 07: Analysis Inspector Tab 2 Profile Light (62px header aligned with Datum H3)
         if (analysisGrid) {
             analysisGrid->inspectColumnProfile(QStringLiteral("amount"));
         }
@@ -1965,12 +1904,11 @@ void testHarmonyInvariantsAndShowcase(IQueryEngine* engine,
         AURRY_EXPECT_TRUE(win.isInspectorVisible());
         AURRY_EXPECT_EQ(win.currentInspectorTab(), 2);
         AURRY_EXPECT_TRUE(win.grab().save(
-            showcaseDir.filePath(QStringLiteral("07_analysis_inspector_profile_dark.png"))));
+            showcaseDir.filePath(QStringLiteral("07_analysis_inspector_profile_light.png"))));
         win.setInspectorVisible(false);
         pumpEventsMs(100);
 
-        // 10: CommandPalette Dark over full 1440x900 MainWindow with real AurryDimScrim
-        ThemeManager::instance().setMode(ThemeMode::Dark);
+        // 10: CommandPalette Light over full 1440x900 MainWindow with real AurryDimScrim
         win.setActiveSheetChartVisible(true);
         pumpEventsMs(260);
         bool capturedPalShot = false;
@@ -1984,7 +1922,7 @@ void testHarmonyInvariantsAndShowcase(IQueryEngine* engine,
                 painter.drawPixmap(px, py, palPm);
                 painter.end();
                 capturedPalShot = basePm.save(
-                    showcaseDir.filePath(QStringLiteral("10_command_palette_dark.png")));
+                    showcaseDir.filePath(QStringLiteral("10_command_palette_light.png")));
                 pal->reject();
             }
         });
@@ -1992,7 +1930,6 @@ void testHarmonyInvariantsAndShowcase(IQueryEngine* engine,
         AURRY_EXPECT_TRUE(capturedPalShot);
 
         // 11: ImportWizard Light over full 1440x900 MainWindow (8 unclipped cols + real AurryDimScrim)
-        ThemeManager::instance().setMode(ThemeMode::Light);
         pumpEventsMs(220);
         QTemporaryDir impShotTmp;
         AURRY_EXPECT_TRUE(impShotTmp.isValid());
