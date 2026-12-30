@@ -28,8 +28,8 @@ class AurrySheetFooter;
 class AurrySheetHeader;
 class DuckDbSqlHighlighter;
 
-// 统一数据与 SQL 导出对话框（Tier 5 Focused Modal Sheet · AurryDialogSheet + 7 种纯流式离线导出格式）
-class ExportDialog : public AurryDialogSheet {
+// 统一数据与 SQL 导出工作区页（全画布嵌入式 QWidget · 7 种纯流式离线导出格式）
+class ExportDialog : public QWidget {
     Q_OBJECT
 
 public:
@@ -44,10 +44,14 @@ public:
     };
 
     ExportDialog(IIngestService* ingest,
-                 const QString& sql,
-                 const QString& defaultName,
+                 const QString& sql = {},
+                 const QString& defaultName = {},
                  QWidget* parent = nullptr);
     ~ExportDialog() override;
+
+    void configureExport(const QString& sql, const QString& defaultName);
+    void cancelAndWait();
+    [[nodiscard]] bool isRunning() const noexcept { return running_.load(); }
 
     // 便于自动化测试配置与校验
     void setFormatChoice(FormatChoice choice);
@@ -61,6 +65,7 @@ public:
 
 signals:
     void exportCompleted(const aurry::ExportResult& result);
+    void closeRequested();
 
 protected:
     void keyPressEvent(QKeyEvent* event) override;

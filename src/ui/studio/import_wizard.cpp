@@ -116,17 +116,12 @@ void stylePreviewTable(QTableWidget* table, const QString& objectName) {
 } // namespace
 
 ImportWizard::ImportWizard(IIngestService* ingest, IQueryEngine* engine, QWidget* parent)
-    : AurryDialogSheet(parent, /*dismissOnOutsideClick=*/false), ingest_(ingest), engine_(engine) {
-    setWindowTitle(QStringLiteral("导入本地数据"));
+    : QWidget(parent), ingest_(ingest), engine_(engine) {
     setObjectName(QStringLiteral("aurryImportWizard"));
-    setModal(true);
-
-    // 自适应尺寸：minW = 760 (+28 shadow gutter = 788)，默认 min(996, availW - 32) x min(640, availH - 32)
-    setMinimumWidth(788);
-    applyAdaptiveSheetSize(604);
+    setMinimumWidth(640);
 
     auto* outerLay = new QVBoxLayout(this);
-    outerLay->setContentsMargins(14, 14, 14, 14);
+    outerLay->setContentsMargins(0, 0, 0, 0);
     outerLay->setSpacing(0);
 
     // 52px typography-first AurrySheetHeader + 3-segment AurrySegmentedControl
@@ -543,7 +538,7 @@ ImportWizard::ImportWizard(IIngestService* ingest, IQueryEngine* engine, QWidget
             cancelRequested_.store(true);
             sheetFooter_->setStatusText(QStringLiteral("正在取消导入…"));
         } else {
-            reject();
+            emit closeRequested();
         }
     };
     connect(sheetHeader_, &AurrySheetHeader::closeRequested, this, onCancelOrClose);
@@ -648,44 +643,46 @@ ImportWizard::ImportWizard(IIngestService* ingest, IQueryEngine* engine, QWidget
 }
 
 ImportWizard::~ImportWizard() {
-    cancelRequested_.store(true);
-    finishWorker();
+    cancelAndWait();
 }
 
-void ImportWizard::applyAdaptiveSheetSize(int desiredCardHeight) {
-    QScreen* scr = nullptr;
-    if (parentWidget()) {
-        if (QWidget* win = parentWidget()->window(); win && win->windowHandle()) {
-            scr = win->windowHandle()->screen();
-        }
+void ImportWizard::cancelAndWait() {
+    cancelRequested_.store(true);
+    finishWorker();
+    running_.store(false);
+    if (sheetFooter_) {
+        sheetFooter_->primaryButton()->setEnabled(true);
     }
-    if (!scr) scr = QGuiApplication::primaryScreen();
+    if (modeSeg_) {
+        modeSeg_->setEnabled(true);
+    }
+    if (progressBar_) {
+        progressBar_->setVisible(false);
+        progressBar_->setRange(0, 100);
+        progressBar_->setValue(0);
+    }
+}
 
-    int availW = 1280;
-    int availH = 800;
-    if (scr) {
-        const QRect g = scr->availableGeometry();
-        if (g.width() > 320 && g.height() > 240) {
-            availW = g.width();
-            availH = g.height();
-        }
+void ImportWizard::openSingleFileMode(const QString& initialPath) {
+    cancelAndWait();
+    lastResult_.reset();
+    if (sheetFooter_) {
+        sheetFooter_->setStatusText(QStringLiteral("所有源文件均以只读方式解析，绝不修改原始文件"));
     }
-    if (parentWidget()) {
-        if (QWidget* win = parentWidget()->window();
-            win && win->width() > 320 && win->height() > 240) {
-            availW = std::max(availW, win->width());
-            availH = std::max(availH, win->height());
-        }
+    modeSeg_->setCurrentIndex(0, true);
+    if (!initialPath.isEmpty()) {
+        setInitialPath(initialPath);
     }
-    const int totalW = std::max(788, std::min(1008, availW - 32));
-    const int totalH = std::max(496, std::min(desiredCardHeight + 28, availH - 32));
-    resize(totalW, totalH);
 }
 
 void ImportWizard::keyPressEvent(QKeyEvent* event) {
-    if (event->key() == Qt::Key_Escape && running_.load()) {
-        cancelRequested_.store(true);
-        sheetFooter_->setStatusText(QStringLiteral("正在取消导入…"));
+    if (event->key() == Qt::Key_Escape) {
+        if (running_.load()) {
+            cancelRequested_.store(true);
+            sheetFooter_->setStatusText(QStringLiteral("正在取消导入…"));
+        } else {
+            emit closeRequested();
+        }
         event->accept();
         return;
     }
@@ -695,11 +692,11 @@ void ImportWizard::keyPressEvent(QKeyEvent* event) {
         event->accept();
         return;
     }
-    AurryDialogSheet::keyPressEvent(event);
+    QWidget::keyPressEvent(event);
 }
 
 void ImportWizard::resizeEvent(QResizeEvent* event) {
-    AurryDialogSheet::resizeEvent(event);
+    QWidget::resizeEvent(event);
     fitPreviewColumns(previewTable_);
     fitPreviewColumns(clipPreviewTable_);
 }
@@ -1070,20 +1067,10 @@ void ImportWizard::updateAdaptivePreviewHeight() {
         previewTable_->setVerticalScrollBarPolicy(
             (kHeaderH + rows * kRowH + 4 <= 268) ? Qt::ScrollBarAlwaysOff
                                                  : Qt::ScrollBarAsNeeded);
-
-        const int formatH = !formatStrip_->isHidden() ? 36 : 0;
-        const int subH = !subObjectRow_->isHidden() ? 36 : 0;
-        const int schemaH = schemaExpanded_ ? 152 : 0;
-        const int targetCardH =
-            std::clamp(324 + formatH + subH + exactH + schemaH, 456, 720);
-        applyAdaptiveSheetSize(targetCardH);
     } else {
         previewTable_->setMinimumHeight(200);
-        previewTable_->setMaximumHeight(350);
+        previewTable_->setMaximumHeight(QWIDGETSIZE_MAX);
         previewTable_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-        if (height() < 620) {
-            applyAdaptiveSheetSize(604);
-        }
     }
 }
 
@@ -1640,7 +1627,6 @@ void ImportWizard::startImport() {
                                 .arg(res->elapsed_ms, 0, 'f', 1));
                     }
                     emit importSucceeded(res.value());
-                    accept();
                 } else {
                     progressBar_->setVisible(false);
                     sheetFooter_->setStatusText(
@@ -1674,7 +1660,7 @@ void ImportWizard::applyTheme() {
     const QColor pillHover = hasProtectedCols_ ? p.semantic_added_bg : p.bg_hover;
 
     QString qss = QStringLiteral(R"(
-QDialog#aurryImportWizard { background: transparent; border: none; }
+QWidget#aurryImportWizard { background: %BG_SURFACE%; border: none; }
 QWidget#importBody { background: transparent; }
 QFrame#importIdentityBar, QFrame#importFolderIdentityBar {
     background: %BG_SUBTLE%; border: 1px solid %BORDER_HAIRLINE%; border-radius: 8px;
@@ -1712,6 +1698,7 @@ QTableWidget#importClipPreviewTable QHeaderView::section:vertical {
     font-size: 11px; font-weight: 400;
 }
 )");
+    qss.replace(QStringLiteral("%BG_SURFACE%"), p.bg_surface.name());
     qss.replace(QStringLiteral("%BG_SUBTLE%"), p.bg_subtle.name());
     qss.replace(QStringLiteral("%BG_SURFACE%"), p.bg_surface.name());
     qss.replace(QStringLiteral("%BORDER_HAIRLINE%"), p.border_hairline.name());

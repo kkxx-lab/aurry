@@ -414,42 +414,28 @@ int main(int argc, char* argv[]) {
     win.activateSheet(sheetId);
     pumpEventsMs(450);
 
-    bool capturedPalette = false;
-    QTimer::singleShot(150, &win, [&]() {
-        auto* pal = qobject_cast<CommandPalette*>(QApplication::activeModalWidget());
-        if (!pal) {
-            pal = win.findChild<CommandPalette*>();
-        }
-        AURRY_EXPECT_TRUE(pal != nullptr);
-        if (pal) {
-            AURRY_EXPECT_TRUE(pal->filteredCount() >= 10);
-            pumpEventsMs(120);
-            if (saveShots) {
-                QPixmap basePm = win.grab();
-                QPixmap palPm = pal->grab();
-                QPainter painter(&basePm);
-                // 柔和半透明 O3 遮罩突出浮层层次
-                painter.fillRect(basePm.rect(), ThemeManager::instance().palette().scrim_overlay);
-                const int px = (basePm.width() - palPm.width()) / 2;
-                const int py = std::max(56, basePm.height() / 7);
-                painter.drawPixmap(px, py, palPm);
-                painter.end();
-                AURRY_EXPECT_EQ(basePm.width(), 1440);
-                AURRY_EXPECT_EQ(basePm.height(), 900);
-                capturedPalette =
-                    basePm.save(shotDir.filePath(QStringLiteral("command_palette_light.png")));
-                AURRY_EXPECT_TRUE(capturedPalette);
-            } else {
-                capturedPalette = true;
-            }
-            pal->reject();
-        }
-    });
     win.openCommandPalette();
-    AURRY_EXPECT_TRUE(capturedPalette);
+    pumpEventsMs(150);
+    AURRY_EXPECT_TRUE(QApplication::activeModalWidget() == nullptr);
+    AURRY_EXPECT_TRUE(win.isCommandPaletteOpen());
+    auto* pal = win.findChild<CommandPalette*>();
+    AURRY_EXPECT_TRUE(pal != nullptr && pal->isVisible());
+    if (pal) {
+        AURRY_EXPECT_TRUE(pal->filteredCount() >= 10);
+        if (saveShots) {
+            QPixmap basePm = win.grab();
+            AURRY_EXPECT_EQ(basePm.width(), 1440);
+            AURRY_EXPECT_EQ(basePm.height(), 900);
+            AURRY_EXPECT_TRUE(
+                basePm.save(shotDir.filePath(QStringLiteral("command_palette_light.png"))));
+        }
+        pal->closePalette();
+        pumpEventsMs(80);
+    }
+    AURRY_EXPECT_FALSE(win.isCommandPaletteOpen());
 
     // =========================================================================
-    // 4b. Porcelain Light 主窗口 + 离线数据导入向导 (长编码保护 + 实时预览)
+    // 4b. Porcelain Light 主窗口 + 全画布离线数据导入页 (长编码保护 + 实时预览)
     //     截图 4: import_wizard_light.png
     // =========================================================================
     const QString importDemoCsv = tmpDir.filePath(QStringLiteral("customer_transactions_2025.csv"));
@@ -471,39 +457,26 @@ int main(int argc, char* argv[]) {
     win.activateSheet(sheetId);
     pumpEventsMs(300);
 
-    bool capturedImportWizard = false;
-    QTimer::singleShot(180, &win, [&]() {
-        auto* wiz = qobject_cast<ImportWizard*>(QApplication::activeModalWidget());
-        if (!wiz) {
-            wiz = win.findChild<ImportWizard*>();
-        }
-        AURRY_EXPECT_TRUE(wiz != nullptr);
-        if (wiz) {
-            pumpEventsMs(180);
-            AURRY_EXPECT_EQ(wiz->previewRowCount(), 6);
-            AURRY_EXPECT_EQ(wiz->schemaRowCount(), 8);
-            if (saveShots) {
-                QPixmap basePm = win.grab();
-                QPixmap wizPm = wiz->grab();
-                QPainter painter(&basePm);
-                painter.fillRect(basePm.rect(), ThemeManager::instance().palette().scrim_overlay);
-                const int px = std::max(0, (basePm.width() - wizPm.width()) / 2);
-                const int py = std::max(0, (basePm.height() - wizPm.height()) / 2);
-                painter.drawPixmap(px, py, wizPm);
-                painter.end();
-                AURRY_EXPECT_EQ(basePm.width(), 1440);
-                AURRY_EXPECT_EQ(basePm.height(), 900);
-                capturedImportWizard =
-                    basePm.save(shotDir.filePath(QStringLiteral("import_wizard_light.png")));
-                AURRY_EXPECT_TRUE(capturedImportWizard);
-            } else {
-                capturedImportWizard = true;
-            }
-            wiz->reject();
-        }
-    });
     win.openImportWizard(importDemoCsv);
-    AURRY_EXPECT_TRUE(capturedImportWizard);
+    pumpEventsMs(240);
+    AURRY_EXPECT_TRUE(QApplication::activeModalWidget() == nullptr);
+    AURRY_EXPECT_TRUE(win.isImportPageOpen());
+    auto* wiz = win.findChild<ImportWizard*>();
+    AURRY_EXPECT_TRUE(wiz != nullptr && wiz->isVisible());
+    if (wiz) {
+        AURRY_EXPECT_EQ(wiz->previewRowCount(), 6);
+        AURRY_EXPECT_EQ(wiz->schemaRowCount(), 8);
+        if (saveShots) {
+            QPixmap basePm = win.grab();
+            AURRY_EXPECT_EQ(basePm.width(), 1440);
+            AURRY_EXPECT_EQ(basePm.height(), 900);
+            AURRY_EXPECT_TRUE(
+                basePm.save(shotDir.filePath(QStringLiteral("import_wizard_light.png"))));
+        }
+    }
+    win.switchViewMode(0);
+    pumpEventsMs(100);
+    AURRY_EXPECT_FALSE(win.isImportPageOpen());
 
     // =========================================================================
     // 5. .aurrydb 单文件工程保存与独立 MainWindow 重载闭环

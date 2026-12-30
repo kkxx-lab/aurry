@@ -61,6 +61,7 @@ signals:
     void selectionStatsChanged(const aurry::SelectionStats& stats);
     void statusMessageChanged(const QString& text);
     void queryRunningChanged(bool running, const QString& detail);
+    void exportRequested(const QString& sql, const QString& defaultName);
 
 private:
     class OptionsTriggerButton;

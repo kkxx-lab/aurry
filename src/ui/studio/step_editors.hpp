@@ -41,11 +41,11 @@ struct StepEditorContext {
 };
 
 enum class EditorLayoutMode : uint8_t {
-    FloatingSheet = 0, // Wide 760–900px standalone QDialog layout (preserves all existing tests)
+    FloatingSheet = 0, // Wide 760–900px layout mode
     SideDrawer = 1     // Compact 440–520px vertical-flow layout beside live scrollable DataGridView
 };
 
-// Base QWidget for all 8 step editor bodies (hosted EITHER in StepEditorDrawerHost OR XxxStepDialog)
+// Base QWidget for all 8 step editor bodies (hosted in MainWindow's non-modal StepEditorDrawerHost)
 class StepEditorWidget : public QWidget {
     Q_OBJECT
 
@@ -66,6 +66,13 @@ public:
     [[nodiscard]] virtual QString statusText() const { return {}; }
     [[nodiscard]] virtual int preferredDrawerWidth() const noexcept { return 460; }
     virtual void focusPrimaryField() {}
+
+    // Concrete editor inspection / round-trip hooks
+    virtual void setStep(const PipelineStep& step) { (void)step; }
+    [[nodiscard]] virtual QString liveSummaryText() const { return {}; }
+    [[nodiscard]] virtual QString windowPreviewSql() const { return {}; }
+    virtual void triggerPreflightNow() {}
+    [[nodiscard]] virtual QString preflightSummaryText() const { return {}; }
 
 signals:
     void dirtyChanged(bool dirty);
@@ -152,172 +159,5 @@ private:
     JoinPreflightReport report_;
     QPushButton* refreshBtn_ = nullptr;
 };
-
-// (1) 列管理与清洗编辑器（Tier 5 独立浮层薄封装，复用 ColumnOpsStepEditor）
-class ColumnOpsStepDialog : public AurryDialogSheet {
-    Q_OBJECT
-
-public:
-    ColumnOpsStepDialog(const StepEditorContext& ctx, const PipelineStep* existing = nullptr,
-                        QWidget* parent = nullptr);
-
-    [[nodiscard]] PipelineStep buildStep() const;
-    [[nodiscard]] PipelineStep resultStep() const { return buildStep(); }
-    void setSpec(const ColumnOpsSpec& spec);
-    [[nodiscard]] StepEditorWidget* editorWidget() const noexcept;
-
-private:
-    ColumnOpsStepEditor* editor_ = nullptr;
-    AurrySheetHeader* sheetHeader_ = nullptr;
-    AurrySheetFooter* sheetFooter_ = nullptr;
-    QLineEdit* headerLabelEdit_ = nullptr;
-};
-
-// (2) 条件筛选编辑器（Tier 5 独立浮层薄封装，复用 FilterStepEditor）
-class FilterStepDialog : public AurryDialogSheet {
-    Q_OBJECT
-
-public:
-    FilterStepDialog(const StepEditorContext& ctx, const PipelineStep* existing = nullptr,
-                     QWidget* parent = nullptr);
-
-    [[nodiscard]] PipelineStep buildStep() const;
-    [[nodiscard]] PipelineStep resultStep() const { return buildStep(); }
-    void setSpec(const FilterSpec& spec);
-    [[nodiscard]] QString liveSummaryText() const;
-    [[nodiscard]] StepEditorWidget* editorWidget() const noexcept;
-
-private:
-    FilterStepEditor* editor_ = nullptr;
-    AurrySheetHeader* sheetHeader_ = nullptr;
-    AurrySheetFooter* sheetFooter_ = nullptr;
-    QLineEdit* headerLabelEdit_ = nullptr;
-};
-
-// (3) 派生计算与可视化窗口函数编辑器（Tier 5 独立浮层薄封装，复用 ComputeWindowStepEditor）
-class ComputeWindowStepDialog : public AurryDialogSheet {
-    Q_OBJECT
-
-public:
-    ComputeWindowStepDialog(const StepEditorContext& ctx, const PipelineStep* existing = nullptr,
-                            QWidget* parent = nullptr);
-
-    [[nodiscard]] PipelineStep buildStep() const;
-    [[nodiscard]] PipelineStep resultStep() const { return buildStep(); }
-    void setSpec(const ComputeWindowSpec& spec);
-    [[nodiscard]] QString windowPreviewSql() const;
-    [[nodiscard]] StepEditorWidget* editorWidget() const noexcept;
-
-private:
-    ComputeWindowStepEditor* editor_ = nullptr;
-    AurrySheetHeader* sheetHeader_ = nullptr;
-    AurrySheetFooter* sheetFooter_ = nullptr;
-};
-
-// (4) 分组汇总与透视/逆透视编辑器（Tier 5 独立浮层薄封装，复用 AggregatePivotStepEditor）
-class AggregatePivotStepDialog : public AurryDialogSheet {
-    Q_OBJECT
-
-public:
-    AggregatePivotStepDialog(const StepEditorContext& ctx, const PipelineStep* existing = nullptr,
-                             QWidget* parent = nullptr);
-
-    [[nodiscard]] PipelineStep buildStep() const;
-    [[nodiscard]] PipelineStep resultStep() const { return buildStep(); }
-    void setSpec(const AggregatePivotSpec& spec);
-    [[nodiscard]] StepEditorWidget* editorWidget() const noexcept;
-
-private:
-    AggregatePivotStepEditor* editor_ = nullptr;
-    AurrySheetHeader* sheetHeader_ = nullptr;
-    AurrySheetFooter* sheetFooter_ = nullptr;
-};
-
-// (5) 多表关联与集合运算编辑器（Tier 5 独立浮层薄封装，复用 JoinSetOpStepEditor）
-class JoinSetOpStepDialog : public AurryDialogSheet {
-    Q_OBJECT
-
-public:
-    JoinSetOpStepDialog(const StepEditorContext& ctx, const PipelineStep* existing = nullptr,
-                        QWidget* parent = nullptr);
-    ~JoinSetOpStepDialog() override;
-
-    [[nodiscard]] PipelineStep buildStep() const;
-    [[nodiscard]] PipelineStep resultStep() const { return buildStep(); }
-    void setSpec(const JoinSetOpSpec& spec);
-    void triggerPreflightNow();
-    [[nodiscard]] QString preflightSummaryText() const;
-    [[nodiscard]] StepEditorWidget* editorWidget() const noexcept;
-
-private:
-    JoinSetOpStepEditor* editor_ = nullptr;
-    AurrySheetHeader* sheetHeader_ = nullptr;
-    AurrySheetFooter* sheetFooter_ = nullptr;
-};
-
-// (6) 去重、查重与可复现抽样编辑器（Tier 5 独立浮层薄封装，复用 DedupeSampleStepEditor）
-class DedupeSampleStepDialog : public AurryDialogSheet {
-    Q_OBJECT
-
-public:
-    DedupeSampleStepDialog(const StepEditorContext& ctx, const PipelineStep* existing = nullptr,
-                           QWidget* parent = nullptr);
-
-    [[nodiscard]] PipelineStep buildStep() const;
-    [[nodiscard]] PipelineStep resultStep() const { return buildStep(); }
-    void setSpec(const DedupeSampleSpec& spec);
-    [[nodiscard]] StepEditorWidget* editorWidget() const noexcept;
-
-private:
-    DedupeSampleStepEditor* editor_ = nullptr;
-    AurrySheetHeader* sheetHeader_ = nullptr;
-    AurrySheetFooter* sheetFooter_ = nullptr;
-};
-
-// (7) 排序与切片编辑器（Tier 5 独立浮层薄封装，复用 SortSliceStepEditor）
-class SortSliceStepDialog : public AurryDialogSheet {
-    Q_OBJECT
-
-public:
-    SortSliceStepDialog(const StepEditorContext& ctx, const PipelineStep* existing = nullptr,
-                        QWidget* parent = nullptr);
-
-    [[nodiscard]] PipelineStep buildStep() const;
-    [[nodiscard]] PipelineStep resultStep() const { return buildStep(); }
-    void setSpec(const SortSliceSpec& spec);
-    [[nodiscard]] StepEditorWidget* editorWidget() const noexcept;
-
-private:
-    SortSliceStepEditor* editor_ = nullptr;
-    AurrySheetHeader* sheetHeader_ = nullptr;
-    AurrySheetFooter* sheetFooter_ = nullptr;
-    QLineEdit* headerLabelEdit_ = nullptr;
-};
-
-// (8) 内联原生 SQL 节点编辑器（Tier 5 独立浮层薄封装，复用 RawSqlStepEditor）
-class RawSqlStepDialog : public AurryDialogSheet {
-    Q_OBJECT
-
-public:
-    RawSqlStepDialog(const StepEditorContext& ctx, const PipelineStep* existing = nullptr,
-                     QWidget* parent = nullptr);
-
-    [[nodiscard]] PipelineStep buildStep() const;
-    [[nodiscard]] PipelineStep resultStep() const { return buildStep(); }
-    void setSpec(const RawSqlSpec& spec);
-    [[nodiscard]] StepEditorWidget* editorWidget() const noexcept;
-
-private:
-    RawSqlStepEditor* editor_ = nullptr;
-    AurrySheetHeader* sheetHeader_ = nullptr;
-    AurrySheetFooter* sheetFooter_ = nullptr;
-    QLineEdit* headerLabelEdit_ = nullptr;
-};
-
-// 统一入口：根据步骤类型弹出专属编辑器，用户点击确认返回完整 PipelineStep
-std::optional<PipelineStep> editStepDialog(StepKind kind,
-                                           const PipelineStep* existing,
-                                           const StepEditorContext& ctx,
-                                           QWidget* parent = nullptr);
 
 } // namespace aurry::ui

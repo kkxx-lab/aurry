@@ -9,14 +9,14 @@
 #include <QComboBox>
 #include <QFormLayout>
 #include <QFrame>
-#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QPainter>
 #include <QPushButton>
-#include <QScreen>
+#include <QScrollArea>
 #include <QTableWidget>
 #include <QVBoxLayout>
 
@@ -25,8 +25,6 @@
 namespace aurry::ui {
 
 namespace {
-
-constexpr int kSheetShadowGutter = 14;
 
 std::vector<HierarchyLevel> defaultDatePartLevels() {
     return {
@@ -40,86 +38,87 @@ std::vector<HierarchyLevel> defaultDatePartLevels() {
 } // namespace
 
 // ============================================================================
-// HierarchyEditorDialog — Heavy-Stock Frameless Floating Sheet
+// HierarchyEditorPanel — Non-Modal Docked Right-Pane Hierarchy Editor
 // ============================================================================
 
-HierarchyEditorDialog::HierarchyEditorDialog(const QString& sourceRelation,
-                                             const std::vector<ColumnSchema>& columns,
-                                             const std::vector<DimensionHierarchy>& existing,
-                                             QWidget* parent)
-    : AurryDialogSheet(parent, /*dismissOnOutsideClick=*/false),
-      sourceRelation_(sourceRelation),
-      columns_(columns),
-      items_(existing) {
-    setWindowTitle(QStringLiteral("管理维度层级"));
-    QScreen* scr = (parent && parent->screen()) ? parent->screen() : QGuiApplication::primaryScreen();
-    const QRect avail = scr ? scr->availableGeometry() : QRect(0, 0, 1440, 900);
-    const int targetW = std::min(828, std::max(640, avail.width() - 32));
-    const int targetH = std::min(536, std::max(420, avail.height() - 32));
-    resize(targetW, targetH);
+HierarchyEditorPanel::HierarchyEditorPanel(QWidget* parent) : QWidget(parent) {
+    buildUi();
+}
+
+HierarchyEditorPanel::HierarchyEditorPanel(const QString& sourceRelation,
+                                           const std::vector<ColumnSchema>& columns,
+                                           const std::vector<DimensionHierarchy>& existing,
+                                           QWidget* parent)
+    : QWidget(parent) {
+    buildUi();
+    configure(sourceRelation, columns, existing);
+}
+
+void HierarchyEditorPanel::buildUi() {
+    setObjectName(QStringLiteral("hierarchyEditorPanel"));
+    setMinimumWidth(320);
+    setMaximumWidth(640);
 
     auto* outerLay = new QVBoxLayout(this);
-    outerLay->setContentsMargins(kSheetShadowGutter, kSheetShadowGutter,
-                                 kSheetShadowGutter, kSheetShadowGutter);
+    outerLay->setContentsMargins(0, 0, 0, 0);
     outerLay->setSpacing(0);
 
-    const QString subtitle =
-        sourceRelation_.isEmpty()
-            ? QStringLiteral("定义多列钻取路径或日期自动层级，在分析表中逐级下钻与上卷")
-            : QStringLiteral("为数据表 %1 配置多列路径或日期自动钻取层级").arg(sourceRelation_);
-    sheetHeader_ = new AurrySheetHeader(IconId::Hierarchy, QStringLiteral("管理维度层级"),
-                                        subtitle, this);
+    sheetHeader_ = new AurrySheetHeader(IconId::Hierarchy, QStringLiteral("管理维度层级"), {}, this);
+    sheetHeader_->setCompactDrawerMode(true); // 40px 锁死 Datum H1 = 90.5px
     outerLay->addWidget(sheetHeader_);
 
-    auto* bodyHost = new QWidget(this);
+    bodyScroll_ = new QScrollArea(this);
+    bodyScroll_->setObjectName(QStringLiteral("hierarchyBodyScroll"));
+    bodyScroll_->setWidgetResizable(true);
+    bodyScroll_->setFrameShape(QFrame::NoFrame);
+    bodyScroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+
+    auto* bodyHost = new QWidget(bodyScroll_);
     bodyHost->setObjectName(QStringLiteral("hierarchyBodyHost"));
-    bodyHost->setStyleSheet(QStringLiteral("QWidget#hierarchyBodyHost { background: transparent; }"));
-    auto* body = new QHBoxLayout(bodyHost);
-    body->setContentsMargins(18, 16, 18, 16);
-    body->setSpacing(16);
+    auto* body = new QVBoxLayout(bodyHost);
+    body->setContentsMargins(16, 10, 16, 14);
+    body->setSpacing(12);
 
-    // 左侧：已定义层级列表
-    auto* leftCol = new QVBoxLayout();
-    leftCol->setContentsMargins(0, 0, 0, 0);
-    leftCol->setSpacing(8);
+    subtitleLabel_ = new QLabel(
+        QStringLiteral("定义多列钻取路径或日期自动层级，在分析表中逐级下钻与上卷"), bodyHost);
+    subtitleLabel_->setWordWrap(true);
+    subtitleLabel_->setFont(ThemeManager::instance().captionFont(12));
+    body->addWidget(subtitleLabel_);
 
+    // 上部：已定义层级列表 + 新建/删除操作
+    auto* listHdrRow = new QHBoxLayout();
+    listHdrRow->setContentsMargins(0, 0, 0, 0);
+    listHdrRow->setSpacing(6);
     leftTitle_ = new QLabel(QStringLiteral("已定义层级"), bodyHost);
     leftTitle_->setFont(ThemeManager::instance().captionFont(12, true));
-    leftCol->addWidget(leftTitle_);
 
-    listWidget_ = new QListWidget(bodyHost);
-    listWidget_->setMinimumWidth(212);
-    listWidget_->setMaximumWidth(244);
-    listWidget_->setFont(ThemeManager::instance().uiFont(13));
-    leftCol->addWidget(listWidget_, 1);
-
-    auto* leftBtns = new QHBoxLayout();
-    leftBtns->setSpacing(8);
     addHierBtn_ = new QPushButton(QStringLiteral("新建层级"), bodyHost);
-    addHierBtn_->setFixedHeight(30);
+    addHierBtn_->setFixedHeight(26);
     addHierBtn_->setIconSize(QSize(12, 12));
     studio::applyButtonVariant(addHierBtn_, "outline");
 
     delHierBtn_ = new QPushButton(QStringLiteral("删除"), bodyHost);
-    delHierBtn_->setFixedHeight(30);
+    delHierBtn_->setFixedHeight(26);
     studio::applyButtonVariant(delHierBtn_, "ghost");
 
-    leftBtns->addWidget(addHierBtn_, 1);
-    leftBtns->addWidget(delHierBtn_, 0);
-    leftCol->addLayout(leftBtns);
-    body->addLayout(leftCol, 0);
+    listHdrRow->addWidget(leftTitle_);
+    listHdrRow->addStretch(1);
+    listHdrRow->addWidget(addHierBtn_);
+    listHdrRow->addWidget(delHierBtn_);
+    body->addLayout(listHdrRow);
 
-    // 单根 1px 瑞士垂直细线分隔
-    auto* vRule = new QFrame(bodyHost);
-    vRule->setObjectName(QStringLiteral("hierarchyVRule"));
-    vRule->setFixedWidth(1);
-    body->addWidget(vRule);
+    listWidget_ = new QListWidget(bodyHost);
+    listWidget_->setMinimumHeight(84);
+    listWidget_->setMaximumHeight(132);
+    listWidget_->setFont(ThemeManager::instance().uiFont(13));
+    body->addWidget(listWidget_);
 
-    // 右侧：层级详情编辑器
-    auto* rightCol = new QVBoxLayout();
-    rightCol->setContentsMargins(0, 0, 0, 0);
-    rightCol->setSpacing(12);
+    auto* hRule = new QFrame(bodyHost);
+    hRule->setObjectName(QStringLiteral("hierarchyHRule"));
+    hRule->setFixedHeight(1);
+    body->addWidget(hRule);
 
+    // 下部：层级详情编辑器
     auto* form = new QFormLayout();
     form->setContentsMargins(0, 0, 0, 0);
     form->setHorizontalSpacing(10);
@@ -131,25 +130,25 @@ HierarchyEditorDialog::HierarchyEditorDialog(const QString& sourceRelation,
     nameEdit_->setFont(ThemeManager::instance().uiFont(13));
     nameEdit_->setPlaceholderText(QStringLiteral("例如：地区三级层级 或 下单时间层级"));
     form->addRow(nameLbl, nameEdit_);
-    rightCol->addLayout(form);
+    body->addLayout(form);
 
     // 层级类型选择卡片（2张哑光无线框选卡）
     auto* kindRow = new QHBoxLayout();
-    kindRow->setSpacing(10);
+    kindRow->setSpacing(8);
     colPathCard_ = new AurryRadioCard(
         QStringLiteral("自定义多列层级"),
-        QStringLiteral("大区 → 省份 → 城市 多级下钻"),
+        QStringLiteral("大区 → 省份 → 城市"),
         IconId::Hierarchy, bodyHost);
-    colPathCard_->setMinimumHeight(68);
+    colPathCard_->setMinimumHeight(64);
     datePartCard_ = new AurryRadioCard(
         QStringLiteral("日期自动层级"),
-        QStringLiteral("年 → 季度 → 月 → 日 自动展开"),
+        QStringLiteral("年 → 季 → 月 → 日"),
         IconId::Clock, bodyHost);
-    datePartCard_->setMinimumHeight(68);
+    datePartCard_->setMinimumHeight(64);
     colPathCard_->setChecked(true);
     kindRow->addWidget(colPathCard_, 1);
     kindRow->addWidget(datePartCard_, 1);
-    rightCol->addLayout(kindRow);
+    body->addLayout(kindRow);
 
     // 多列层级配置区
     colPathBox_ = new QWidget(bodyHost);
@@ -162,9 +161,10 @@ HierarchyEditorDialog::HierarchyEditorDialog(const QString& sourceRelation,
     levelsTable_->setHorizontalHeaderLabels({QStringLiteral("层级显示名"), QStringLiteral("绑定列名")});
     levelsTable_->horizontalHeader()->setStretchLastSection(true);
     levelsTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    levelsTable_->horizontalHeader()->setMinimumSectionSize(130);
+    levelsTable_->horizontalHeader()->setMinimumSectionSize(110);
     levelsTable_->verticalHeader()->setVisible(false);
     levelsTable_->verticalHeader()->setDefaultSectionSize(34);
+    levelsTable_->setMinimumHeight(140);
     cpLay->addWidget(levelsTable_, 1);
 
     auto* lvlBtns = new QHBoxLayout();
@@ -187,7 +187,7 @@ HierarchyEditorDialog::HierarchyEditorDialog(const QString& sourceRelation,
     lvlBtns->addWidget(dnLvlBtn);
     lvlBtns->addStretch(1);
     cpLay->addLayout(lvlBtns);
-    rightCol->addWidget(colPathBox_, 1);
+    body->addWidget(colPathBox_, 1);
 
     // 日期层级配置区
     datePartBox_ = new QWidget(bodyHost);
@@ -201,9 +201,6 @@ HierarchyEditorDialog::HierarchyEditorDialog(const QString& sourceRelation,
     dateColCombo_ = new QComboBox(datePartBox_);
     dateColCombo_->setFixedHeight(32);
     dateColCombo_->setFont(ThemeManager::instance().uiFont(13));
-    for (const auto& c : columns_) {
-        dateColCombo_->addItem(studio::toQ(c.name));
-    }
     dpForm->addRow(dpLbl, dateColCombo_);
     dpLay->addLayout(dpForm);
     dpNote_ = new QLabel(
@@ -213,10 +210,10 @@ HierarchyEditorDialog::HierarchyEditorDialog(const QString& sourceRelation,
     dpNote_->setFont(ThemeManager::instance().captionFont(12));
     dpLay->addWidget(dpNote_);
     dpLay->addStretch(1);
-    rightCol->addWidget(datePartBox_, 1);
+    body->addWidget(datePartBox_, 1);
 
-    body->addLayout(rightCol, 1);
-    outerLay->addWidget(bodyHost, 1);
+    bodyScroll_->setWidget(bodyHost);
+    outerLay->addWidget(bodyScroll_, 1);
 
     sheetFooter_ = new AurrySheetFooter(QStringLiteral("保存层级"), QStringLiteral("取消"), this);
     outerLay->addWidget(sheetFooter_);
@@ -338,14 +335,39 @@ HierarchyEditorDialog::HierarchyEditorDialog(const QString& sourceRelation,
         if (!loading_) saveCurrentEditorToItem();
     });
 
-    connect(sheetHeader_, &AurrySheetHeader::closeRequested, this, &QDialog::reject);
-    connect(sheetFooter_, &AurrySheetFooter::cancelRequested, this, &QDialog::reject);
-    connect(sheetFooter_, &AurrySheetFooter::acceptRequested, this, [this]() {
-        saveCurrentEditorToItem();
-        accept();
-    });
+    connect(sheetHeader_, &AurrySheetHeader::closeRequested, this, &HierarchyEditorPanel::cancelChanges);
+    connect(sheetFooter_, &AurrySheetFooter::cancelRequested, this, &HierarchyEditorPanel::cancelChanges);
+    connect(sheetFooter_, &AurrySheetFooter::acceptRequested, this, &HierarchyEditorPanel::applyChanges);
 
     applyTheme();
+    loadSelectedIntoEditor(-1);
+}
+
+void HierarchyEditorPanel::configure(const QString& sourceRelation,
+                                     const std::vector<ColumnSchema>& columns,
+                                     const std::vector<DimensionHierarchy>& existing) {
+    sourceRelation_ = sourceRelation;
+    columns_ = columns;
+    items_ = existing;
+    currentIdx_ = -1;
+
+    if (subtitleLabel_) {
+        const QString subtitle =
+            sourceRelation_.isEmpty()
+                ? QStringLiteral("定义多列钻取路径或日期自动层级，在分析表中逐级下钻与上卷")
+                : QStringLiteral("为数据表 %1 配置多列路径或日期自动钻取层级").arg(sourceRelation_);
+        subtitleLabel_->setText(subtitle);
+    }
+
+    loading_ = true;
+    if (dateColCombo_) {
+        dateColCombo_->clear();
+        for (const auto& c : columns_) {
+            dateColCombo_->addItem(studio::toQ(c.name));
+        }
+    }
+    loading_ = false;
+
     reloadList();
     if (!items_.empty()) {
         listWidget_->setCurrentRow(0);
@@ -354,8 +376,33 @@ HierarchyEditorDialog::HierarchyEditorDialog(const QString& sourceRelation,
     }
 }
 
-void HierarchyEditorDialog::applyTheme() {
+void HierarchyEditorPanel::applyChanges() {
+    saveCurrentEditorToItem();
+    emit hierarchiesApplied(items_);
+}
+
+void HierarchyEditorPanel::cancelChanges() {
+    emit cancelled();
+}
+
+void HierarchyEditorPanel::paintEvent(QPaintEvent*) {
     const auto& p = ThemeManager::instance().palette();
+    QPainter painter(this);
+    painter.fillRect(rect(), p.bg_surface);
+}
+
+void HierarchyEditorPanel::applyTheme() {
+    const auto& p = ThemeManager::instance().palette();
+    if (bodyScroll_) {
+        bodyScroll_->setStyleSheet(
+            QStringLiteral("QScrollArea#hierarchyBodyScroll { background:%1; border:none; }"
+                           "QWidget#hierarchyBodyHost { background:%1; }")
+                .arg(p.bg_surface.name()));
+    }
+    if (subtitleLabel_) {
+        subtitleLabel_->setStyleSheet(
+            QStringLiteral("color:%1; background:transparent;").arg(p.text_muted.name()));
+    }
     if (leftTitle_) {
         leftTitle_->setStyleSheet(
             QStringLiteral("color:%1; background:transparent;").arg(p.text_muted.name()));
@@ -367,17 +414,17 @@ void HierarchyEditorDialog::applyTheme() {
     if (addHierBtn_) {
         addHierBtn_->setIcon(renderIcon(IconId::Plus, p.text_primary, 12, 1.75));
     }
-    if (auto* vRule = findChild<QFrame*>(QStringLiteral("hierarchyVRule"))) {
-        vRule->setStyleSheet(QStringLiteral("background:%1;").arg(p.border_hairline.name()));
+    if (auto* hRule = findChild<QFrame*>(QStringLiteral("hierarchyHRule"))) {
+        hRule->setStyleSheet(QStringLiteral("background:%1; border:none;").arg(p.border_hairline.name()));
     }
     update();
 }
 
-std::vector<DimensionHierarchy> HierarchyEditorDialog::hierarchies() const {
+std::vector<DimensionHierarchy> HierarchyEditorPanel::hierarchies() const {
     return items_;
 }
 
-void HierarchyEditorDialog::addColumnPathHierarchy(
+void HierarchyEditorPanel::addColumnPathHierarchy(
     const QString& name, const std::vector<std::pair<QString, QString>>& levels) {
     DimensionHierarchy h;
     h.id = generate_id("hier");
@@ -392,7 +439,7 @@ void HierarchyEditorDialog::addColumnPathHierarchy(
     listWidget_->setCurrentRow(static_cast<int>(items_.size()) - 1);
 }
 
-void HierarchyEditorDialog::addDatePartHierarchy(const QString& name, const QString& dateColumn) {
+void HierarchyEditorPanel::addDatePartHierarchy(const QString& name, const QString& dateColumn) {
     DimensionHierarchy h;
     h.id = generate_id("hier");
     h.name = studio::toStd(name);
@@ -405,7 +452,7 @@ void HierarchyEditorDialog::addDatePartHierarchy(const QString& name, const QStr
     listWidget_->setCurrentRow(static_cast<int>(items_.size()) - 1);
 }
 
-void HierarchyEditorDialog::reloadList() {
+void HierarchyEditorPanel::reloadList() {
     loading_ = true;
     listWidget_->clear();
     for (const auto& h : items_) {
@@ -422,7 +469,7 @@ void HierarchyEditorDialog::reloadList() {
     loading_ = false;
 }
 
-void HierarchyEditorDialog::loadSelectedIntoEditor(int row) {
+void HierarchyEditorPanel::loadSelectedIntoEditor(int row) {
     loading_ = true;
     currentIdx_ = row;
     const bool valid = (row >= 0 && static_cast<size_t>(row) < items_.size());
@@ -472,7 +519,7 @@ void HierarchyEditorDialog::loadSelectedIntoEditor(int row) {
     loading_ = false;
 }
 
-void HierarchyEditorDialog::saveCurrentEditorToItem() {
+void HierarchyEditorPanel::saveCurrentEditorToItem() {
     if (currentIdx_ < 0 || static_cast<size_t>(currentIdx_) >= items_.size()) return;
     auto& h = items_[static_cast<size_t>(currentIdx_)];
     h.name = studio::toStd(nameEdit_->text().trimmed());
@@ -499,7 +546,7 @@ void HierarchyEditorDialog::saveCurrentEditorToItem() {
     }
 }
 
-void HierarchyEditorDialog::updateKindVisibility() {
+void HierarchyEditorPanel::updateKindVisibility() {
     const bool isDate = datePartCard_->isChecked();
     colPathBox_->setVisible(!isDate);
     datePartBox_->setVisible(isDate);

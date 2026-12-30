@@ -11,6 +11,7 @@
 #include "ui/theme/o3_palette.hpp"
 #include "ui/theme/theme_manager.hpp"
 
+#include <QAbstractItemView>
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
@@ -27,6 +28,7 @@
 #include <QImage>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListView>
 #include <QMenu>
 #include <QPainter>
 #include <QPixmap>
@@ -40,11 +42,13 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStandardPaths>
+#include <QStringListModel>
 #include <QTableView>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextLayout>
 #include <QTimer>
+#include <QTreeView>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
@@ -1078,6 +1082,9 @@ int main(int argc, char* argv[]) {
         auto* menuBtn = new QPushButton(QStringLiteral("菜单"), &styleHost);
         auto* menu = new QMenu(menuBtn);
         menu->addAction(QStringLiteral("项 1"));
+        menu->addAction(QStringLiteral("项 2"));
+        auto* subMenu = menu->addMenu(QStringLiteral("更多操作"));
+        subMenu->addAction(QStringLiteral("子项 A"));
         menuBtn->setMenu(menu);
         lay->addWidget(cbOff);
         lay->addWidget(cbOn);
@@ -1095,6 +1102,114 @@ int main(int argc, char* argv[]) {
         AURRY_EXPECT_FALSE(combo->grab().isNull());
         AURRY_EXPECT_FALSE(spin->grab().isNull());
         AURRY_EXPECT_FALSE(menuBtn->grab().isNull());
+
+        // Verify AurryCraftStyle::polish(QWidget*) configures translucent frameless popups
+        // and opaque bg_popover viewports on QMenu, submenus, QComboBox containers, and sqlCompletionPopup.
+        constexpr Qt::WindowFlags kExpectedPopupFlags =
+            Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint;
+        const QColor expectedPopoverBg = theme.palette().bg_popover;
+
+        auto verifyTranslucentPopupFlags = [&](QWidget* w) {
+            AURRY_EXPECT_TRUE(w != nullptr);
+            if (!w) return;
+            AURRY_EXPECT_TRUE((w->windowFlags() & kExpectedPopupFlags) == kExpectedPopupFlags);
+            AURRY_EXPECT_TRUE(w->testAttribute(Qt::WA_TranslucentBackground));
+            AURRY_EXPECT_FALSE(w->autoFillBackground());
+        };
+
+        auto verifyRoundedSurfacePixels = [&](QWidget* w) {
+            AURRY_EXPECT_TRUE(w != nullptr);
+            if (!w) return;
+            const QImage img = w->grab().toImage().convertToFormat(QImage::Format_ARGB32);
+            AURRY_EXPECT_FALSE(img.isNull());
+            AURRY_EXPECT_TRUE(img.width() >= 24 && img.height() >= 24);
+            // Outer corners outside the 10px rounded border must be transparent (alpha == 0)
+            AURRY_EXPECT_EQ(qAlpha(img.pixel(0, 0)), 0);
+            AURRY_EXPECT_EQ(qAlpha(img.pixel(img.width() - 1, 0)), 0);
+            AURRY_EXPECT_EQ(qAlpha(img.pixel(0, img.height() - 1)), 0);
+            AURRY_EXPECT_EQ(qAlpha(img.pixel(img.width() - 1, img.height() - 1)), 0);
+            // Interior pixel must be fully opaque (alpha == 255)
+            AURRY_EXPECT_EQ(qAlpha(img.pixel(img.width() / 2, img.height() / 2)), 255);
+        };
+
+        // (1) QMenu and addMenu() submenu
+        menu->ensurePolished();
+        subMenu->ensurePolished();
+        verifyTranslucentPopupFlags(menu);
+        verifyTranslucentPopupFlags(subMenu);
+        menu->popup(styleHost.mapToGlobal(QPoint(0, styleHost.height())));
+        QCoreApplication::processEvents();
+        verifyRoundedSurfacePixels(menu);
+        // Re-polishing a visible menu must not hide it
+        menu->style()->polish(menu);
+        AURRY_EXPECT_TRUE(menu->isVisible());
+        menu->hide();
+
+        subMenu->popup(styleHost.mapToGlobal(QPoint(20, styleHost.height())));
+        QCoreApplication::processEvents();
+        verifyRoundedSurfacePixels(subMenu);
+        subMenu->hide();
+
+        // (2) QComboBox popup container + opaque viewport
+        combo->showPopup();
+        QCoreApplication::processEvents();
+        QAbstractItemView* comboView = combo->view();
+        AURRY_EXPECT_TRUE(comboView != nullptr);
+        QWidget* comboContainer = comboView ? comboView->window() : nullptr;
+        AURRY_EXPECT_TRUE(comboContainer != nullptr);
+        AURRY_EXPECT_TRUE(comboContainer && comboContainer->inherits("QComboBoxPrivateContainer"));
+        verifyTranslucentPopupFlags(comboContainer);
+        if (auto* containerFrame = qobject_cast<QFrame*>(comboContainer)) {
+            AURRY_EXPECT_EQ(containerFrame->frameShape(), QFrame::NoFrame);
+        }
+        if (comboView && comboView->viewport()) {
+            AURRY_EXPECT_TRUE(comboView->viewport()->autoFillBackground());
+            AURRY_EXPECT_TRUE(comboView->viewport()->palette().color(QPalette::Base) ==
+                              expectedPopoverBg);
+        }
+        verifyRoundedSurfacePixels(comboContainer);
+        combo->hidePopup();
+        QCoreApplication::processEvents();
+
+        // (3) QListView#sqlCompletionPopup
+        QStringListModel completionModel({QStringLiteral("SELECT"), QStringLiteral("SUM"),
+                                          QStringLiteral("orders_2025")});
+        QListView completionPopup;
+        completionPopup.setObjectName(QStringLiteral("sqlCompletionPopup"));
+        completionPopup.setModel(&completionModel);
+        completionPopup.setStyleSheet(
+            QStringLiteral("QListView#sqlCompletionPopup {"
+                           "  background:%1; border:1px solid %2; border-radius:10px;"
+                           "  padding:4px; outline:none; }")
+                .arg(expectedPopoverBg.name(), theme.palette().border_strong.name()));
+        completionPopup.ensurePolished();
+        verifyTranslucentPopupFlags(&completionPopup);
+        if (QWidget* vp = completionPopup.viewport()) {
+            QPalette vpPal = vp->palette();
+            vpPal.setColor(QPalette::Base, expectedPopoverBg);
+            vpPal.setColor(QPalette::Window, expectedPopoverBg);
+            vp->setPalette(vpPal);
+            vp->setAutoFillBackground(true);
+        }
+        AURRY_EXPECT_TRUE(completionPopup.viewport()->autoFillBackground());
+        AURRY_EXPECT_TRUE(completionPopup.viewport()->palette().color(QPalette::Base) ==
+                          expectedPopoverBg);
+        completionPopup.resize(220, 120);
+        completionPopup.show();
+        QCoreApplication::processEvents();
+        verifyRoundedSurfacePixels(&completionPopup);
+        completionPopup.hide();
+
+        // (4) Regular QListView / QTreeView remain flat non-popup widgets
+        QListView regularList(&styleHost);
+        QTreeView regularTree(&styleHost);
+        regularList.ensurePolished();
+        regularTree.ensurePolished();
+        AURRY_EXPECT_FALSE(regularList.testAttribute(Qt::WA_TranslucentBackground));
+        AURRY_EXPECT_FALSE(regularTree.testAttribute(Qt::WA_TranslucentBackground));
+        AURRY_EXPECT_TRUE((regularList.windowFlags() & Qt::Popup) == Qt::WindowFlags{});
+        AURRY_EXPECT_TRUE((regularTree.windowFlags() & Qt::Popup) == Qt::WindowFlags{});
+
         styleHost.hide();
     }
 
@@ -2182,148 +2297,6 @@ int main(int argc, char* argv[]) {
         }
 
         // --- 6b.5 Tier 4 & 5: AurryDialogSheet (+ AurryDimScrim) & AurryConfirmSheet ---
-        {
-            QWidget parentWin;
-            parentWin.resize(900, 620);
-            auto* priorInput = new QLineEdit(&parentWin);
-            priorInput->setGeometry(40, 40, 200, 28);
-            parentWin.show();
-            QCoreApplication::processEvents();
-            priorInput->setFocus();
-            QCoreApplication::processEvents();
-            AURRY_EXPECT_TRUE(priorInput->hasFocus());
-
-            // Verify neutral O3 ink veil color (Black-90 @ 22%)
-            {
-                AurryDimScrim probeScrim;
-                AURRY_EXPECT_TRUE(probeScrim.scrimColor() ==
-                                  ThemeManager::instance().palette().scrim_overlay);
-            }
-
-            // Tier 4 Spotlight (dismissOnOutsideClick = true, topOffsetRatio = 0.14)
-            {
-                AurryDialogSheet spotlight(&parentWin, true);
-                spotlight.setTopOffsetRatio(0.14);
-                spotlight.resize(420, 260);
-                spotlight.show();
-                QCoreApplication::processEvents();
-
-                auto* scrim = parentWin.findChild<AurryDimScrim*>(QStringLiteral("aurryDimScrim"));
-                AURRY_EXPECT_TRUE(scrim != nullptr && scrim->isVisible());
-                if (scrim) {
-                    AURRY_EXPECT_EQ(scrim->width(), parentWin.width());
-                    AURRY_EXPECT_EQ(scrim->height(), parentWin.height());
-                    // Parent resize propagates to scrim
-                    parentWin.resize(980, 660);
-                    QCoreApplication::processEvents();
-                    AURRY_EXPECT_EQ(scrim->width(), parentWin.width());
-                    AURRY_EXPECT_EQ(scrim->height(), parentWin.height());
-                    AURRY_EXPECT_FALSE(spotlight.grab().isNull());
-
-                    // Clicking scrim cleanly calls reject() & removes scrim + restores focus
-                    QTest::mouseClick(scrim, Qt::LeftButton, Qt::NoModifier, QPoint(12, 12));
-                    QCoreApplication::processEvents();
-                }
-                AURRY_EXPECT_FALSE(spotlight.isVisible());
-                AURRY_EXPECT_EQ(spotlight.result(), static_cast<int>(QDialog::Rejected));
-                AURRY_EXPECT_TRUE(parentWin.findChild<AurryDimScrim*>(QStringLiteral("aurryDimScrim")) == nullptr);
-                AURRY_EXPECT_TRUE(priorInput->hasFocus());
-            }
-
-            // Tier 5 Focused Modal Sheet (dismissOnOutsideClick = false): scrim click does NOT dismiss
-            {
-                AurryDialogSheet modalSheet(&parentWin, false);
-                modalSheet.resize(440, 280);
-                modalSheet.show();
-                QCoreApplication::processEvents();
-
-                auto* scrim = parentWin.findChild<AurryDimScrim*>(QStringLiteral("aurryDimScrim"));
-                AURRY_EXPECT_TRUE(scrim != nullptr && scrim->isVisible());
-                if (scrim) {
-                    QTest::mouseClick(scrim, Qt::LeftButton, Qt::NoModifier, QPoint(12, 12));
-                    QCoreApplication::processEvents();
-                }
-                AURRY_EXPECT_TRUE(modalSheet.isVisible());
-                modalSheet.done(QDialog::Accepted);
-                QCoreApplication::processEvents();
-                AURRY_EXPECT_FALSE(modalSheet.isVisible());
-                AURRY_EXPECT_TRUE(parentWin.findChild<AurryDimScrim*>(QStringLiteral("aurryDimScrim")) == nullptr);
-                AURRY_EXPECT_TRUE(priorInput->hasFocus());
-            }
-
-            // Screen clamping when parent moves far off-screen
-            {
-                QWidget offParent;
-                offParent.setGeometry(-4000, -4000, 800, 600);
-                AurryDialogSheet clampedSheet(&offParent, false);
-                clampedSheet.resize(380, 220);
-                clampedSheet.positionOverParent();
-                if (QScreen* scr = QGuiApplication::primaryScreen()) {
-                    const QRect avail = scr->availableGeometry().adjusted(8, 8, -8, -8);
-                    AURRY_EXPECT_TRUE(clampedSheet.x() >= avail.left());
-                    AURRY_EXPECT_TRUE(clampedSheet.y() >= avail.top());
-                    AURRY_EXPECT_TRUE(clampedSheet.x() + clampedSheet.width() - 1 <= avail.right());
-                    AURRY_EXPECT_TRUE(clampedSheet.y() + clampedSheet.height() - 1 <= avail.bottom());
-                }
-            }
-
-            // AurryConfirmSheet: safe default focus on 取消 + Destructive Vermilion + scrim guard
-            {
-                AurryConfirmSheet confirmSheet(
-                    AurryConfirmSheet::Tone::Destructive,
-                    QStringLiteral("删除分析工作表"),
-                    QStringLiteral("当前工作表包含 4 个流水线步骤，删除后无法恢复。"),
-                    QStringLiteral("确认删除"),
-                    QStringLiteral("取消"),
-                    &parentWin);
-                confirmSheet.show();
-                QCoreApplication::processEvents();
-
-                auto* ftr = confirmSheet.findChild<AurrySheetFooter*>();
-                AURRY_EXPECT_TRUE(ftr != nullptr);
-                if (ftr) {
-                    AURRY_EXPECT_TRUE(ftr->cancelButton()->isDefault());
-                    AURRY_EXPECT_FALSE(ftr->primaryButton()->isDefault());
-                    AURRY_EXPECT_TRUE(ftr->cancelButton()->hasFocus());
-                    AURRY_EXPECT_FALSE(ftr->primaryButton()->hasFocus());
-                    AURRY_EXPECT_EQ(ftr->primaryButton()->property("variant").toString().toStdString(),
-                                    std::string("danger-primary"));
-                }
-                AURRY_EXPECT_FALSE(confirmSheet.grab().isNull());
-                // Scrim click must NOT dismiss Tier 5 confirm sheet
-                if (auto* scrim = parentWin.findChild<AurryDimScrim*>(QStringLiteral("aurryDimScrim"))) {
-                    QTest::mouseClick(scrim, Qt::LeftButton, Qt::NoModifier, QPoint(10, 10));
-                    QCoreApplication::processEvents();
-                }
-                AURRY_EXPECT_TRUE(confirmSheet.isVisible());
-                confirmSheet.reject();
-                QCoreApplication::processEvents();
-                AURRY_EXPECT_FALSE(confirmSheet.isVisible());
-                AURRY_EXPECT_TRUE(parentWin.findChild<AurryDimScrim*>(QStringLiteral("aurryDimScrim")) == nullptr);
-                AURRY_EXPECT_TRUE(priorInput->hasFocus());
-
-                // Static confirm() helper round-trip
-                QTimer::singleShot(30, [&]() {
-                    for (QWidget* w : QApplication::topLevelWidgets()) {
-                        if (auto* cs = qobject_cast<AurryConfirmSheet*>(w); cs && cs->isVisible()) {
-                            if (auto* f = cs->findChild<AurrySheetFooter*>()) {
-                                f->primaryButton()->click();
-                            }
-                            break;
-                        }
-                    }
-                });
-                const bool accepted = AurryConfirmSheet::confirm(
-                    &parentWin, AurryConfirmSheet::Tone::Warning,
-                    QStringLiteral("覆盖导出目标"), QStringLiteral("是否继续执行当前操作？"),
-                    QStringLiteral("继续执行"));
-                AURRY_EXPECT_TRUE(accepted);
-                AURRY_EXPECT_TRUE(parentWin.findChild<AurryDimScrim*>(QStringLiteral("aurryDimScrim")) == nullptr);
-            }
-
-            parentWin.hide();
-        }
-
         const QSet<QString> modTempAfterA = snapshotTempDir(QDir::tempPath());
         const QSet<QString> modTempAfterB = snapshotTempDir(sysTempPath);
         AURRY_EXPECT_TRUE((modTempAfterA - modTempBeforeA).isEmpty());

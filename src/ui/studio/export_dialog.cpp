@@ -75,17 +75,14 @@ ExportDialog::ExportDialog(IIngestService* ingest,
                            const QString& sql,
                            const QString& defaultName,
                            QWidget* parent)
-    : AurryDialogSheet(parent, /*dismissOnOutsideClick=*/false),
+    : QWidget(parent),
       ingest_(ingest),
       sql_(sql),
       defaultName_(defaultName) {
-    setWindowTitle(QStringLiteral("导出数据与脚本"));
     setObjectName(QStringLiteral("aurryExportDialog"));
-    setModal(true);
-    resize(620, 446);
 
     auto* outerLay = new QVBoxLayout(this);
-    outerLay->setContentsMargins(14, 14, 14, 14);
+    outerLay->setContentsMargins(0, 0, 0, 0);
     outerLay->setSpacing(0);
 
     sheetHeader_ = new AurrySheetHeader(
@@ -98,8 +95,8 @@ ExportDialog::ExportDialog(IIngestService* ingest,
     auto* body = new QWidget(this);
     body->setObjectName(QStringLiteral("exportBody"));
     auto* bodyLay = new QVBoxLayout(body);
-    bodyLay->setContentsMargins(20, 16, 20, 14);
-    bodyLay->setSpacing(12);
+    bodyLay->setContentsMargins(28, 22, 28, 18);
+    bodyLay->setSpacing(14);
 
     auto makeFieldLbl = [](const QString& text, QWidget* pw) {
         auto* l = new QLabel(text, pw);
@@ -190,10 +187,10 @@ ExportDialog::ExportDialog(IIngestService* ingest,
     sqlPreview_->setReadOnly(true);
     sqlPreview_->setFont(ThemeManager::instance().codeFont(13));
     sqlPreview_->setPlainText(sql_);
-    sqlPreview_->setFixedHeight(118);
+    sqlPreview_->setMinimumHeight(180);
     sqlHighlighter_ = new DuckDbSqlHighlighter(sqlPreview_->document());
-    sqlLay->addWidget(sqlPreview_);
-    bodyLay->addWidget(sqlRow_);
+    sqlLay->addWidget(sqlPreview_, 1);
+    bodyLay->addWidget(sqlRow_, 1);
 
     progressBar_ = new QProgressBar(body);
     progressBar_->setRange(0, 100);
@@ -226,7 +223,7 @@ ExportDialog::ExportDialog(IIngestService* ingest,
             cancelRequested_.store(true);
             sheetFooter_->setStatusText(QStringLiteral("正在取消导出…"));
         } else {
-            reject();
+            emit closeRequested();
         }
     };
 
@@ -242,14 +239,55 @@ ExportDialog::ExportDialog(IIngestService* ingest,
 }
 
 ExportDialog::~ExportDialog() {
+    cancelAndWait();
+}
+
+void ExportDialog::configureExport(const QString& sql, const QString& defaultName) {
+    cancelAndWait();
+    sql_ = sql;
+    defaultName_ = defaultName;
+    lastResult_.reset();
+
+    const QString safeBase =
+        defaultName_.trimmed().isEmpty() ? QStringLiteral("export_result") : defaultName_.trimmed();
+    const QString ext = extensionForChoice(formatChoice());
+    if (pathEdit_) {
+        pathEdit_->setText(QDir::homePath() + QLatin1Char('/') + safeBase + ext);
+    }
+    if (sqlTitleEdit_) {
+        sqlTitleEdit_->setText(safeBase);
+    }
+    if (sqlPreview_) {
+        sqlPreview_->setPlainText(sql_);
+    }
+    if (progressBar_) {
+        progressBar_->setVisible(false);
+        progressBar_->setRange(0, 100);
+        progressBar_->setValue(0);
+    }
+    if (sheetFooter_) {
+        sheetFooter_->primaryButton()->setEnabled(true);
+        sheetFooter_->setStatusText(QStringLiteral("就绪 · 导出过程全程本地离线流式执行"));
+    }
+    if (formatCombo_) formatCombo_->setEnabled(true);
+    if (browseBtn_) browseBtn_->setEnabled(true);
+    updateFormatDependentUi();
+}
+
+void ExportDialog::cancelAndWait() {
     cancelRequested_.store(true);
     finishWorkerThread();
+    running_.store(false);
 }
 
 void ExportDialog::keyPressEvent(QKeyEvent* event) {
-    if (event->key() == Qt::Key_Escape && running_.load()) {
-        cancelRequested_.store(true);
-        sheetFooter_->setStatusText(QStringLiteral("正在取消导出…"));
+    if (event->key() == Qt::Key_Escape) {
+        if (running_.load()) {
+            cancelRequested_.store(true);
+            sheetFooter_->setStatusText(QStringLiteral("正在取消导出…"));
+        } else {
+            emit closeRequested();
+        }
         event->accept();
         return;
     }
@@ -259,7 +297,7 @@ void ExportDialog::keyPressEvent(QKeyEvent* event) {
         event->accept();
         return;
     }
-    AurryDialogSheet::keyPressEvent(event);
+    QWidget::keyPressEvent(event);
 }
 
 void ExportDialog::finishWorkerThread() {
@@ -343,8 +381,6 @@ void ExportDialog::updateFormatDependentUi() {
         const QString rebuilt = fi.path() + QLatin1Char('/') + fi.completeBaseName() + newExt;
         pathEdit_->setText(rebuilt);
     }
-
-    resize(width(), isSql ? 464 : 332);
 }
 
 void ExportDialog::browseOutputPath() {
@@ -439,7 +475,7 @@ void ExportDialog::startExport() {
                             .arg(studio::formatGroupedInt(res->rows_exported))
                             .arg(res->elapsed_ms, 0, 'f', 1));
                     emit exportCompleted(res.value());
-                    if (auto* host = AurryToastHost::forWidget(parentWidget())) {
+                    if (auto* host = AurryToastHost::forWidget(this)) {
                         host->success(
                             toastMsg,
                             QStringLiteral("打开目录"),
@@ -447,7 +483,6 @@ void ExportDialog::startExport() {
                                 QDesktopServices::openUrl(QUrl::fromLocalFile(dirPath));
                             });
                     }
-                    accept();
                 } else {
                     progressBar_->setVisible(false);
                     sheetFooter_->setStatusText(
@@ -463,10 +498,11 @@ void ExportDialog::applyTheme() {
     const auto& p = ThemeManager::instance().palette();
 
     QString qss = QStringLiteral(R"(
-QDialog#aurryExportDialog { background: transparent; border: none; }
+QWidget#aurryExportDialog { background: %BG_SURFACE%; border: none; }
 QWidget#exportBody { background: transparent; }
 QFrame#exportHairline { background: %BORDER_HAIRLINE%; border: none; }
 )");
+    qss.replace(QStringLiteral("%BG_SURFACE%"), p.bg_surface.name());
     qss.replace(QStringLiteral("%BORDER_HAIRLINE%"), p.border_hairline.name());
     setStyleSheet(qss);
 
