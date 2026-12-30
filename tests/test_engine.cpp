@@ -23,6 +23,9 @@ namespace aurry::engine_internal {
     double min_v,
     double max_v,
     int32_t bins_count);
+void run_with_cancel_guard_for_test(
+    const std::shared_ptr<CancelSlot>& slot,
+    const std::function<void(bool armed)>& body);
 } // namespace aurry::engine_internal
 
 namespace {
@@ -696,6 +699,181 @@ void test_async_cancel_and_latest_wins() {
                 .count();
         AURRY_EXPECT_TRUE(dtor_ms < 1000.0);
         AURRY_EXPECT_TRUE(done.load());
+    }
+}
+
+// ============================================================================
+// 4b. ConnectionCancelGuard 可重入回调恢复 + 异步列画像实时进度与中途取消
+// ============================================================================
+void test_nested_connection_cancel_guard_and_profiling_cancel() {
+    // 4b.1 直接验证嵌套 ConnectionCancelGuard 保存并恢复外层 interrupt_fn / progress_fn
+    {
+        auto slot = std::make_shared<CancelSlot>();
+        int outer_interrupt_calls = 0;
+        {
+            std::lock_guard<std::mutex> lock(slot->mu);
+            slot->interrupt_fn = [&outer_interrupt_calls]() { ++outer_interrupt_calls; };
+            slot->progress_fn = []() -> QueryProgressSnapshot {
+                return QueryProgressSnapshot{42.0, 10, 100};
+            };
+        }
+
+        aurry::engine_internal::run_with_cancel_guard_for_test(slot, [&](bool armed) {
+            AURRY_EXPECT_TRUE(armed);
+            const auto inner_prog = slot->progress();
+            AURRY_EXPECT_TRUE(inner_prog.percentage < 0.0);
+        });
+
+        // 内层守卫退出后，外层回调必须被完整恢复
+        const auto restored_prog = slot->progress();
+        AURRY_EXPECT_TRUE(approx_eq(restored_prog.percentage, 42.0));
+        AURRY_EXPECT_EQ(restored_prog.rows_processed, uint64_t{10});
+        AURRY_EXPECT_EQ(restored_prog.total_rows, uint64_t{100});
+        slot->cancel();
+        AURRY_EXPECT_EQ(outer_interrupt_calls, 1);
+    }
+
+    // 4b.2 双层嵌套守卫：内层退出时保留外层回调，外层退出后恢复为空
+    {
+        auto slot = std::make_shared<CancelSlot>();
+        aurry::engine_internal::run_with_cancel_guard_for_test(slot, [&](bool outer_armed) {
+            AURRY_EXPECT_TRUE(outer_armed);
+            aurry::engine_internal::run_with_cancel_guard_for_test(slot, [&](bool inner_armed) {
+                AURRY_EXPECT_TRUE(inner_armed);
+            });
+            std::lock_guard<std::mutex> lock(slot->mu);
+            AURRY_EXPECT_TRUE(static_cast<bool>(slot->interrupt_fn));
+            AURRY_EXPECT_TRUE(static_cast<bool>(slot->progress_fn));
+        });
+        std::lock_guard<std::mutex> lock(slot->mu);
+        AURRY_EXPECT_FALSE(static_cast<bool>(slot->interrupt_fn));
+        AURRY_EXPECT_FALSE(static_cast<bool>(slot->progress_fn));
+    }
+
+    // 4b.3 边界情况：已取消的 CancelSlot 构造内层守卫时 armed=false 且不破坏既有回调；空 slot 安全返回
+    {
+        auto slot = std::make_shared<CancelSlot>();
+        {
+            std::lock_guard<std::mutex> lock(slot->mu);
+            slot->interrupt_fn = []() {};
+            slot->progress_fn = []() -> QueryProgressSnapshot {
+                return QueryProgressSnapshot{77.0, 7, 10};
+            };
+        }
+        slot->cancelled.store(true, std::memory_order_release);
+
+        aurry::engine_internal::run_with_cancel_guard_for_test(slot, [&](bool armed) {
+            AURRY_EXPECT_FALSE(armed);
+        });
+
+        const auto untouched = slot->progress();
+        AURRY_EXPECT_TRUE(approx_eq(untouched.percentage, 77.0));
+        {
+            std::lock_guard<std::mutex> lock(slot->mu);
+            AURRY_EXPECT_TRUE(static_cast<bool>(slot->interrupt_fn));
+        }
+
+        aurry::engine_internal::run_with_cancel_guard_for_test(nullptr, [&](bool armed) {
+            AURRY_EXPECT_TRUE(armed);
+        });
+    }
+
+    // 4b.4 真实引擎端到端：submit_profile_columns_brief_stream 在 describe_sql 嵌套守卫退出后仍可实时上报进度并中途取消
+    auto engine = create_duckdb_engine();
+    AURRY_EXPECT_TRUE(engine->open_scratch().has_value());
+
+    const std::string heavy_profile_sql =
+        "SELECT a.i * 1000 + b.j AS k, "
+        "sha256(CAST(a.i * 100000 + b.j AS VARCHAR)) AS h "
+        "FROM range(30000) a(i) CROSS JOIN range(1000) b(j)";
+
+    {
+        std::promise<Error> err_prom;
+        auto err_fut = err_prom.get_future();
+        std::atomic<bool> done_signaled{false};
+
+        auto handle = engine->submit_profile_columns_brief_stream(
+            "prof_stream_cancel", heavy_profile_sql, {0, 1}, 16,
+            [&](std::vector<ColumnBriefProfile>, bool is_final) {
+                if (is_final && !done_signaled.exchange(true)) {
+                    err_prom.set_value(Error::make(ErrorCode::InternalError, "unexpected completion"));
+                }
+            },
+            [&](Error err) {
+                if (!done_signaled.exchange(true)) {
+                    err_prom.set_value(std::move(err));
+                }
+            });
+
+        // 轮询实时进度（等待内部 describe_sql_on_connection 返回且 Pass 1 进入执行）
+        bool saw_live_progress = false;
+        const auto poll_deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+        while (std::chrono::steady_clock::now() < poll_deadline) {
+            const auto prog = handle.progress();
+            if (prog.percentage >= 0.0 || prog.rows_processed > 0 || prog.total_rows > 0) {
+                saw_live_progress = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        AURRY_EXPECT_TRUE(saw_live_progress);
+
+        const auto t_cancel = std::chrono::steady_clock::now();
+        handle.cancel();
+        const auto status = err_fut.wait_for(std::chrono::milliseconds(1500));
+        AURRY_EXPECT_TRUE(status == std::future_status::ready);
+        const auto elapsed_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cancel)
+                .count();
+        std::cout << "[bench] submit_profile_columns_brief_stream 中途取消耗时: "
+                  << elapsed_ms << " ms\n";
+        AURRY_EXPECT_TRUE(elapsed_ms < 500.0);
+        if (status == std::future_status::ready) {
+            const auto err = err_fut.get();
+            AURRY_EXPECT_TRUE(err.code == ErrorCode::Cancelled);
+        }
+    }
+
+    // 4b.5 真实引擎端到端：submit_profile_column_full 在 describe_sql 嵌套守卫退出后仍可中途取消
+    {
+        std::promise<Result<ColumnFullProfile>> prom;
+        auto fut = prom.get_future();
+
+        auto handle = engine->submit_profile_column_full(
+            "prof_full_cancel", heavy_profile_sql, "h", 20,
+            [&prom](Result<ColumnFullProfile> res) { prom.set_value(std::move(res)); });
+
+        bool saw_live_progress = false;
+        const auto poll_deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+        while (std::chrono::steady_clock::now() < poll_deadline) {
+            const auto prog = handle.progress();
+            if (prog.percentage >= 0.0 || prog.rows_processed > 0 || prog.total_rows > 0) {
+                saw_live_progress = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        AURRY_EXPECT_TRUE(saw_live_progress);
+
+        const auto t_cancel = std::chrono::steady_clock::now();
+        handle.cancel();
+        const auto status = fut.wait_for(std::chrono::milliseconds(1500));
+        AURRY_EXPECT_TRUE(status == std::future_status::ready);
+        const auto elapsed_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cancel)
+                .count();
+        std::cout << "[bench] submit_profile_column_full 中途取消耗时: "
+                  << elapsed_ms << " ms\n";
+        AURRY_EXPECT_TRUE(elapsed_ms < 500.0);
+        if (status == std::future_status::ready) {
+            auto res = fut.get();
+            AURRY_EXPECT_FALSE(res.has_value());
+            if (!res.has_value()) {
+                AURRY_EXPECT_TRUE(res.error().code == ErrorCode::Cancelled);
+            }
+        }
     }
 }
 
@@ -2761,6 +2939,7 @@ int main() {
     test_exact_precision_and_schema_heuristics();
     test_workspace_save_as_and_roundtrip(tmp_dir);
     test_async_cancel_and_latest_wins();
+    test_nested_connection_cancel_guard_and_profiling_cancel();
     test_column_profiling();
     test_join_analyzer();
     test_explain_analyze();

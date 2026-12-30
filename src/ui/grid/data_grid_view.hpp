@@ -27,6 +27,7 @@ public:
     void setQuery(const QString& sql, const QString& groupKey = {});
     void setStaticResult(const QueryResultTable& result);
     void clear();
+    void cancelPendingQueries();
 
     void setFrozenColumnCount(int count);
     [[nodiscard]] int frozenColumnCount() const;

@@ -20,7 +20,7 @@
 namespace aurry::engine_internal {
 
 // RAII 取消绑定守卫：在工作线程执行查询前于锁下绑定 duckdb::Connection::Interrupt()，
-// 查询返回后立即解绑，彻底杜绝 UAF 与竞态。
+// 支持嵌套可重入：进入时保存旧回调，退出时仅在已武装（armed_）时恢复，彻底杜绝 UAF 与竞态。
 class ConnectionCancelGuard {
 public:
     ConnectionCancelGuard(std::shared_ptr<CancelSlot> slot, duckdb::Connection* conn);
@@ -33,8 +33,15 @@ public:
 
 private:
     std::shared_ptr<CancelSlot> slot_;
+    std::function<void()> prev_interrupt_fn_;
+    std::function<QueryProgressSnapshot()> prev_progress_fn_;
     bool armed_ = false;
 };
+
+// 单元测试辅助：在指定 CancelSlot 上构造局部 ConnectionCancelGuard 并回调测试断言
+void run_with_cancel_guard_for_test(
+    const std::shared_ptr<CancelSlot>& slot,
+    const std::function<void(bool armed)>& body);
 
 // 在指定连接上执行通用查询（支持 CancelSlot 真实 DuckDB 中断与 max_rows 流式截断）
 [[nodiscard]] Result<QueryResultTable> execute_query_on_connection(

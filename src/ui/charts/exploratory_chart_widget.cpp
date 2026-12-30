@@ -2764,6 +2764,12 @@ void ExploratoryChartWidget::refresh() {
     d_->fetchChartData();
 }
 
+void ExploratoryChartWidget::cancelPendingQueries() {
+    if (d_->scope) {
+        d_->scope->cancelAll();
+    }
+}
+
 bool ExploratoryChartWidget::exportPng(const QString& filePath) {
     if (filePath.isEmpty()) return false;
     const QSize logicalSize = (d_->canvas->width() >= 200 && d_->canvas->height() >= 140)
