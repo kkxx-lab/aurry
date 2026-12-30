@@ -126,6 +126,10 @@ enum class ColumnActionKind : uint8_t {
     Split,
     Upper,
     Lower,
+    JsonExtract,
+    DateTrunc,
+    NullIfBlank,
+    FillFromColumn,
 };
 
 struct SplitPartSpec {
@@ -147,8 +151,13 @@ struct ColumnAction {
     bool regex_global = true;           // RegexReplace 'g' 标志
     std::string delimiter;              // Split
     std::vector<SplitPartSpec> parts;   // Split
-    bool clean_numeric = false;         // Cast: 数值转换前自动清理千分位逗号/货币符号/空白
+    bool clean_numeric = false;         // Cast: 数值转换前自动清理千分位逗号/货币符号/空白/括号负数
     std::string parse_format;           // Cast: 日期/时间解析格式（STRPTIME，为空则按默认转换）
+    std::string json_path;              // JsonExtract: JSONPath ($.a.b) 或嵌套 STRUCT/LIST 路径 (a.b[1])
+    bool json_extract_as_string = true; // JsonExtract: true -> json_extract_string, false -> json_extract
+    std::string output_column;          // JsonExtract / DateTrunc: 可选输出列名（为空或等于 column 则原地替换）
+    std::string date_trunc_unit = "day"; // DateTrunc: microsecond/millisecond/second/minute/hour/day/week/month/quarter/year
+    std::string fallback_column;        // FillFromColumn: COALESCE 后备列名
 };
 
 struct ColumnOpsSpec {
@@ -185,6 +194,8 @@ enum class WindowFunc : uint8_t {
     Lead,
     FirstValue,
     LastValue,
+    CumulativePct,
+    PctChange,
 };
 
 enum class WindowFrameMode : uint8_t {
@@ -192,6 +203,7 @@ enum class WindowFrameMode : uint8_t {
     UnboundedPrecedingToCurrent,
     UnboundedPrecedingToUnboundedFollowing,
     SlidingRows = 3,
+    RangeInterval = 4,
 };
 
 struct CaseWhenBranch {
@@ -219,6 +231,9 @@ struct ComputeItem {
     WindowFrameMode frame = WindowFrameMode::Auto;
     int32_t frame_preceding = 6; // SlidingRows: 前 N 行（-1 = UNBOUNDED PRECEDING, 0 = CURRENT ROW）
     int32_t frame_following = 0; // SlidingRows: 后 M 行（-1 = UNBOUNDED FOLLOWING, 0 = CURRENT ROW）
+    int32_t range_preceding_value = 7; // RangeInterval: 前 N 单位（-1 = UNBOUNDED PRECEDING, 0 = CURRENT ROW）
+    int32_t range_following_value = 0; // RangeInterval: 后 M 单位（-1 = UNBOUNDED FOLLOWING, 0 = CURRENT ROW）
+    std::string range_unit = "DAY";    // RangeInterval: MICROSECOND/MILLISECOND/SECOND/MINUTE/HOUR/DAY/WEEK/MONTH/QUARTER/YEAR
 };
 
 struct ComputeWindowSpec {
@@ -244,6 +259,8 @@ enum class AggFunc : uint8_t {
     Stddev,
     Quantile,
     StringAgg,
+    ArgMax,
+    ArgMin,
 };
 
 struct AggSpec {
@@ -253,6 +270,8 @@ struct AggSpec {
     double quantile = 0.95;        // AggFunc::Quantile
     std::string separator = ",";   // AggFunc::StringAgg
     bool distinct = false;         // AggFunc::StringAgg
+    std::string order_column;      // AggFunc::ArgMax / AggFunc::ArgMin 排序依据列
+    std::optional<FilterNode> filter; // 可选聚合条件筛选 FILTER (WHERE ...)
 };
 
 struct PivotSpec {
@@ -261,6 +280,7 @@ struct PivotSpec {
     std::string value_column;
     AggFunc agg_func = AggFunc::Sum;
     std::vector<std::string> in_values; // 可选固定列值列表
+    std::vector<AggSpec> aggregations;  // 多指标透视 USING 列表（非空时优先于单指标 agg_func/value_column）
 };
 
 struct UnpivotSpec {
@@ -379,7 +399,8 @@ struct SortSliceSpec {
     SliceMode slice_mode = SliceMode::None;
     int64_t limit = 100;
     int64_t offset = 0;
-    std::string rank_column; // TopN / BottomN 目标列
+    std::string rank_column;            // TopN / BottomN 目标列
+    std::vector<std::string> partition_by; // 非空时对 TopN / BottomN / LimitOffset 编译为分组内 QUALIFY ROW_NUMBER()
 };
 
 // --- (8) RawSql ---

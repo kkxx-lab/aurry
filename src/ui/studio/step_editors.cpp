@@ -465,6 +465,22 @@ QString buildWindowClausePreviewSql(const ComputeItem& it) {
                        ? QStringLiteral("CURRENT ROW")
                        : QStringLiteral("%1 FOLLOWING").arg(it.frame_following));
         overParts << QStringLiteral("ROWS BETWEEN %1 AND %2").arg(precStr, follStr);
+    } else if (it.frame == WindowFrameMode::RangeInterval) {
+        const QString unit =
+            it.range_unit.empty() ? QStringLiteral("DAY") : studio::toQ(it.range_unit).toUpper();
+        const QString precStr =
+            (it.range_preceding_value < 0)
+                ? QStringLiteral("UNBOUNDED PRECEDING")
+                : (it.range_preceding_value == 0
+                       ? QStringLiteral("CURRENT ROW")
+                       : QStringLiteral("INTERVAL %1 %2 PRECEDING").arg(it.range_preceding_value).arg(unit));
+        const QString follStr =
+            (it.range_following_value < 0)
+                ? QStringLiteral("UNBOUNDED FOLLOWING")
+                : (it.range_following_value == 0
+                       ? QStringLiteral("CURRENT ROW")
+                       : QStringLiteral("INTERVAL %1 %2 FOLLOWING").arg(it.range_following_value).arg(unit));
+        overParts << QStringLiteral("RANGE BETWEEN %1 AND %2").arg(precStr, follStr);
     } else if (it.frame == WindowFrameMode::UnboundedPrecedingToCurrent ||
                (it.window_func == WindowFunc::RunningSum && it.frame == WindowFrameMode::Auto)) {
         overParts << QStringLiteral("ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW");
@@ -501,7 +517,7 @@ QString buildWindowClausePreviewSql(const ComputeItem& it) {
                 for (const auto& c : it.partition_by) pCols << studio::toQ(quote_ident(c));
                 partOnly = QStringLiteral("PARTITION BY %1").arg(pCols.join(QStringLiteral(", ")));
             }
-            return QStringLiteral("100.0 * %1 / NULLIF(SUM(%1) OVER (%2), 0)")
+            return QStringLiteral("CAST(%1 AS DOUBLE) / NULLIF(CAST(SUM(%1) OVER (%2) AS DOUBLE), 0)")
                 .arg(colExpr, partOnly);
         }
         case WindowFunc::RunningSum:
@@ -526,6 +542,50 @@ QString buildWindowClausePreviewSql(const ComputeItem& it) {
             return QStringLiteral("FIRST_VALUE(%1) %2").arg(colExpr, overClause);
         case WindowFunc::LastValue:
             return QStringLiteral("LAST_VALUE(%1) %2").arg(colExpr, overClause);
+        case WindowFunc::CumulativePct: {
+            QString partOnly;
+            if (!it.partition_by.empty()) {
+                QStringList pCols;
+                for (const auto& c : it.partition_by) pCols << studio::toQ(quote_ident(c));
+                partOnly = QStringLiteral("PARTITION BY %1").arg(pCols.join(QStringLiteral(", ")));
+            }
+            QStringList runParts;
+            if (!partOnly.isEmpty()) runParts << partOnly;
+            if (!it.order_by.empty()) {
+                QStringList oCols;
+                for (const auto& s : it.order_by) {
+                    oCols << QStringLiteral("%1 %2")
+                                 .arg(studio::toQ(quote_ident(s.column)),
+                                      s.ascending ? QStringLiteral("ASC") : QStringLiteral("DESC"));
+                }
+                runParts << QStringLiteral("ORDER BY %1").arg(oCols.join(QStringLiteral(", ")));
+            }
+            runParts << QStringLiteral("ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW");
+            return QStringLiteral("SUM(%1) OVER (%2) / NULLIF(SUM(%1) OVER (%3), 0)")
+                .arg(colExpr, runParts.join(QLatin1Char(' ')), partOnly);
+        }
+        case WindowFunc::PctChange: {
+            QStringList po;
+            if (!it.partition_by.empty()) {
+                QStringList pCols;
+                for (const auto& c : it.partition_by) pCols << studio::toQ(quote_ident(c));
+                po << QStringLiteral("PARTITION BY %1").arg(pCols.join(QStringLiteral(", ")));
+            }
+            if (!it.order_by.empty()) {
+                QStringList oCols;
+                for (const auto& s : it.order_by) {
+                    oCols << QStringLiteral("%1 %2")
+                                 .arg(studio::toQ(quote_ident(s.column)),
+                                      s.ascending ? QStringLiteral("ASC") : QStringLiteral("DESC"));
+                }
+                po << QStringLiteral("ORDER BY %1").arg(oCols.join(QStringLiteral(", ")));
+            }
+            const QString lag = QStringLiteral("LAG(%1, %2) OVER (%3)")
+                                    .arg(colExpr)
+                                    .arg(std::max(1, it.offset))
+                                    .arg(po.join(QLatin1Char(' ')));
+            return QStringLiteral("(%1 - %2) / NULLIF(%2, 0)").arg(colExpr, lag);
+        }
     }
     return QStringLiteral("ROW_NUMBER() %1").arg(overClause);
 }
@@ -1676,7 +1736,7 @@ public:
         form->setVerticalSpacing(8);
         actKindCombo_ = new QComboBox(rightBox_);
         actKindCombo_->setFixedHeight(28);
-        for (int i = 0; i <= static_cast<int>(ColumnActionKind::Lower); ++i) {
+        for (int i = 0; i <= static_cast<int>(ColumnActionKind::FillFromColumn); ++i) {
             actKindCombo_->addItem(studio::columnActionLabelZh(static_cast<ColumnActionKind>(i)), i);
         }
         actColCombo_ = makeColumnCombo(ctx_.inputColumns, {}, rightBox_);
@@ -1709,7 +1769,7 @@ public:
             new QCheckBox(QStringLiteral("使用 TRY_CAST 安全转换（解析失败置 NULL）"), castBox_);
         safeTryCastCheck_->setChecked(true);
         cleanNumericCheck_ = new QCheckBox(
-            QStringLiteral("自动剥离千分位逗号与货币符号 (¥ / $ / ,)"), castBox_);
+            QStringLiteral("智能清洗数值符号与括号负数 (€ / £ / % / ¥ / $ / , / (1,234))"), castBox_);
         cleanNumericCheck_->setChecked(false);
 
         parseFormatLabel_ = makeSectionCaption(QStringLiteral("日期格式"), castBox_);
@@ -1797,6 +1857,56 @@ public:
         splitPartsTable_->setMaximumHeight(110);
         spLay->addWidget(splitPartsTable_);
         rightLay_->addWidget(splitBox_);
+
+        // JsonExtract
+        jsonExtractBox_ = new QWidget(rightBox_);
+        auto* jxForm = new QFormLayout(jsonExtractBox_);
+        jxForm->setContentsMargins(0, 0, 0, 0);
+        jxForm->setVerticalSpacing(6);
+        jsonPathEdit_ = new QLineEdit(jsonExtractBox_);
+        jsonPathEdit_->setFixedHeight(28);
+        jsonPathEdit_->setPlaceholderText(QStringLiteral("$.user.name 或 items[1].price"));
+        jsonOutColEdit_ = new QLineEdit(jsonExtractBox_);
+        jsonOutColEdit_->setFixedHeight(28);
+        jsonOutColEdit_->setPlaceholderText(QStringLiteral("可选新列名（留空则原地替换）"));
+        jsonAsStringCheck_ = new QCheckBox(
+            QStringLiteral("按文本提取 (json_extract_string；不勾选则返回 JSON)"), jsonExtractBox_);
+        jsonAsStringCheck_->setChecked(true);
+        jxForm->addRow(makeSectionCaption(QStringLiteral("提取路径"), jsonExtractBox_), jsonPathEdit_);
+        jxForm->addRow(makeSectionCaption(QStringLiteral("输出列名"), jsonExtractBox_), jsonOutColEdit_);
+        jxForm->addRow(QString(), jsonAsStringCheck_);
+        rightLay_->addWidget(jsonExtractBox_);
+
+        // DateTrunc
+        dateTruncBox_ = new QWidget(rightBox_);
+        auto* dtForm = new QFormLayout(dateTruncBox_);
+        dtForm->setContentsMargins(0, 0, 0, 0);
+        dtForm->setVerticalSpacing(6);
+        dateTruncUnitCombo_ = new QComboBox(dateTruncBox_);
+        dateTruncUnitCombo_->setFixedHeight(28);
+        dateTruncUnitCombo_->addItem(QStringLiteral("年 (year)"), QStringLiteral("year"));
+        dateTruncUnitCombo_->addItem(QStringLiteral("季度 (quarter)"), QStringLiteral("quarter"));
+        dateTruncUnitCombo_->addItem(QStringLiteral("月 (month)"), QStringLiteral("month"));
+        dateTruncUnitCombo_->addItem(QStringLiteral("周 (week)"), QStringLiteral("week"));
+        dateTruncUnitCombo_->addItem(QStringLiteral("日 (day)"), QStringLiteral("day"));
+        dateTruncUnitCombo_->addItem(QStringLiteral("小时 (hour)"), QStringLiteral("hour"));
+        dateTruncUnitCombo_->addItem(QStringLiteral("分钟 (minute)"), QStringLiteral("minute"));
+        dateTruncUnitCombo_->addItem(QStringLiteral("秒 (second)"), QStringLiteral("second"));
+        dateTruncUnitCombo_->setCurrentIndex(4);
+        dateTruncOutColEdit_ = new QLineEdit(dateTruncBox_);
+        dateTruncOutColEdit_->setFixedHeight(28);
+        dateTruncOutColEdit_->setPlaceholderText(QStringLiteral("可选新列名（留空则原地替换）"));
+        dtForm->addRow(makeSectionCaption(QStringLiteral("截断粒度"), dateTruncBox_), dateTruncUnitCombo_);
+        dtForm->addRow(makeSectionCaption(QStringLiteral("输出列名"), dateTruncBox_), dateTruncOutColEdit_);
+        rightLay_->addWidget(dateTruncBox_);
+
+        // FillFromColumn
+        fillFromColBox_ = new QWidget(rightBox_);
+        auto* ffcForm = new QFormLayout(fillFromColBox_);
+        ffcForm->setContentsMargins(0, 0, 0, 0);
+        fallbackColCombo_ = makeColumnCombo(ctx_.inputColumns, {}, fillFromColBox_);
+        ffcForm->addRow(makeSectionCaption(QStringLiteral("后备列"), fillFromColBox_), fallbackColCombo_);
+        rightLay_->addWidget(fillFromColBox_);
 
         rightLay_->addStretch(1);
 
@@ -1920,6 +2030,12 @@ public:
         connect(regexRepEdit_, &QLineEdit::textChanged, this, [onFieldChanged](const QString&) { onFieldChanged(); });
         connect(regexGlobalCheck_, &QCheckBox::toggled, this, [onFieldChanged](bool) { onFieldChanged(); });
         connect(splitDelimEdit_, &QLineEdit::textChanged, this, [onFieldChanged](const QString&) { onFieldChanged(); });
+        connect(jsonPathEdit_, &QLineEdit::textChanged, this, [onFieldChanged](const QString&) { onFieldChanged(); });
+        connect(jsonOutColEdit_, &QLineEdit::textChanged, this, [onFieldChanged](const QString&) { onFieldChanged(); });
+        connect(jsonAsStringCheck_, &QCheckBox::toggled, this, [onFieldChanged](bool) { onFieldChanged(); });
+        connect(dateTruncUnitCombo_, &QComboBox::currentIndexChanged, this, [onFieldChanged](int) { onFieldChanged(); });
+        connect(dateTruncOutColEdit_, &QLineEdit::textChanged, this, [onFieldChanged](const QString&) { onFieldChanged(); });
+        connect(fallbackColCombo_, &QComboBox::currentTextChanged, this, [onFieldChanged](const QString&) { onFieldChanged(); });
 
         applyLayoutMode();
         if (existing && std::holds_alternative<ColumnOpsSpec>(existing->spec)) {
@@ -1986,6 +2102,15 @@ public:
                     break;
                 case ColumnActionKind::Split:
                     if (splitDelimEdit_) { splitDelimEdit_->setFocus(Qt::OtherFocusReason); return; }
+                    break;
+                case ColumnActionKind::JsonExtract:
+                    if (jsonPathEdit_) { jsonPathEdit_->setFocus(Qt::OtherFocusReason); return; }
+                    break;
+                case ColumnActionKind::DateTrunc:
+                    if (dateTruncUnitCombo_) { dateTruncUnitCombo_->setFocus(Qt::OtherFocusReason); return; }
+                    break;
+                case ColumnActionKind::FillFromColumn:
+                    if (fallbackColCombo_) { fallbackColCombo_->setFocus(Qt::OtherFocusReason); return; }
                     break;
                 default:
                     break;
@@ -2141,6 +2266,9 @@ private:
         trimBox_->setEnabled(valid);
         regexBox_->setEnabled(valid);
         splitBox_->setEnabled(valid);
+        jsonExtractBox_->setEnabled(valid);
+        dateTruncBox_->setEnabled(valid);
+        fillFromColBox_->setEnabled(valid);
 
         if (valid) {
             const auto& a = actions_[static_cast<size_t>(row)];
@@ -2176,6 +2304,15 @@ private:
                 splitPartsTable_->insertRow(r);
                 splitPartsTable_->setItem(r, 0, new QTableWidgetItem(QString::number(pt.index)));
                 splitPartsTable_->setItem(r, 1, new QTableWidgetItem(studio::toQ(pt.output_column)));
+            }
+            jsonPathEdit_->setText(studio::toQ(a.json_path));
+            jsonAsStringCheck_->setChecked(a.json_extract_as_string);
+            jsonOutColEdit_->setText(a.op == ColumnActionKind::JsonExtract ? studio::toQ(a.output_column) : QString());
+            int dtIdx = dateTruncUnitCombo_->findData(studio::toQ(a.date_trunc_unit).toLower());
+            if (dtIdx >= 0) dateTruncUnitCombo_->setCurrentIndex(dtIdx);
+            dateTruncOutColEdit_->setText(a.op == ColumnActionKind::DateTrunc ? studio::toQ(a.output_column) : QString());
+            if (!a.fallback_column.empty()) {
+                fallbackColCombo_->setCurrentText(studio::toQ(a.fallback_column));
             }
         }
         updateActionFieldVisibility();
@@ -2217,6 +2354,17 @@ private:
             int32_t idx = idxIt ? std::max(1, idxIt->text().toInt()) : (r + 1);
             a.parts.push_back(SplitPartSpec{idx, studio::toStd(colIt->text().trimmed())});
         }
+        a.json_path = studio::toStd(jsonPathEdit_->text().trimmed());
+        a.json_extract_as_string = jsonAsStringCheck_->isChecked();
+        a.date_trunc_unit = studio::toStd(dateTruncUnitCombo_->currentData().toString());
+        if (a.op == ColumnActionKind::JsonExtract) {
+            a.output_column = studio::toStd(jsonOutColEdit_->text().trimmed());
+        } else if (a.op == ColumnActionKind::DateTrunc) {
+            a.output_column = studio::toStd(dateTruncOutColEdit_->text().trimmed());
+        } else {
+            a.output_column.clear();
+        }
+        a.fallback_column = studio::toStd(fallbackColCombo_->currentText().trimmed());
         if (auto* it = actionList_->item(currentActionIdx_)) {
             it->setText(
                 QStringLiteral("%1 · %2").arg(studio::columnActionLabelZh(a.op), studio::toQ(a.column)));
@@ -2231,6 +2379,9 @@ private:
         trimBox_->setVisible(k == ColumnActionKind::Trim);
         regexBox_->setVisible(k == ColumnActionKind::RegexReplace);
         splitBox_->setVisible(k == ColumnActionKind::Split);
+        jsonExtractBox_->setVisible(k == ColumnActionKind::JsonExtract);
+        dateTruncBox_->setVisible(k == ColumnActionKind::DateTrunc);
+        fillFromColBox_->setVisible(k == ColumnActionKind::FillFromColumn);
 
         if (k == ColumnActionKind::Cast) {
             const QString dt = castTypeCombo_->currentText().trimmed().toUpper();
@@ -2299,6 +2450,15 @@ private:
     QWidget* splitBox_ = nullptr;
     QLineEdit* splitDelimEdit_ = nullptr;
     QTableWidget* splitPartsTable_ = nullptr;
+    QWidget* jsonExtractBox_ = nullptr;
+    QLineEdit* jsonPathEdit_ = nullptr;
+    QLineEdit* jsonOutColEdit_ = nullptr;
+    QCheckBox* jsonAsStringCheck_ = nullptr;
+    QWidget* dateTruncBox_ = nullptr;
+    QComboBox* dateTruncUnitCombo_ = nullptr;
+    QLineEdit* dateTruncOutColEdit_ = nullptr;
+    QWidget* fillFromColBox_ = nullptr;
+    QComboBox* fallbackColCombo_ = nullptr;
 };
 
 // ============================================================================
@@ -2762,7 +2922,7 @@ public:
 
         winFuncCombo_ = new QComboBox(winPage);
         winFuncCombo_->setFixedHeight(28);
-        for (int i = 0; i <= static_cast<int>(WindowFunc::LastValue); ++i) {
+        for (int i = 0; i <= static_cast<int>(WindowFunc::PctChange); ++i) {
             winFuncCombo_->addItem(studio::windowFuncLabelZh(static_cast<WindowFunc>(i)), i);
         }
         winTargetCombo_ = makeColumnCombo(ctx_.inputColumns, {}, winPage);
@@ -2798,6 +2958,8 @@ public:
                              static_cast<int>(WindowFrameMode::UnboundedPrecedingToUnboundedFollowing));
         frameCombo_->addItem(QStringLiteral("自定义滚动行数 (ROWS BETWEEN N AND M)"),
                              static_cast<int>(WindowFrameMode::SlidingRows));
+        frameCombo_->addItem(QStringLiteral("时间间隔范围 (RANGE BETWEEN INTERVAL)"),
+                             static_cast<int>(WindowFrameMode::RangeInterval));
 
         slidingFrameRow_ = new QWidget(winPage);
         auto* sfOuter = new QVBoxLayout(slidingFrameRow_);
@@ -2830,11 +2992,54 @@ public:
         sfOuter->addWidget(sfHint);
         slidingFrameRow_->setVisible(false);
 
+        rangeFrameRow_ = new QWidget(winPage);
+        auto* rfOuter = new QVBoxLayout(rangeFrameRow_);
+        rfOuter->setContentsMargins(0, 0, 0, 0);
+        rfOuter->setSpacing(4);
+        auto* rfRow = new QHBoxLayout();
+        rfRow->setContentsMargins(0, 0, 0, 0);
+        rfRow->setSpacing(6);
+        rangePrecedingSpin_ = new QSpinBox(rangeFrameRow_);
+        rangePrecedingSpin_->setRange(-1, 10000);
+        rangePrecedingSpin_->setSpecialValueText(QStringLiteral("不限"));
+        rangePrecedingSpin_->setValue(7);
+        rangePrecedingSpin_->setFixedHeight(28);
+        rangeFollowingSpin_ = new QSpinBox(rangeFrameRow_);
+        rangeFollowingSpin_->setRange(-1, 10000);
+        rangeFollowingSpin_->setSpecialValueText(QStringLiteral("不限"));
+        rangeFollowingSpin_->setValue(0);
+        rangeFollowingSpin_->setFixedHeight(28);
+        rangeUnitCombo_ = new QComboBox(rangeFrameRow_);
+        rangeUnitCombo_->setFixedHeight(28);
+        rangeUnitCombo_->addItem(QStringLiteral("天 (DAY)"), QStringLiteral("DAY"));
+        rangeUnitCombo_->addItem(QStringLiteral("周 (WEEK)"), QStringLiteral("WEEK"));
+        rangeUnitCombo_->addItem(QStringLiteral("月 (MONTH)"), QStringLiteral("MONTH"));
+        rangeUnitCombo_->addItem(QStringLiteral("季度 (QUARTER)"), QStringLiteral("QUARTER"));
+        rangeUnitCombo_->addItem(QStringLiteral("年 (YEAR)"), QStringLiteral("YEAR"));
+        rangeUnitCombo_->addItem(QStringLiteral("小时 (HOUR)"), QStringLiteral("HOUR"));
+        rangeUnitCombo_->addItem(QStringLiteral("分钟 (MINUTE)"), QStringLiteral("MINUTE"));
+        rangeUnitCombo_->addItem(QStringLiteral("秒 (SECOND)"), QStringLiteral("SECOND"));
+        rfRow->addWidget(makeSectionCaption(QStringLiteral("前"), rangeFrameRow_));
+        rfRow->addWidget(rangePrecedingSpin_);
+        rfRow->addWidget(makeSectionCaption(QStringLiteral("后"), rangeFrameRow_));
+        rfRow->addWidget(rangeFollowingSpin_);
+        rfRow->addWidget(rangeUnitCombo_);
+        rfRow->addStretch(1);
+        rfOuter->addLayout(rfRow);
+        auto* rfHint = new QLabel(QStringLiteral("需恰好 1 个日期/时间排序列 · 0 = 当前行 · -1 = 不限"),
+                                  rangeFrameRow_);
+        rfHint->setProperty("muted", true);
+        rfHint->setFont(ThemeManager::instance().captionFont(12));
+        rfHint->setWordWrap(true);
+        rfOuter->addWidget(rfHint);
+        rangeFrameRow_->setVisible(false);
+
         wForm->addRow(makeSectionCaption(QStringLiteral("窗口函数"), winPage), winFuncCombo_);
         wForm->addRow(makeSectionCaption(QStringLiteral("目标列"), winPage), winTargetCombo_);
         wForm->addRow(makeSectionCaption(QStringLiteral("参数"), winPage), paramHost);
         wForm->addRow(makeSectionCaption(QStringLiteral("窗口帧"), winPage), frameCombo_);
         wForm->addRow(QString(), slidingFrameRow_);
+        wForm->addRow(QString(), rangeFrameRow_);
         wLay->addLayout(wForm);
 
         poLayout_ = new QBoxLayout(QBoxLayout::LeftToRight);
@@ -3100,6 +3305,9 @@ public:
         connect(frameCombo_, &QComboBox::currentIndexChanged, this, [onWinChanged](int) { onWinChanged(); });
         connect(framePrecedingSpin_, &QSpinBox::valueChanged, this, [onWinChanged](int) { onWinChanged(); });
         connect(frameFollowingSpin_, &QSpinBox::valueChanged, this, [onWinChanged](int) { onWinChanged(); });
+        connect(rangePrecedingSpin_, &QSpinBox::valueChanged, this, [onWinChanged](int) { onWinChanged(); });
+        connect(rangeFollowingSpin_, &QSpinBox::valueChanged, this, [onWinChanged](int) { onWinChanged(); });
+        connect(rangeUnitCombo_, &QComboBox::currentIndexChanged, this, [onWinChanged](int) { onWinChanged(); });
         connect(partitionList_, &QListWidget::itemChanged, this,
                 [onWinChanged](QListWidgetItem*) { onWinChanged(); });
 
@@ -3350,6 +3558,10 @@ private:
         frameCombo_->setCurrentIndex(frameIdx >= 0 ? frameIdx : 0);
         framePrecedingSpin_->setValue(it.frame_preceding);
         frameFollowingSpin_->setValue(it.frame_following);
+        rangePrecedingSpin_->setValue(it.range_preceding_value);
+        rangeFollowingSpin_->setValue(it.range_following_value);
+        const int ruIdx = rangeUnitCombo_->findData(studio::toQ(it.range_unit).toUpper());
+        rangeUnitCombo_->setCurrentIndex(ruIdx >= 0 ? ruIdx : 0);
 
         populateCheckableColumnList(partitionList_, ctx_.inputColumns, it.partition_by);
         orderByTable_->setRowCount(0);
@@ -3372,14 +3584,18 @@ private:
              fn != WindowFunc::DenseRank && fn != WindowFunc::Ntile);
         const bool isNtile = (fn == WindowFunc::Ntile);
         const bool isLagLead = (fn == WindowFunc::Lag || fn == WindowFunc::Lead);
+        const bool usesOffset = isLagLead || fn == WindowFunc::PctChange;
 
         winTargetCombo_->setEnabled(needsTarget);
         ntileSpin_->setEnabled(isNtile);
-        offsetSpin_->setEnabled(isLagLead);
-        defaultExprEdit_->setEnabled(isLagLead);
+        offsetSpin_->setEnabled(usesOffset);
+        defaultExprEdit_->setEnabled(usesOffset);
         const auto frameMode = static_cast<WindowFrameMode>(frameCombo_->currentData().toInt());
         if (slidingFrameRow_) {
             slidingFrameRow_->setVisible(frameMode == WindowFrameMode::SlidingRows);
+        }
+        if (rangeFrameRow_) {
+            rangeFrameRow_->setVisible(frameMode == WindowFrameMode::RangeInterval);
         }
     }
 
@@ -3396,6 +3612,9 @@ private:
         tmp.frame = static_cast<WindowFrameMode>(frameCombo_->currentData().toInt());
         tmp.frame_preceding = framePrecedingSpin_->value();
         tmp.frame_following = frameFollowingSpin_->value();
+        tmp.range_preceding_value = rangePrecedingSpin_->value();
+        tmp.range_following_value = rangeFollowingSpin_->value();
+        tmp.range_unit = studio::toStd(rangeUnitCombo_->currentData().toString());
         winPreviewLabel_->setText(buildWindowClausePreviewSql(tmp));
     }
 
@@ -3442,6 +3661,9 @@ private:
         it.frame = static_cast<WindowFrameMode>(frameCombo_->currentData().toInt());
         it.frame_preceding = framePrecedingSpin_->value();
         it.frame_following = frameFollowingSpin_->value();
+        it.range_preceding_value = rangePrecedingSpin_->value();
+        it.range_following_value = rangeFollowingSpin_->value();
+        it.range_unit = studio::toStd(rangeUnitCombo_->currentData().toString());
     }
 
     void applyTheme() {
@@ -3497,6 +3719,10 @@ private:
     QWidget* slidingFrameRow_ = nullptr;
     QSpinBox* framePrecedingSpin_ = nullptr;
     QSpinBox* frameFollowingSpin_ = nullptr;
+    QWidget* rangeFrameRow_ = nullptr;
+    QSpinBox* rangePrecedingSpin_ = nullptr;
+    QSpinBox* rangeFollowingSpin_ = nullptr;
+    QComboBox* rangeUnitCombo_ = nullptr;
     QFrame* winPreviewBox_ = nullptr;
     QLabel* winPreviewLabel_ = nullptr;
 
@@ -3605,19 +3831,21 @@ public:
         aggHdr->addWidget(rmAggBtn);
         gRight->addLayout(aggHdr);
 
-        aggTable_ = new QTableWidget(0, 5, grpPage);
+        aggTable_ = new QTableWidget(0, 6, grpPage);
         styleStepTable(aggTable_);
         aggTable_->setMinimumHeight(148);
         aggTable_->setHorizontalHeaderLabels(
             {QStringLiteral("函数"), QStringLiteral("目标列"), QStringLiteral("别名"),
-             QStringLiteral("参数"), QStringLiteral("去重")});
+             QStringLiteral("参数/排序列"), QStringLiteral("去重"), QStringLiteral("条件")});
         aggTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
         aggTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
         aggTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
         aggTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Fixed);
-        aggTable_->setColumnWidth(3, 56);
+        aggTable_->setColumnWidth(3, 76);
         aggTable_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Fixed);
         aggTable_->setColumnWidth(4, 42);
+        aggTable_->horizontalHeader()->setSectionResizeMode(5, QHeaderView::Fixed);
+        aggTable_->setColumnWidth(5, 58);
         gRight->addWidget(aggTable_, 1);
 
         auto* havRow = new QHBoxLayout();
@@ -3651,27 +3879,52 @@ public:
         styleStepList(pivotRowKeysList_);
         pLeft->addWidget(pivotRowKeysList_, 1);
 
+        auto* pRight = new QVBoxLayout();
+        pRight->setSpacing(8);
+
         auto* pForm = new QFormLayout();
         pForm->setHorizontalSpacing(10);
-        pForm->setVerticalSpacing(10);
+        pForm->setVerticalSpacing(8);
         pivotColCombo_ = makeColumnCombo(ctx_.inputColumns, {}, pivPage);
-        pivotValCombo_ = makeColumnCombo(ctx_.inputColumns, {}, pivPage);
-        pivotAggCombo_ = new QComboBox(pivPage);
-        pivotAggCombo_->setFixedHeight(28);
-        for (int i = 0; i <= static_cast<int>(AggFunc::StringAgg); ++i) {
-            pivotAggCombo_->addItem(studio::aggFuncLabelZh(static_cast<AggFunc>(i)), i);
-        }
-        pivotAggCombo_->setCurrentIndex(static_cast<int>(AggFunc::Sum));
         pivotInValuesEdit_ = new QLineEdit(pivPage);
         pivotInValuesEdit_->setFixedHeight(28);
         pivotInValuesEdit_->setPlaceholderText(QStringLiteral("可选，如 Q1, Q2, Q3, Q4"));
         pForm->addRow(makeSectionCaption(QStringLiteral("展开列 ON"), pivPage), pivotColCombo_);
-        pForm->addRow(makeSectionCaption(QStringLiteral("值列 USING"), pivPage), pivotValCombo_);
-        pForm->addRow(makeSectionCaption(QStringLiteral("聚合函数"), pivPage), pivotAggCombo_);
         pForm->addRow(makeSectionCaption(QStringLiteral("限定值 IN"), pivPage), pivotInValuesEdit_);
+        pRight->addLayout(pForm);
+
+        auto* pivAggHdr = new QHBoxLayout();
+        pivAggHdr->addWidget(makeSectionCaption(QStringLiteral("透视聚合指标 (USING)"), pivPage));
+        auto* addPivAggBtn = new QPushButton(QStringLiteral("+ 添加指标"), pivPage);
+        studio::applyButtonVariant(addPivAggBtn, "outline");
+        addPivAggBtn->setFixedHeight(26);
+        auto* rmPivAggBtn = new QPushButton(QStringLiteral("删除"), pivPage);
+        studio::applyButtonVariant(rmPivAggBtn, "ghost");
+        rmPivAggBtn->setFixedHeight(26);
+        pivAggHdr->addStretch(1);
+        pivAggHdr->addWidget(addPivAggBtn);
+        pivAggHdr->addWidget(rmPivAggBtn);
+        pRight->addLayout(pivAggHdr);
+
+        pivotAggTable_ = new QTableWidget(0, 6, pivPage);
+        styleStepTable(pivotAggTable_);
+        pivotAggTable_->setMinimumHeight(132);
+        pivotAggTable_->setHorizontalHeaderLabels(
+            {QStringLiteral("函数"), QStringLiteral("目标列"), QStringLiteral("别名"),
+             QStringLiteral("参数/排序列"), QStringLiteral("去重"), QStringLiteral("条件")});
+        pivotAggTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+        pivotAggTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+        pivotAggTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+        pivotAggTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Fixed);
+        pivotAggTable_->setColumnWidth(3, 76);
+        pivotAggTable_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Fixed);
+        pivotAggTable_->setColumnWidth(4, 42);
+        pivotAggTable_->horizontalHeader()->setSectionResizeMode(5, QHeaderView::Fixed);
+        pivotAggTable_->setColumnWidth(5, 58);
+        pRight->addWidget(pivotAggTable_, 1);
 
         pivLayout_->addLayout(pLeft, 2);
-        pivLayout_->addLayout(pForm, 3);
+        pivLayout_->addLayout(pRight, 4);
         pivScroll->setWidget(pivPage);
         modeStack_->addWidget(pivScroll);
 
@@ -3728,19 +3981,19 @@ public:
         backBtn->setFixedHeight(28);
         backBtn->setCursor(Qt::PointingHandCursor);
 
-        auto* subTitleLbl = new QLabel(QStringLiteral("聚合后筛选 (HAVING)"), subBar);
-        subTitleLbl->setFont(ThemeManager::instance().captionFont(12, true));
-        subTitleLbl->setProperty("secondary", true);
+        subTitleLbl_ = new QLabel(QStringLiteral("聚合后筛选 (HAVING)"), subBar);
+        subTitleLbl_->setFont(ThemeManager::instance().captionFont(12, true));
+        subTitleLbl_->setProperty("secondary", true);
 
-        auto* doneHavBtn = new QPushButton(QStringLiteral("保存 HAVING"), subBar);
-        doneHavBtn->setObjectName(QStringLiteral("havingSubDoneBtn"));
-        studio::applyButtonVariant(doneHavBtn, "primary");
-        doneHavBtn->setFixedHeight(28);
-        doneHavBtn->setCursor(Qt::PointingHandCursor);
+        doneSubBtn_ = new QPushButton(QStringLiteral("保存 HAVING"), subBar);
+        doneSubBtn_->setObjectName(QStringLiteral("havingSubDoneBtn"));
+        studio::applyButtonVariant(doneSubBtn_, "primary");
+        doneSubBtn_->setFixedHeight(28);
+        doneSubBtn_->setCursor(Qt::PointingHandCursor);
 
         sbLay->addWidget(backBtn);
-        sbLay->addWidget(subTitleLbl, 1);
-        sbLay->addWidget(doneHavBtn);
+        sbLay->addWidget(subTitleLbl_, 1);
+        sbLay->addWidget(doneSubBtn_);
         hsLay->addWidget(subBar);
 
         auto* havBody = new QWidget(havSubPage);
@@ -3777,9 +4030,8 @@ public:
         connect(aggTable_, &QTableWidget::itemChanged, this, [markChanged](QTableWidgetItem*) { markChanged(); });
         connect(pivotRowKeysList_, &QListWidget::itemChanged, this, [markChanged](QListWidgetItem*) { markChanged(); });
         connect(pivotColCombo_, &QComboBox::currentTextChanged, this, [markChanged](const QString&) { markChanged(); });
-        connect(pivotValCombo_, &QComboBox::currentTextChanged, this, [markChanged](const QString&) { markChanged(); });
-        connect(pivotAggCombo_, &QComboBox::currentIndexChanged, this, [markChanged](int) { markChanged(); });
         connect(pivotInValuesEdit_, &QLineEdit::textChanged, this, [markChanged](const QString&) { markChanged(); });
+        connect(pivotAggTable_, &QTableWidget::itemChanged, this, [markChanged](QTableWidgetItem*) { markChanged(); });
         connect(unpivotColsList_, &QListWidget::itemChanged, this, [markChanged](QListWidgetItem*) { markChanged(); });
         connect(unpivotNameEdit_, &QLineEdit::textChanged, this, [markChanged](const QString&) { markChanged(); });
         connect(unpivotValEdit_, &QLineEdit::textChanged, this, [markChanged](const QString&) { markChanged(); });
@@ -3790,13 +4042,33 @@ public:
             a.func = AggFunc::Sum;
             if (!ctx_.inputColumns.empty()) a.column = ctx_.inputColumns.front().name;
             a.alias = studio::toStd(QStringLiteral("指标_%1").arg(aggTable_->rowCount() + 1));
-            addAggRow(a);
+            addAggRowToTable(aggTable_, aggFilters_, SubPageTarget::GroupByAggFilter, a);
             markChanged();
         });
         connect(rmAggBtn, &QPushButton::clicked, this, [this, markChanged]() {
             int r = aggTable_->currentRow();
             if (r >= 0) {
                 aggTable_->removeRow(r);
+                if (static_cast<size_t>(r) < aggFilters_.size()) {
+                    aggFilters_.erase(aggFilters_.begin() + r);
+                }
+                markChanged();
+            }
+        });
+        connect(addPivAggBtn, &QPushButton::clicked, this, [this, markChanged]() {
+            AggSpec a;
+            a.func = AggFunc::Sum;
+            if (!ctx_.inputColumns.empty()) a.column = ctx_.inputColumns.front().name;
+            addAggRowToTable(pivotAggTable_, pivotAggFilters_, SubPageTarget::PivotAggFilter, a);
+            markChanged();
+        });
+        connect(rmPivAggBtn, &QPushButton::clicked, this, [this, markChanged]() {
+            int r = pivotAggTable_->currentRow();
+            if (r >= 0) {
+                pivotAggTable_->removeRow(r);
+                if (static_cast<size_t>(r) < pivotAggFilters_.size()) {
+                    pivotAggFilters_.erase(pivotAggFilters_.begin() + r);
+                }
                 markChanged();
             }
         });
@@ -3814,7 +4086,7 @@ public:
             emit statusTextChanged(statusText());
         };
         connect(backBtn, &QPushButton::clicked, this, finishHavingSubPage);
-        connect(doneHavBtn, &QPushButton::clicked, this, finishHavingSubPage);
+        connect(doneSubBtn_, &QPushButton::clicked, this, finishHavingSubPage);
 
         applyLayoutMode();
         if (existing && std::holds_alternative<AggregatePivotSpec>(existing->spec)) {
@@ -3885,8 +4157,9 @@ public:
         groupingModeCombo_->setCurrentIndex(gmIdx >= 0 ? gmIdx : 0);
 
         aggTable_->setRowCount(0);
+        aggFilters_.clear();
         for (const auto& a : spec.aggregations) {
-            addAggRow(a);
+            addAggRowToTable(aggTable_, aggFilters_, SubPageTarget::GroupByAggFilter, a);
         }
         havingFilter_ = spec.having;
         updateHavingButton();
@@ -3895,13 +4168,24 @@ public:
         if (!spec.pivot.pivot_column.empty()) {
             pivotColCombo_->setCurrentText(studio::toQ(spec.pivot.pivot_column));
         }
-        if (!spec.pivot.value_column.empty()) {
-            pivotValCombo_->setCurrentText(studio::toQ(spec.pivot.value_column));
-        }
-        pivotAggCombo_->setCurrentIndex(static_cast<int>(spec.pivot.agg_func));
         QStringList inVals;
         for (const auto& v : spec.pivot.in_values) inVals << studio::toQ(v);
         pivotInValuesEdit_->setText(inVals.join(QStringLiteral(", ")));
+
+        pivotAggTable_->setRowCount(0);
+        pivotAggFilters_.clear();
+        if (!spec.pivot.aggregations.empty()) {
+            for (const auto& a : spec.pivot.aggregations) {
+                addAggRowToTable(pivotAggTable_, pivotAggFilters_, SubPageTarget::PivotAggFilter, a);
+            }
+        } else {
+            AggSpec legacy;
+            legacy.func = spec.pivot.agg_func;
+            legacy.column = spec.pivot.value_column.empty() && !ctx_.inputColumns.empty()
+                                ? ctx_.inputColumns.front().name
+                                : spec.pivot.value_column;
+            addAggRowToTable(pivotAggTable_, pivotAggFilters_, SubPageTarget::PivotAggFilter, legacy);
+        }
 
         populateCheckableColumnList(unpivotColsList_, ctx_.inputColumns, spec.unpivot.unpivot_columns);
         unpivotNameEdit_->setText(studio::toQ(spec.unpivot.name_column));
@@ -3927,34 +4211,15 @@ public:
         }
         spec.having = havingFilter_;
 
-        for (int r = 0; r < aggTable_->rowCount(); ++r) {
-            auto* funcCb = qobject_cast<QComboBox*>(aggTable_->cellWidget(r, 0));
-            auto* colCb = qobject_cast<QComboBox*>(aggTable_->cellWidget(r, 1));
-            auto* distChk = qobject_cast<QCheckBox*>(aggTable_->cellWidget(r, 4));
-            if (!funcCb) continue;
-            AggSpec a;
-            a.func = static_cast<AggFunc>(funcCb->currentData().toInt());
-            a.column = (a.func == AggFunc::CountAll || !colCb) ? "" : studio::toStd(colCb->currentText().trimmed());
-            a.alias = aggTable_->item(r, 2) ? studio::toStd(aggTable_->item(r, 2)->text().trimmed()) : "";
-            if (a.alias.empty()) {
-                a.alias = studio::toStd(QStringLiteral("聚合_%1").arg(r + 1));
-            }
-            QString extra = aggTable_->item(r, 3) ? aggTable_->item(r, 3)->text().trimmed() : QString();
-            if (a.func == AggFunc::Quantile) {
-                bool ok = false;
-                double q = extra.toDouble(&ok);
-                a.quantile = (ok && q >= 0.0 && q <= 1.0) ? q : 0.95;
-            } else if (a.func == AggFunc::StringAgg) {
-                a.separator = extra.isEmpty() ? "," : studio::toStd(extra);
-            }
-            a.distinct = distChk && distChk->isChecked();
-            spec.aggregations.push_back(std::move(a));
-        }
+        spec.aggregations = readAggTable(aggTable_, aggFilters_, true);
 
         spec.pivot.row_keys = checkedItemsFromList(pivotRowKeysList_);
         spec.pivot.pivot_column = studio::toStd(pivotColCombo_->currentText().trimmed());
-        spec.pivot.value_column = studio::toStd(pivotValCombo_->currentText().trimmed());
-        spec.pivot.agg_func = static_cast<AggFunc>(pivotAggCombo_->currentData().toInt());
+        spec.pivot.aggregations = readAggTable(pivotAggTable_, pivotAggFilters_, false);
+        if (!spec.pivot.aggregations.empty()) {
+            spec.pivot.agg_func = spec.pivot.aggregations.front().func;
+            spec.pivot.value_column = spec.pivot.aggregations.front().column;
+        }
         for (const QString& v : pivotInValuesEdit_->text().split(QLatin1Char(','), Qt::SkipEmptyParts)) {
             QString t = v.trimmed();
             if (!t.isEmpty()) spec.pivot.in_values.push_back(studio::toStd(t));
@@ -3996,7 +4261,14 @@ protected:
     }
 
 private:
+    enum class SubPageTarget { Having, GroupByAggFilter, PivotAggFilter };
+
     void openHavingSubPage() {
+        subPageTarget_ = SubPageTarget::Having;
+        subPageRow_ = -1;
+        if (subTitleLbl_) subTitleLbl_->setText(QStringLiteral("聚合后筛选 (HAVING)"));
+        if (doneSubBtn_) doneSubBtn_->setText(QStringLiteral("保存 HAVING"));
+
         std::vector<ColumnSchema> havCols;
         for (const auto& g : checkedItemsFromList(groupByList_)) {
             havCols.push_back(ColumnSchema{g, "VARCHAR", LogicalCategory::Text, true, false});
@@ -4009,38 +4281,72 @@ private:
         }
         const auto& colsToUse = havCols.empty() ? ctx_.inputColumns : havCols;
 
+        openFilterSubPageImpl(colsToUse, havingFilter_, QStringLiteral("HAVING 摘要：%1"),
+                              QStringLiteral("正在配置聚合后筛选 HAVING（Esc 返回）"));
+    }
+
+    void openAggFilterSubPage(SubPageTarget target, int row) {
+        auto& filters = (target == SubPageTarget::GroupByAggFilter) ? aggFilters_ : pivotAggFilters_;
+        if (row < 0 || static_cast<size_t>(row) >= filters.size()) return;
+        subPageTarget_ = target;
+        subPageRow_ = row;
+        if (subTitleLbl_) subTitleLbl_->setText(QStringLiteral("聚合条件筛选 (FILTER WHERE)"));
+        if (doneSubBtn_) doneSubBtn_->setText(QStringLiteral("保存条件"));
+
+        openFilterSubPageImpl(ctx_.inputColumns, filters[static_cast<size_t>(row)],
+                              QStringLiteral("FILTER 摘要：%1"),
+                              QStringLiteral("正在配置指标条件筛选 FILTER (WHERE)（Esc 返回）"));
+    }
+
+    void openFilterSubPageImpl(const std::vector<ColumnSchema>& colsToUse,
+                               const std::optional<FilterNode>& existingFilter,
+                               const QString& summaryTpl,
+                               const QString& statusMsg) {
         havingSubTree_ = new FilterTreeWidget(colsToUse, havingSubScroll_, layoutMode_);
-        if (havingFilter_.has_value()) {
-            havingSubTree_->setFilterNode(*havingFilter_);
+        if (existingFilter.has_value()) {
+            havingSubTree_->setFilterNode(*existingFilter);
         } else if (!colsToUse.empty()) {
             FilterNode root = FilterNode::make_group(LogicOp::And, false);
             root.children.push_back(FilterNode::make_condition(
-                colsToUse.front().name, FilterOp::Gt, "",
+                colsToUse.front().name, FilterOp::Eq, "",
                 studio::toStd(studio::valueTypeFromCategory(colsToUse.front().category))));
             havingSubTree_->setFilterNode(root);
         }
         havingSubScroll_->setWidget(havingSubTree_);
-        connect(havingSubTree_, &FilterTreeWidget::filterChanged, this, [this]() {
+        connect(havingSubTree_, &FilterTreeWidget::filterChanged, this, [this, summaryTpl]() {
             if (havingSubSummaryLbl_ && havingSubTree_) {
                 havingSubSummaryLbl_->setText(
-                    QStringLiteral("HAVING 摘要：%1")
-                        .arg(studio::summarizeFilterNode(havingSubTree_->filterNode())));
+                    summaryTpl.arg(studio::summarizeFilterNode(havingSubTree_->filterNode())));
             }
         });
         havingSubSummaryLbl_->setText(
-            QStringLiteral("HAVING 摘要：%1")
-                .arg(studio::summarizeFilterNode(havingSubTree_->filterNode())));
+            summaryTpl.arg(studio::summarizeFilterNode(havingSubTree_->filterNode())));
 
         outerStack_->setCurrentIndex(1);
-        emit statusTextChanged(QStringLiteral("正在配置聚合后筛选 HAVING（Esc 返回）"));
+        emit statusTextChanged(statusMsg);
         havingSubTree_->focusFirstInput();
     }
 
     void commitActiveSubPage() {
         if (outerStack_->currentIndex() != 1 || !havingSubTree_) return;
         FilterNode fn = havingSubTree_->filterNode();
-        havingFilter_ = fn.children.empty() ? std::nullopt : std::make_optional(std::move(fn));
-        updateHavingButton();
+        auto opt = fn.children.empty() ? std::nullopt : std::make_optional(std::move(fn));
+        if (subPageTarget_ == SubPageTarget::Having) {
+            havingFilter_ = std::move(opt);
+            updateHavingButton();
+        } else if (subPageTarget_ == SubPageTarget::GroupByAggFilter) {
+            if (subPageRow_ >= 0 && static_cast<size_t>(subPageRow_) < aggFilters_.size()) {
+                aggFilters_[static_cast<size_t>(subPageRow_)] = std::move(opt);
+                updateAggFilterButton(aggTable_, subPageRow_,
+                                      aggFilters_[static_cast<size_t>(subPageRow_)]);
+            }
+        } else if (subPageTarget_ == SubPageTarget::PivotAggFilter) {
+            if (subPageRow_ >= 0 && static_cast<size_t>(subPageRow_) < pivotAggFilters_.size()) {
+                pivotAggFilters_[static_cast<size_t>(subPageRow_)] = std::move(opt);
+                updateAggFilterButton(pivotAggTable_, subPageRow_,
+                                      pivotAggFilters_[static_cast<size_t>(subPageRow_)]);
+            }
+        }
         if (!initializing_) setDirty(true);
     }
 
@@ -4069,21 +4375,41 @@ private:
         if (havingSubTree_) havingSubTree_->setLayoutMode(layoutMode_);
     }
 
-    void addAggRow(const AggSpec& a) {
-        int r = aggTable_->rowCount();
-        aggTable_->insertRow(r);
+    static QString filterButtonText(const std::optional<FilterNode>& f) {
+        if (f.has_value() && !f->children.empty()) {
+            return QStringLiteral("筛选(%1)").arg(f->children.size());
+        }
+        return QStringLiteral("筛选");
+    }
 
-        auto* funcCb = new QComboBox(aggTable_);
+    static void updateAggFilterButton(QTableWidget* table,
+                                      int row,
+                                      const std::optional<FilterNode>& f) {
+        if (!table || row < 0 || row >= table->rowCount()) return;
+        if (auto* btn = qobject_cast<QPushButton*>(table->cellWidget(row, 5))) {
+            btn->setText(filterButtonText(f));
+        }
+    }
+
+    void addAggRowToTable(QTableWidget* table,
+                          std::vector<std::optional<FilterNode>>& filters,
+                          SubPageTarget target,
+                          const AggSpec& a) {
+        int r = table->rowCount();
+        table->insertRow(r);
+        filters.push_back(a.filter);
+
+        auto* funcCb = new QComboBox(table);
         funcCb->setFixedHeight(28);
-        for (int i = 0; i <= static_cast<int>(AggFunc::StringAgg); ++i) {
+        for (int i = 0; i <= static_cast<int>(AggFunc::ArgMin); ++i) {
             funcCb->addItem(studio::aggFuncLabelZh(static_cast<AggFunc>(i)), i);
         }
         funcCb->setCurrentIndex(static_cast<int>(a.func));
-        aggTable_->setCellWidget(r, 0, funcCb);
+        table->setCellWidget(r, 0, funcCb);
 
-        auto* colCb = makeColumnCombo(ctx_.inputColumns, studio::toQ(a.column), aggTable_);
+        auto* colCb = makeColumnCombo(ctx_.inputColumns, studio::toQ(a.column), table);
         colCb->setEnabled(a.func != AggFunc::CountAll);
-        aggTable_->setCellWidget(r, 1, colCb);
+        table->setCellWidget(r, 1, colCb);
         connect(funcCb, &QComboBox::currentIndexChanged, this, [this, funcCb, colCb](int) {
             colCb->setEnabled(static_cast<AggFunc>(funcCb->currentData().toInt()) != AggFunc::CountAll);
             if (!initializing_) setDirty(true);
@@ -4092,18 +4418,75 @@ private:
             if (!initializing_) setDirty(true);
         });
 
-        aggTable_->setItem(r, 2, new QTableWidgetItem(studio::toQ(a.alias)));
-        QString extra = (a.func == AggFunc::Quantile)
-                            ? QString::number(a.quantile, 'f', 2)
-                            : studio::toQ(a.separator);
-        aggTable_->setItem(r, 3, new QTableWidgetItem(extra));
+        table->setItem(r, 2, new QTableWidgetItem(studio::toQ(a.alias)));
+        QString extra;
+        if (a.func == AggFunc::Quantile) {
+            extra = QString::number(a.quantile, 'f', 2);
+        } else if (a.func == AggFunc::StringAgg) {
+            extra = studio::toQ(a.separator);
+        } else if (a.func == AggFunc::ArgMax || a.func == AggFunc::ArgMin) {
+            extra = studio::toQ(a.order_column);
+        }
+        table->setItem(r, 3, new QTableWidgetItem(extra));
 
-        auto* distChk = new QCheckBox(aggTable_);
+        auto* distChk = new QCheckBox(table);
         distChk->setChecked(a.distinct);
         connect(distChk, &QCheckBox::toggled, this, [this](bool) {
             if (!initializing_) setDirty(true);
         });
-        aggTable_->setCellWidget(r, 4, distChk);
+        table->setCellWidget(r, 4, distChk);
+
+        auto* filterBtn = new QPushButton(filterButtonText(a.filter), table);
+        studio::applyButtonVariant(filterBtn, "ghost");
+        filterBtn->setFixedHeight(26);
+        connect(filterBtn, &QPushButton::clicked, this, [this, table, target, filterBtn]() {
+            for (int row = 0; row < table->rowCount(); ++row) {
+                if (table->cellWidget(row, 5) == filterBtn) {
+                    openAggFilterSubPage(target, row);
+                    return;
+                }
+            }
+        });
+        table->setCellWidget(r, 5, filterBtn);
+    }
+
+    [[nodiscard]] static std::vector<AggSpec> readAggTable(
+        QTableWidget* table,
+        const std::vector<std::optional<FilterNode>>& filters,
+        bool requireAlias) {
+        std::vector<AggSpec> out;
+        if (!table) return out;
+        for (int r = 0; r < table->rowCount(); ++r) {
+            auto* funcCb = qobject_cast<QComboBox*>(table->cellWidget(r, 0));
+            auto* colCb = qobject_cast<QComboBox*>(table->cellWidget(r, 1));
+            auto* distChk = qobject_cast<QCheckBox*>(table->cellWidget(r, 4));
+            if (!funcCb) continue;
+            AggSpec a;
+            a.func = static_cast<AggFunc>(funcCb->currentData().toInt());
+            a.column = (a.func == AggFunc::CountAll || !colCb)
+                           ? ""
+                           : studio::toStd(colCb->currentText().trimmed());
+            a.alias = table->item(r, 2) ? studio::toStd(table->item(r, 2)->text().trimmed()) : "";
+            if (requireAlias && a.alias.empty()) {
+                a.alias = studio::toStd(QStringLiteral("聚合_%1").arg(r + 1));
+            }
+            QString extra = table->item(r, 3) ? table->item(r, 3)->text().trimmed() : QString();
+            if (a.func == AggFunc::Quantile) {
+                bool ok = false;
+                double q = extra.toDouble(&ok);
+                a.quantile = (ok && q >= 0.0 && q <= 1.0) ? q : 0.95;
+            } else if (a.func == AggFunc::StringAgg) {
+                a.separator = extra.isEmpty() ? "," : studio::toStd(extra);
+            } else if (a.func == AggFunc::ArgMax || a.func == AggFunc::ArgMin) {
+                a.order_column = studio::toStd(extra);
+            }
+            a.distinct = distChk && distChk->isChecked();
+            if (static_cast<size_t>(r) < filters.size()) {
+                a.filter = filters[static_cast<size_t>(r)];
+            }
+            out.push_back(std::move(a));
+        }
+        return out;
     }
 
     void updateHavingButton() {
@@ -4136,15 +4519,16 @@ private:
     bool customGroupingSetsActive_ = false;
     std::vector<std::vector<std::string>> customGroupingSets_;
     QTableWidget* aggTable_ = nullptr;
+    std::vector<std::optional<FilterNode>> aggFilters_;
     QPushButton* havingBtn_ = nullptr;
     QPushButton* clearHavingBtn_ = nullptr;
 
     QBoxLayout* pivLayout_ = nullptr;
     QListWidget* pivotRowKeysList_ = nullptr;
     QComboBox* pivotColCombo_ = nullptr;
-    QComboBox* pivotValCombo_ = nullptr;
-    QComboBox* pivotAggCombo_ = nullptr;
     QLineEdit* pivotInValuesEdit_ = nullptr;
+    QTableWidget* pivotAggTable_ = nullptr;
+    std::vector<std::optional<FilterNode>> pivotAggFilters_;
 
     QBoxLayout* unpivLayout_ = nullptr;
     QListWidget* unpivotColsList_ = nullptr;
@@ -4152,7 +4536,11 @@ private:
     QLineEdit* unpivotValEdit_ = nullptr;
     QCheckBox* unpivotNullsCheck_ = nullptr;
 
-    // In-editor HAVING sub-page
+    // In-editor HAVING / FILTER sub-page
+    SubPageTarget subPageTarget_ = SubPageTarget::Having;
+    int subPageRow_ = -1;
+    QLabel* subTitleLbl_ = nullptr;
+    QPushButton* doneSubBtn_ = nullptr;
     QScrollArea* havingSubScroll_ = nullptr;
     QPointer<FilterTreeWidget> havingSubTree_;
     QLabel* havingSubSummaryLbl_ = nullptr;
@@ -5287,6 +5675,13 @@ public:
         rankColCombo_ = makeColumnCombo(ctx_.inputColumns, {}, sliceGrp_);
         sgLay_->addLayout(paramGrid_);
 
+        partitionLbl_ = makeSectionCaption(QStringLiteral("分组内切片列 (PARTITION BY，留空则全局切片)"), sliceGrp_);
+        partitionList_ = new QListWidget(sliceGrp_);
+        styleStepList(partitionList_);
+        partitionList_->setFixedHeight(88);
+        sgLay_->addWidget(partitionLbl_);
+        sgLay_->addWidget(partitionList_);
+
         bodyLay_->addWidget(sliceGrp_);
         scroll->setWidget(body);
         rootLay->addWidget(scroll, 1);
@@ -5328,6 +5723,7 @@ public:
         connect(limitSpin_, &QSpinBox::valueChanged, this, [markChanged](int) { markChanged(); });
         connect(offsetSpin_, &QSpinBox::valueChanged, this, [markChanged](int) { markChanged(); });
         connect(rankColCombo_, &QComboBox::currentTextChanged, this, [markChanged](const QString&) { markChanged(); });
+        connect(partitionList_, &QListWidget::itemChanged, this, [markChanged](QListWidgetItem*) { markChanged(); });
 
         applyLayoutMode();
         if (existing && std::holds_alternative<SortSliceSpec>(existing->spec)) {
@@ -5404,6 +5800,7 @@ public:
         if (!spec.rank_column.empty()) {
             rankColCombo_->setCurrentText(studio::toQ(spec.rank_column));
         }
+        populateCheckableColumnList(partitionList_, ctx_.inputColumns, spec.partition_by);
         updateSliceControls();
         initializing_ = false;
         setDirty(false);
@@ -5419,6 +5816,7 @@ public:
         spec.limit = limitSpin_->value();
         spec.offset = offsetSpin_->value();
         spec.rank_column = studio::toStd(rankColCombo_->currentText().trimmed());
+        spec.partition_by = checkedItemsFromList(partitionList_);
 
         PipelineStep step;
         step.id = stepId_;
@@ -5493,6 +5891,7 @@ private:
         limitSpin_->setEnabled(!isNone);
         offsetSpin_->setEnabled(isLimit);
         rankColCombo_->setEnabled(isTopBot);
+        if (partitionList_) partitionList_->setEnabled(!isNone);
     }
 
     void applyTheme() {
@@ -5525,6 +5924,8 @@ private:
     QSpinBox* limitSpin_ = nullptr;
     QSpinBox* offsetSpin_ = nullptr;
     QComboBox* rankColCombo_ = nullptr;
+    QLabel* partitionLbl_ = nullptr;
+    QListWidget* partitionList_ = nullptr;
 };
 
 // ============================================================================

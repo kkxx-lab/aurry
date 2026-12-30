@@ -316,6 +316,8 @@ QAbstractScrollArea::corner {
         case AggFunc::Stddev: return QStringLiteral("标准差 STDDEV");
         case AggFunc::Quantile: return QStringLiteral("分位数 QUANTILE");
         case AggFunc::StringAgg: return QStringLiteral("文本拼接 STRING_AGG");
+        case AggFunc::ArgMax: return QStringLiteral("最大对应 ARG_MAX");
+        case AggFunc::ArgMin: return QStringLiteral("最小对应 ARG_MIN");
     }
     return QStringLiteral("总行数 COUNT(*)");
 }
@@ -337,6 +339,8 @@ QAbstractScrollArea::corner {
         case WindowFunc::Lead: return QStringLiteral("后移取行 LEAD");
         case WindowFunc::FirstValue: return QStringLiteral("分区首值 FIRST_VALUE");
         case WindowFunc::LastValue: return QStringLiteral("分区末值 LAST_VALUE");
+        case WindowFunc::CumulativePct: return QStringLiteral("累计占比 Cumulative %");
+        case WindowFunc::PctChange: return QStringLiteral("环比变化率 Pct Change");
     }
     return QStringLiteral("行号 ROW_NUMBER");
 }
@@ -375,6 +379,10 @@ QAbstractScrollArea::corner {
         case ColumnActionKind::Split: return QStringLiteral("拆分列");
         case ColumnActionKind::Upper: return QStringLiteral("转大写");
         case ColumnActionKind::Lower: return QStringLiteral("转小写");
+        case ColumnActionKind::JsonExtract: return QStringLiteral("JSON / 嵌套提取");
+        case ColumnActionKind::DateTrunc: return QStringLiteral("日期截断");
+        case ColumnActionKind::NullIfBlank: return QStringLiteral("空白转 NULL");
+        case ColumnActionKind::FillFromColumn: return QStringLiteral("从其他列补空");
     }
     return QStringLiteral("列变换");
 }
