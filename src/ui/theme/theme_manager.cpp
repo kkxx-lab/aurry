@@ -5,9 +5,12 @@
 #include "ui/theme/embedded_resources.hpp"
 #include "ui/theme/o3_palette.hpp"
 
+#include <QAbstractItemView>
 #include <QAbstractSpinBox>
 #include <QApplication>
 #include <QComboBox>
+#include <QFrame>
+#include <QMenu>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
@@ -75,6 +78,41 @@ bool widgetHasPrimaryChrome(const QWidget* widget) {
            widget->property("accent").toBool();
 }
 
+void applyTranslucentPopupWindow(QWidget* widget) {
+    if (!widget) return;
+    const Qt::WindowFlags currentFlags = widget->windowFlags();
+    const Qt::WindowFlags desiredFlags =
+        (currentFlags & ~Qt::WindowType_Mask) | Qt::Popup | Qt::FramelessWindowHint |
+        Qt::NoDropShadowWindowHint;
+    if (!widget->isVisible() && currentFlags != desiredFlags) {
+        widget->setWindowFlags(desiredFlags);
+    }
+    widget->setAttribute(Qt::WA_TranslucentBackground, true);
+    widget->setAutoFillBackground(false);
+}
+
+void applyOpaquePopoverViewport(QAbstractItemView* view) {
+    if (!view) return;
+    QWidget* vp = view->viewport();
+    if (!vp) return;
+    const QColor popoverBg = ThemeManager::instance().palette().bg_popover;
+    QPalette pal = vp->palette();
+    pal.setColor(QPalette::Base, popoverBg);
+    pal.setColor(QPalette::Window, popoverBg);
+    vp->setPalette(pal);
+    vp->setAutoFillBackground(true);
+}
+
+bool isComboPopupView(const QAbstractItemView* view) {
+    for (const QWidget* cur = view ? view->parentWidget() : nullptr; cur != nullptr;
+         cur = cur->parentWidget()) {
+        if (cur->inherits("QComboBoxPrivateContainer") || qobject_cast<const QComboBox*>(cur)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 // ============================================================================
@@ -83,6 +121,36 @@ bool widgetHasPrimaryChrome(const QWidget* widget) {
 
 AurryCraftStyle::AurryCraftStyle(QStyle* baseStyle)
     : QProxyStyle(baseStyle ? baseStyle : QStyleFactory::create(QStringLiteral("Fusion"))) {}
+
+void AurryCraftStyle::polish(QWidget* widget) {
+    QProxyStyle::polish(widget);
+    if (!widget) return;
+
+    if (qobject_cast<QMenu*>(widget)) {
+        applyTranslucentPopupWindow(widget);
+        return;
+    }
+
+    if (widget->inherits("QComboBoxPrivateContainer")) {
+        applyTranslucentPopupWindow(widget);
+        if (auto* frame = qobject_cast<QFrame*>(widget)) {
+            frame->setFrameShape(QFrame::NoFrame);
+        }
+        if (auto* view = widget->findChild<QAbstractItemView*>()) {
+            applyOpaquePopoverViewport(view);
+        }
+        return;
+    }
+
+    if (auto* itemView = qobject_cast<QAbstractItemView*>(widget)) {
+        if (itemView->objectName() == QLatin1String("sqlCompletionPopup")) {
+            applyTranslucentPopupWindow(itemView);
+            applyOpaquePopoverViewport(itemView);
+        } else if (isComboPopupView(itemView)) {
+            applyOpaquePopoverViewport(itemView);
+        }
+    }
+}
 
 int AurryCraftStyle::pixelMetric(PixelMetric metric, const QStyleOption* option,
                                  const QWidget* widget) const {
@@ -110,6 +178,27 @@ void AurryCraftStyle::drawPrimitive(PrimitiveElement element, const QStyleOption
     if (!option || !painter) {
         QProxyStyle::drawPrimitive(element, option, painter, widget);
         return;
+    }
+
+    // QComboBoxPrivateContainer draws a square Fusion panel/frame behind the rounded
+    // QComboBox QListView. Paint a crisp 10px rounded opaque bg_popover fill on
+    // PE_PanelMenu (leaving outer corners 100% transparent) and suppress square frames
+    // so combo dropdowns never bleed through transparent drawer ancestors.
+    if (widget && widget->inherits("QComboBoxPrivateContainer")) {
+        if (element == PE_PanelMenu) {
+            const auto& pal = ThemeManager::instance().palette();
+            painter->save();
+            painter->setRenderHint(QPainter::Antialiasing, true);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(pal.bg_popover);
+            painter->drawRoundedRect(QRectF(option->rect).adjusted(0.5, 0.5, -0.5, -0.5),
+                                     10.0, 10.0);
+            painter->restore();
+            return;
+        }
+        if (element == PE_FrameMenu || element == PE_Frame) {
+            return;
+        }
     }
 
     const auto& tm = ThemeManager::instance();
@@ -1009,7 +1098,11 @@ QLineEdit:disabled, QPlainTextEdit:disabled, QTextEdit:disabled {
     color: %TEXT_FAINT%;
     border-color: %BORDER_HAIRLINE%;
 }
-QComboBox QAbstractItemView {
+QComboBoxPrivateContainer {
+    background: transparent;
+    border: none;
+}
+QComboBox QAbstractItemView, QComboBox QListView {
     background-color: %BG_POPOVER%;
     color: %TEXT_PRIMARY%;
     border: 1px solid %BORDER_STRONG%;

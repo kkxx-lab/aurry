@@ -2392,7 +2392,9 @@ public:
         // Place summaryStrip_ directly below treeWidget_ inside the scroll flow (eliminates 340px vertical void!)
         auto* scroll = makeStepScrollArea(body);
         auto* scrollHost = new QWidget(scroll);
-        scrollHost->setStyleSheet(QStringLiteral("background: transparent;"));
+        scrollHost->setObjectName(QStringLiteral("filterScrollHost"));
+        scrollHost->setStyleSheet(
+            QStringLiteral("QWidget#filterScrollHost { background: transparent; }"));
         auto* scrollHostLay = new QVBoxLayout(scrollHost);
         scrollHostLay->setContentsMargins(0, 0, 0, 0);
         scrollHostLay->setSpacing(10);
