@@ -1289,7 +1289,7 @@ Result<void> save_workspace_state_on_connection(duckdb::Connection& conn,
             const std::vector<std::pair<std::string, std::string>> kvs = {
                 {"schema_version", "1"},
                 {"workspace_name", state.workspace_name},
-                {"theme", state.theme.empty() ? "light" : state.theme},
+                {"theme", "light"},
                 {"thousand_sep", state.thousand_sep_enabled ? "1" : "0"},
                 {"active_sheet_id", state.active_sheet_id},
             };
@@ -1438,7 +1438,7 @@ Result<WorkspaceState> load_workspace_state_on_connection(duckdb::Connection& co
                         const std::string k = chunk->GetValue(0, i).ToString();
                         const std::string v = chunk->GetValue(1, i).ToString();
                         if (k == "workspace_name") state.workspace_name = v;
-                        else if (k == "theme") state.theme = v;
+                        else if (k == "theme") state.theme = "light";
                         else if (k == "thousand_sep") state.thousand_sep_enabled = (v != "0" && v != "false");
                         else if (k == "active_sheet_id") state.active_sheet_id = v;
                     }

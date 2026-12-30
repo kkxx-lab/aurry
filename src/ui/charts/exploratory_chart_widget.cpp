@@ -119,7 +119,7 @@ QColor lerpColorRgb(const QColor& a, const QColor& b, double t) {
 
 // D7 Continuous Cobalt-Iris Bar Color Modulation (eliminates sudden navy-to-dead-gray mean cliff!)
 QColor computeCobaltBarColor(int idx, int rank1Idx, int n, double val, double maxPositive,
-                             bool isHover, bool anyHovered, bool isDark,
+                             bool isHover, bool anyHovered,
                              const ThemePalette& p) {
     QColor col;
     if (val < 0.0) {
@@ -127,12 +127,11 @@ QColor computeCobaltBarColor(int idx, int rank1Idx, int n, double val, double ma
     } else if (isHover) {
         col = p.accent_hover;
     } else if (idx == rank1Idx && n > 1) {
-        col = isDark ? QColor("#8AB0FF") : QColor("#2452C5");
+        col = QColor("#2452C5");
     } else {
         const double t = (maxPositive > 1e-12) ? std::clamp(val / maxPositive, 0.0, 1.0) : 1.0;
         const double eased = std::pow(t, 0.72);
-        col = isDark ? lerpColorRgb(QColor("#2D4575"), QColor("#729EFD"), eased)
-                     : lerpColorRgb(QColor("#9CB6F2"), QColor("#2E60DA"), eased);
+        col = lerpColorRgb(QColor("#9CB6F2"), QColor("#2E60DA"), eased);
     }
     if (anyHovered && !isHover) {
         col.setAlphaF(0.24);
@@ -651,7 +650,6 @@ public:
                          const QString& exportSummary = {}) const {
         const auto& tm = ThemeManager::instance();
         const auto& p = tm.palette();
-        const bool isDark = (tm.mode() == ThemeMode::Dark);
 
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing, true);
@@ -718,7 +716,7 @@ public:
         const double contentTop = targetRect.top() + topOffset;
 
         if (type_ == ChartType::Bar && isHorizontalBarsActive()) {
-            paintHorizontalBarChart(painter, targetRect, contentTop, p, tm, isDark);
+            paintHorizontalBarChart(painter, targetRect, contentTop, p, tm);
         } else {
             double topMargin = 22.0;
             if (type_ == ChartType::Boxplot) {
@@ -748,13 +746,13 @@ public:
                 return;
             }
             if (type_ == ChartType::Bar) {
-                paintVerticalBarChart(painter, plot, p, tm, isDark);
+                paintVerticalBarChart(painter, plot, p, tm);
             } else if (type_ == ChartType::Line) {
-                paintLineChart(painter, plot, p, tm, isDark);
+                paintLineChart(painter, plot, p, tm);
             } else if (type_ == ChartType::Scatter) {
-                paintScatterChart(painter, plot, contentTop, p, tm, isDark);
+                paintScatterChart(painter, plot, contentTop, p, tm);
             } else if (type_ == ChartType::Boxplot) {
-                paintBoxplotChart(painter, plot, p, tm, isDark);
+                paintBoxplotChart(painter, plot, p, tm);
             }
         }
 
@@ -985,7 +983,7 @@ private:
     }
 
     void drawOpenGridAndYAxis(QPainter* painter, const QRectF& plot, const NiceScale& yScale,
-                              const ThemePalette& p, const ThemeManager& tm, bool isDark) const {
+                              const ThemePalette& p, const ThemeManager& tm) const {
         const double span = std::max(1e-12, yScale.maxVal - yScale.minVal);
         QList<QLineF> dashedLines;
         std::optional<double> zeroY;
@@ -1013,7 +1011,7 @@ private:
         }
         if (!dashedLines.isEmpty()) {
             QColor gridColor = p.border_hairline;
-            gridColor.setAlpha(isDark ? 105 : 145);
+            gridColor.setAlpha(145);
             painter->setPen(makeDashedPen(gridColor, 1.0, {2.0, 3.0}));
             painter->drawLines(dashedLines);
         }
@@ -1052,7 +1050,7 @@ private:
 
     // 1. Contemporary Open-Canvas Ranked Horizontal Bar Chart (Continuous Cobalt-Iris, ZERO gray rails!)
     void paintHorizontalBarChart(QPainter* painter, const QRectF& targetRect, double contentTop,
-                                 const ThemePalette& p, const ThemeManager& tm, bool isDark) const {
+                                 const ThemePalette& p, const ThemeManager& tm) const {
         const int n = static_cast<int>(bars_.size());
         if (n == 0) return;
 
@@ -1120,7 +1118,7 @@ private:
         }
         if (!dashedGrid.isEmpty()) {
             QColor gCol = p.border_hairline;
-            gCol.setAlpha(isDark ? 85 : 120);
+            gCol.setAlpha(120);
             painter->setPen(makeDashedPen(gCol, 1.0, {2.0, 3.0}));
             painter->drawLines(dashedGrid);
         }
@@ -1156,7 +1154,7 @@ private:
             const bool isRank1 = (i == rank1Idx);
             if (isHover) {
                 QColor rowWash = p.bg_hover;
-                rowWash.setAlphaF(isDark ? 0.45 : 0.65);
+                rowWash.setAlphaF(0.65);
                 painter->setPen(Qt::NoPen);
                 painter->setBrush(rowWash);
                 painter->drawRoundedRect(pt.hitRect.adjusted(0.0, 1.0, 0.0, -1.0), 6.0, 6.0);
@@ -1176,7 +1174,7 @@ private:
 
             // Continuous Cobalt-Iris bar on clean open canvas (ZERO gray background rail!)
             const QColor barCol = computeCobaltBarColor(i, rank1Idx, n, pt.value, maxPositive,
-                                                        isHover, anyHovered, isDark, p);
+                                                        isHover, anyHovered, p);
 
             const QRectF barRect(leftX, cy - barH * 0.5, barW, barH);
             const double rad =
@@ -1238,7 +1236,7 @@ private:
             const double mx = xOf(meanVal);
             if (mx >= plot.left() && mx <= plot.right()) {
                 QColor meanLine = p.border_strong;
-                meanLine.setAlpha(isDark ? 205 : 225);
+                meanLine.setAlpha(225);
                 painter->setPen(makeDashedPen(meanLine, 1.0, {4.0, 3.0}));
                 painter->drawLine(QPointF(mx, plot.top() - 2.0), QPointF(mx, plot.bottom()));
 
@@ -1263,7 +1261,7 @@ private:
 
     // 2. Vertical Ranked Bar Chart (Continuous Cobalt-Iris, ZERO gray rails!)
     void paintVerticalBarChart(QPainter* painter, const QRectF& plot, const ThemePalette& p,
-                               const ThemeManager& tm, bool isDark) const {
+                               const ThemeManager& tm) const {
         const int n = static_cast<int>(bars_.size());
         if (n == 0) return;
 
@@ -1292,7 +1290,7 @@ private:
         const double meanVal = sumAll / static_cast<double>(n);
 
         const NiceScale yScale = computeNiceScale(minV, maxV, 4, /*includeZero=*/true);
-        drawOpenGridAndYAxis(painter, plot, yScale, p, tm, isDark);
+        drawOpenGridAndYAxis(painter, plot, yScale, p, tm);
 
         const double span = std::max(1e-12, yScale.maxVal - yScale.minVal);
         const double zeroY = plot.bottom() - ((0.0 - yScale.minVal) / span) * plot.height();
@@ -1328,7 +1326,7 @@ private:
 
             // Continuous Cobalt-Iris pigment (ZERO gray background rail!)
             const QColor barCol = computeCobaltBarColor(i, rank1Idx, n, pt.value, maxPositive,
-                                                        isHover, anyHovered, isDark, p);
+                                                        isHover, anyHovered, p);
 
             const QRectF barRect(cx - barW * 0.5, topY, barW, h);
             const double rad =
@@ -1384,7 +1382,7 @@ private:
             const double my = plot.bottom() - ((meanVal - yScale.minVal) / span) * plot.height();
             if (my >= plot.top() && my <= plot.bottom()) {
                 QColor meanLine = p.border_strong;
-                meanLine.setAlpha(isDark ? 205 : 225);
+                meanLine.setAlpha(225);
                 painter->setPen(makeDashedPen(meanLine, 1.0, {4.0, 3.0}));
                 painter->drawLine(QPointF(plot.left(), my), QPointF(plot.right(), my));
 
@@ -1408,7 +1406,7 @@ private:
 
     // 3. Cached Monotone Area-Line (Fritsch-Carlson Spline cached by plot rect)
     void paintLineChart(QPainter* painter, const QRectF& plot, const ThemePalette& p,
-                        const ThemeManager& tm, bool isDark) const {
+                        const ThemeManager& tm) const {
         const int n = static_cast<int>(bars_.size());
         if (n == 0) return;
 
@@ -1432,7 +1430,7 @@ private:
         const double meanVal = sumAll / static_cast<double>(n);
 
         const NiceScale yScale = computeNiceScale(minV, maxV, 4, false);
-        drawOpenGridAndYAxis(painter, plot, yScale, p, tm, isDark);
+        drawOpenGridAndYAxis(painter, plot, yScale, p, tm);
 
         const double span = std::max(1e-12, yScale.maxVal - yScale.minVal);
         const double slotW = plot.width() / static_cast<double>(n);
@@ -1459,7 +1457,7 @@ private:
             const double my = plot.bottom() - ((meanVal - yScale.minVal) / span) * plot.height();
             if (my >= plot.top() && my <= plot.bottom()) {
                 QColor meanLine = p.border_strong;
-                meanLine.setAlpha(isDark ? 195 : 215);
+                meanLine.setAlpha(215);
                 painter->setPen(makeDashedPen(meanLine, 1.0, {4.0, 3.0}));
                 painter->drawLine(QPointF(plot.left(), my), QPointF(plot.right(), my));
 
@@ -1486,7 +1484,7 @@ private:
 
             QLinearGradient washGrad(plot.left(), plot.top(), plot.left(), plot.bottom());
             QColor topCol = p.accent;
-            topCol.setAlphaF(isDark ? 0.14 : 0.10);
+            topCol.setAlphaF(0.10);
             QColor botCol = p.accent;
             botCol.setAlphaF(0.0);
             washGrad.setColorAt(0.0, topCol);
@@ -1563,12 +1561,12 @@ private:
 
     // 4. Ringed Scatter + Cached OLS Trendline + R²
     void paintScatterChart(QPainter* painter, const QRectF& plot, double contentTop,
-                           const ThemePalette& p, const ThemeManager& tm, bool isDark) const {
+                           const ThemePalette& p, const ThemeManager& tm) const {
         const NiceScale xScale =
             computeNiceScale(scatter_stats_.minX, scatter_stats_.maxX, 5, false);
         const NiceScale yScale =
             computeNiceScale(scatter_stats_.minY, scatter_stats_.maxY, 4, false);
-        drawOpenGridAndYAxis(painter, plot, yScale, p, tm, isDark);
+        drawOpenGridAndYAxis(painter, plot, yScale, p, tm);
 
         const double xSpan = std::max(1e-12, xScale.maxVal - xScale.minVal);
         const double ySpan = std::max(1e-12, yScale.maxVal - yScale.minVal);
@@ -1595,7 +1593,7 @@ private:
         }
         if (!vGridLines.isEmpty()) {
             QColor gx = p.border_hairline;
-            gx.setAlpha(isDark ? 90 : 130);
+            gx.setAlpha(130);
             painter->setPen(makeDashedPen(gx, 1.0, {2.0, 3.0}));
             painter->drawLines(vGridLines);
         }
@@ -1643,7 +1641,7 @@ private:
                 yOf(scatter_stats_.slope * scatter_stats_.maxX + scatter_stats_.intercept));
             if (const auto clipped = clipSegmentToRect(pStart, pEnd, plot)) {
                 QColor trendCol = p.text_secondary;
-                trendCol.setAlpha(isDark ? 195 : 175);
+                trendCol.setAlpha(175);
                 painter->setPen(makeDashedPen(trendCol, 1.25, {5.0, 4.0}));
                 painter->drawLine(clipped->first, clipped->second);
 
@@ -1703,7 +1701,7 @@ private:
 
     // 5. Tufte Boxplot (20% Cobalt-Iris IQR + 2.2px Median + Coral-Crimson Diamond + Hollow Outliers)
     void paintBoxplotChart(QPainter* painter, const QRectF& plot, const ThemePalette& p,
-                           const ThemeManager& tm, bool isDark) const {
+                           const ThemeManager& tm) const {
         double minV = std::numeric_limits<double>::infinity();
         double maxV = -std::numeric_limits<double>::infinity();
         for (const auto& b : boxes_) {
@@ -1715,7 +1713,7 @@ private:
             }
         }
         const NiceScale yScale = computeNiceScale(minV, maxV, 4, false);
-        drawOpenGridAndYAxis(painter, plot, yScale, p, tm, isDark);
+        drawOpenGridAndYAxis(painter, plot, yScale, p, tm);
 
         const double span = std::max(1e-12, yScale.maxVal - yScale.minVal);
         auto yOf = [&](double v) {
@@ -2700,8 +2698,6 @@ ExploratoryChartWidget::ExploratoryChartWidget(IQueryEngine* engine, QWidget* pa
     rootLayout->addWidget(d_->canvas, 1);
 
     d_->applyTheme();
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this]() { d_->applyTheme(); });
 }
 
 ExploratoryChartWidget::~ExploratoryChartWidget() = default;

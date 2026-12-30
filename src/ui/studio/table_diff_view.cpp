@@ -93,7 +93,6 @@ protected:
     void paintEvent(QPaintEvent* /*event*/) override {
         const auto& tm = ThemeManager::instance();
         const auto& p = tm.palette();
-        const bool isDark = (tm.mode() == ThemeMode::Dark);
         const int w = width();
         const int h = height();
         if (w <= 0 || h <= 0) return;
@@ -157,7 +156,7 @@ protected:
             if (isActive) {
                 // D3 #12 / D7: 抬升 bg_surface 胶囊卡片（1px border_control + 微弱物理落影，ZERO 底部彩条！）
                 QColor sh = p.shadow_color;
-                sh.setAlpha(isDark ? 42 : 12);
+                sh.setAlpha(12);
                 painter.setPen(Qt::NoPen);
                 painter.setBrush(sh);
                 painter.drawRoundedRect(cardRect.translated(0.0, 1.0), 7.0, 7.0);
@@ -165,14 +164,6 @@ protected:
                 painter.setBrush(p.bg_surface);
                 painter.setPen(QPen(p.border_control, 1.0));
                 painter.drawRoundedRect(snapStrokeRect(cardRect, dpr, 1.0), 7.0, 7.0);
-
-                if (isDark && p.specular_top.alpha() > 0) {
-                    painter.setRenderHint(QPainter::Antialiasing, false);
-                    drawSnappedHorizontalRule(painter, cardRect.left() + 7.0,
-                                              cardRect.right() - 7.0, cardRect.top() + 1.0,
-                                              p.specular_top);
-                    painter.setRenderHint(QPainter::Antialiasing, true);
-                }
             } else if (isHover) {
                 painter.setPen(Qt::NoPen);
                 painter.setBrush(p.bg_hover);
@@ -553,8 +544,6 @@ TableDiffView::TableDiffView(IQueryEngine* engine,
             emit queryRunningChanged(false, detail);
         }
     });
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this](ThemeMode) { applyTheme(); });
 
     updateOptionsIndicator();
     updateKpiCards();
@@ -967,8 +956,6 @@ void TableDiffView::showColumnPickerPopover(bool isKeyPicker) {
                      p.text_secondary.name(), p.accent.name(), p.text_faint.name()));
     };
     applyPickerTheme();
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, pop,
-            [applyPickerTheme](ThemeMode) { applyPickerTheme(); });
 
     QPointer<TableDiffView> self(this);
     auto batchUpdating = std::make_shared<bool>(false);

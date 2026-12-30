@@ -236,8 +236,6 @@ ExportDialog::ExportDialog(IIngestService* ingest,
     connect(formatCombo_, &QComboBox::currentIndexChanged, this,
             [this](int) { updateFormatDependentUi(); });
     connect(browseBtn_, &QPushButton::clicked, this, &ExportDialog::browseOutputPath);
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this](ThemeMode) { applyTheme(); });
 
     updateFormatDependentUi();
     applyTheme();

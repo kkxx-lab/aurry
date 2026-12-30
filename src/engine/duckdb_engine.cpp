@@ -489,7 +489,7 @@ private:
 DuckDbEngine::DuckDbEngine(EngineConfig config) : config_(std::move(config)) {
     // 宿主机内存感知自适应默认内存上限：clamp(host_ram * 65%, 2GB, 16GB)
     const int64_t host_ram = detect_host_ram_bytes();
-    const int64_t auto_bytes = std::clamp((host_ram * 65) / 100, 2LL * kGiB, 16LL * kGiB);
+    const int64_t auto_bytes = std::clamp<int64_t>((host_ram * 65) / 100, 2LL * kGiB, 16LL * kGiB);
     if (config_.memory_limit.empty() || is_auto_keyword(config_.memory_limit)) {
         effective_memory_limit_bytes_ = auto_bytes;
         const int64_t mb = std::max<int64_t>(512, auto_bytes / kMiB);

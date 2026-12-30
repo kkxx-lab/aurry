@@ -90,7 +90,7 @@ int alignmentForColumn(const ColumnSchema& schema) noexcept {
 }
 
 void drawNullPill(QPainter* painter, const QRect& contentRect, int align,
-                  const QFont& nullFont, int pillW, const ThemePalette& p, bool isDark) {
+                  const QFont& nullFont, int pillW, const ThemePalette& p) {
     painter->setFont(nullFont);
     constexpr int pillH = 18;
     int pillX = contentRect.left();
@@ -106,7 +106,7 @@ void drawNullPill(QPainter* painter, const QRect& contentRect, int align,
     painter->setRenderHint(QPainter::Antialiasing, true);
     painter->setPen(Qt::NoPen);
     QColor pillBg = p.text_primary;
-    pillBg.setAlphaF(isDark ? 0.07 : 0.05);
+    pillBg.setAlphaF(0.05);
     painter->setBrush(pillBg);
     painter->drawRoundedRect(pillRect, 4.0, 4.0);
 
@@ -1508,8 +1508,6 @@ GridCellDelegate::GridCellDelegate(QObject* parent)
       mono12BoldFm_(mono12BoldFont_),
       nullFm_(nullFont_) {
     refreshFontCache();
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this](ThemeMode) { refreshFontCache(); });
 }
 
 void GridCellDelegate::refreshFontCache() {
@@ -1547,7 +1545,6 @@ void GridCellDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
                              const QModelIndex& index) const {
     const auto& tm = ThemeManager::instance();
     const auto& p = tm.palette();
-    const bool isDark = (tm.mode() == ThemeMode::Dark);
     const qreal dpr = painterDpr(*painter);
 
     // Zero-allocation fast path when bound directly to VirtualTableModel
@@ -1617,15 +1614,15 @@ void GridCellDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     if (diff_highlight_mode_ && snap.diffKind != DiffRowKind::None) {
         if (snap.diffKind == DiffRowKind::Added) {
             QColor wash = p.semantic_added_bg;
-            wash.setAlpha(isDark ? 165 : 175);
+            wash.setAlpha(175);
             painter->fillRect(rect, wash);
         } else if (snap.diffKind == DiffRowKind::Removed) {
             QColor wash = p.semantic_removed_bg;
-            wash.setAlpha(isDark ? 160 : 165);
+            wash.setAlpha(165);
             painter->fillRect(rect, wash);
         } else if (snap.diffKind == DiffRowKind::Changed && snap.isChangedCell) {
             QColor wash = p.semantic_changed_bg;
-            wash.setAlpha(isDark ? 185 : 210);
+            wash.setAlpha(210);
             painter->fillRect(rect, wash);
         }
     }
@@ -1633,7 +1630,7 @@ void GridCellDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     // 0ms Cross-Brushing highlight from ExploratoryChartWidget (soft tonal wash, ZERO col-0 colored stripe!)
     if (snap.isHoverHighlighted) {
         QColor brushWash = p.accent;
-        brushWash.setAlphaF(isDark ? 0.14 : 0.08);
+        brushWash.setAlphaF(0.08);
         painter->fillRect(rect, brushWash);
     }
 
@@ -1647,10 +1644,8 @@ void GridCellDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     // Search match highlight
     if (snap.isSearchMatch) {
         const QColor matchColor = snap.isCurrentSearchMatch
-                                      ? (isDark ? QColor(230, 162, 60, 145)
-                                                : QColor(230, 162, 60, 150))
-                                      : (isDark ? QColor(230, 162, 60, 68)
-                                                : QColor(245, 200, 100, 115));
+                                      ? QColor(230, 162, 60, 150)
+                                      : QColor(245, 200, 100, 115);
         painter->fillRect(rect, matchColor);
     }
 
@@ -1818,7 +1813,7 @@ void GridCellDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
 
         if (snap.diffKind == DiffRowKind::Unchanged) {
             if (snap.isNull) {
-                drawNullPill(painter, contentRect, drawAlign, nullFont_, nullPillWidth_, p, isDark);
+                drawNullPill(painter, contentRect, drawAlign, nullFont_, nullPillWidth_, p);
             } else if (snap.displayText) {
                 painter->setFont(baseFont);
                 QColor mutedInk = p.text_primary;
@@ -1834,7 +1829,7 @@ void GridCellDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
 
         if (snap.diffKind == DiffRowKind::Added) {
             if (snap.mergedNewIsNull) {
-                drawNullPill(painter, contentRect, drawAlign, nullFont_, nullPillWidth_, p, isDark);
+                drawNullPill(painter, contentRect, drawAlign, nullFont_, nullPillWidth_, p);
             } else {
                 const QFont& addFont = useMono ? monoSemiFont_ : uiSemiFont_;
                 const QFontMetrics& addFm = useMono ? monoSemiFm_ : uiSemiFm_;
@@ -1850,7 +1845,7 @@ void GridCellDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
 
         if (snap.diffKind == DiffRowKind::Removed) {
             if (snap.isNull) {
-                drawNullPill(painter, contentRect, drawAlign, nullFont_, nullPillWidth_, p, isDark);
+                drawNullPill(painter, contentRect, drawAlign, nullFont_, nullPillWidth_, p);
             } else if (snap.displayText) {
                 QFont delFont = baseFont;
                 delFont.setStrikeOut(true);
@@ -1869,7 +1864,7 @@ void GridCellDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
         if (snap.diffKind == DiffRowKind::Changed) {
             if (!snap.isChangedCell) {
                 if (snap.isNull) {
-                    drawNullPill(painter, contentRect, drawAlign, nullFont_, nullPillWidth_, p, isDark);
+                    drawNullPill(painter, contentRect, drawAlign, nullFont_, nullPillWidth_, p);
                 } else if (snap.displayText) {
                     painter->setFont(baseFont);
                     QColor calmInk = p.text_primary;
@@ -1951,7 +1946,7 @@ void GridCellDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
 
     // NULL pill (borderless quiet 11px JetBrains Mono, clearly distinct from empty string "")
     if (snap.isNull) {
-        drawNullPill(painter, contentRect, drawAlign, nullFont_, nullPillWidth_, p, isDark);
+        drawNullPill(painter, contentRect, drawAlign, nullFont_, nullPillWidth_, p);
         painter->restore();
         return;
     }

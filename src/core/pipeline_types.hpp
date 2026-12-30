@@ -558,7 +558,7 @@ struct BookmarkDef {
 
 struct WorkspaceState {
     std::string workspace_name = "临时工作区";
-    std::string theme = "light"; // "light" | "dark"
+    std::string theme = "light"; // always "light"
     bool thousand_sep_enabled = true;
     std::string active_sheet_id;
     std::vector<SourceDef> sources;

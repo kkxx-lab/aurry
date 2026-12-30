@@ -277,7 +277,6 @@ public:
                const QModelIndex& index) const override {
         const auto& tm = ThemeManager::instance();
         const auto& p = tm.palette();
-        const bool isDark = (tm.mode() == ThemeMode::Dark);
         const bool isSelected = (option.state & QStyle::State_Selected) != 0;
         const bool isHover = (option.state & QStyle::State_MouseOver) != 0;
 
@@ -289,12 +288,12 @@ public:
         const QRectF pillRect = QRectF(option.rect).adjusted(4.0, 1.5, -4.0, -1.5);
         if (isSelected) {
             // D13: 中性抬升胶囊选中态（严禁 2px 左侧蓝竖条！）
-            painter->setBrush(isDark ? p.bg_elevated : p.bg_hover);
+            painter->setBrush(p.bg_hover);
             painter->setPen(QPen(p.border_hairline, 1.0));
             painter->drawRoundedRect(snapStrokeRect(pillRect, painterDpr(*painter), 1.0), 6.0, 6.0);
         } else if (isHover) {
             QColor hoverWash = p.bg_hover;
-            hoverWash.setAlpha(isDark ? 165 : 170);
+            hoverWash.setAlpha(170);
             painter->setPen(Qt::NoPen);
             painter->setBrush(hoverWash);
             painter->drawRoundedRect(pillRect, 6.0, 6.0);
@@ -1163,13 +1162,6 @@ private:
 DuckDbSqlHighlighter::DuckDbSqlHighlighter(QTextDocument* parent) : QSyntaxHighlighter(parent) {
     initDefaultVocabulary();
     refreshColors();
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this](ThemeMode) {
-        refreshColors();
-        if (auto* doc = document()) {
-            const QSignalBlocker blk(doc);
-            rehighlight();
-        }
-    });
 }
 
 void DuckDbSqlHighlighter::initDefaultVocabulary() {
@@ -1435,8 +1427,6 @@ SqlCodeEditor::SqlCodeEditor(QWidget* parent) : QPlainTextEdit(parent) {
     connect(this, &QPlainTextEdit::updateRequest, this, &SqlCodeEditor::updateLineNumberArea);
     connect(this, &QPlainTextEdit::cursorPositionChanged, this,
             &SqlCodeEditor::highlightCurrentLine);
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this](ThemeMode) { applyTheme(); });
 
     gutter->applyLineHeightToRange(0, 0);
     updateLineNumberAreaWidth(0);
@@ -1739,12 +1729,11 @@ void SqlCodeEditor::highlightCurrentLine() {
     QList<QTextEdit::ExtraSelection> extra;
     const auto& tm = ThemeManager::instance();
     const auto& p = tm.palette();
-    const bool isDark = (tm.mode() == ThemeMode::Dark);
 
     if (!isReadOnly()) {
         QTextEdit::ExtraSelection sel;
         QColor lineWash = p.bg_subtle;
-        lineWash.setAlpha(isDark ? 145 : 180);
+        lineWash.setAlpha(180);
         sel.format.setBackground(lineWash);
         sel.format.setProperty(QTextFormat::FullWidthSelection, true);
         sel.cursor = textCursor();
@@ -1758,7 +1747,7 @@ void SqlCodeEditor::highlightCurrentLine() {
             // 柔和错误行底晕
             QTextEdit::ExtraSelection lineSel;
             QColor softErrBg = p.semantic_removed_bg;
-            softErrBg.setAlpha(isDark ? 110 : 145);
+            softErrBg.setAlpha(145);
             lineSel.format.setBackground(softErrBg);
             lineSel.format.setProperty(QTextFormat::FullWidthSelection, true);
             lineSel.cursor = QTextCursor(blk);
@@ -2450,8 +2439,6 @@ SqlWorkbench::SqlWorkbench(IQueryEngine* engine,
 
     connect(resultGrid_, &DataGridView::selectionStatsChanged, this,
             &SqlWorkbench::selectionStatsChanged);
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this](ThemeMode) { applyTheme(); });
 
     addNewTab(QStringLiteral("查询 1"), {});
     fetchVocabularyAsync();
@@ -3436,7 +3423,6 @@ void SqlWorkbench::renameTab(int index) {
 void SqlWorkbench::applyTheme() {
     const auto& tm = ThemeManager::instance();
     const auto& p = tm.palette();
-    const bool isDark = (tm.mode() == ThemeMode::Dark);
 
     if (studioHeader_) {
         studioHeader_->setStyleSheet(
@@ -3445,8 +3431,8 @@ void SqlWorkbench::applyTheme() {
         studioHeader_->update();
     }
 
-    // Direction 2A 玄墨(Light) / 陶瓷白(Dark) 单色分裂主运行胶囊（ZERO 蓝色块、ZERO 霓虹投影）
-    const QColor splitSep = isDark ? QColor(14, 16, 20, 48) : QColor(255, 255, 255, 48);
+    // Direction 2A 玄墨单色分裂主运行胶囊（ZERO 蓝色块、ZERO 霓虹投影）
+    const QColor splitSep = QColor(255, 255, 255, 48);
     runCurBtn_->setStyleSheet(
         QStringLiteral("QPushButton#sqlRunMainBtn {"
                        "  background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 %1, stop:1 %2);"

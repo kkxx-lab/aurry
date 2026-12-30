@@ -180,10 +180,6 @@ LongTextDrawer::LongTextDrawer(QWidget* parent) : QWidget(parent) {
     rootLayout->addWidget(editor_, 1);
 
     applyThemeStyles();
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() {
-        applyThemeStyles();
-        updateSearchHighlights();
-    });
 }
 
 void LongTextDrawer::setShowLeftBorder(bool show) {
@@ -361,11 +357,10 @@ void LongTextDrawer::navigateMatch(int delta) {
 
     const auto& tm = ThemeManager::instance();
     const auto& pal = tm.palette();
-    const bool isDark = (tm.mode() == ThemeMode::Dark);
     QColor normalBg = pal.semantic_changed;
-    normalBg.setAlpha(isDark ? 72 : 52);
+    normalBg.setAlpha(52);
     QColor activeBg = pal.semantic_changed;
-    activeBg.setAlpha(isDark ? 148 : 112);
+    activeBg.setAlpha(112);
 
     const int needleLen = static_cast<int>(search_edit_->text().size());
     QList<QTextEdit::ExtraSelection> extras;

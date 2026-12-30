@@ -78,7 +78,6 @@ void paintFloatingSheet(QPainter& p, const QRectF& cardRect, qreal radius,
 
     const auto& tm = ThemeManager::instance();
     const auto& pal = tm.palette();
-    const bool isDark = (tm.mode() == ThemeMode::Dark);
 
     p.save();
     p.setRenderHint(QPainter::Antialiasing, true);
@@ -87,12 +86,11 @@ void paintFloatingSheet(QPainter& p, const QRectF& cardRect, qreal radius,
     constexpr std::array<qreal, 5> kExpand = {13.0, 9.0, 5.0, 2.0, 1.0};
     constexpr std::array<qreal, 5> kOffsetY = {9.0, 6.0, 3.0, 1.0, 0.0};
     constexpr std::array<int, 5> kLightAlphas = {3, 5, 8, 12, 16};
-    constexpr std::array<int, 5> kDarkAlphas = {10, 18, 28, 42, 62};
 
     p.setPen(Qt::NoPen);
     for (size_t i = 0; i < 5; ++i) {
         QColor sh = pal.shadow_color;
-        sh.setAlpha(isDark ? kDarkAlphas[i] : kLightAlphas[i]);
+        sh.setAlpha(kLightAlphas[i]);
         p.setBrush(sh);
         const qreal ex = kExpand[i];
         const QRectF r = cardRect.adjusted(-ex, -ex + kOffsetY[i], ex, ex + kOffsetY[i]);
@@ -115,7 +113,7 @@ void paintFloatingSheet(QPainter& p, const QRectF& cardRect, qreal radius,
         // Whisper-subtle top chamfer catch (dark mode rgba(255,255,255,0.07))
         if (cardRect.width() > 4.0) {
             const qreal insetX = std::min(radius, cardRect.width() * 0.35);
-            const QColor chamfer = isDark ? QColor(255, 255, 255, 18) : pal.specular_top;
+            const QColor chamfer = pal.specular_top;
             if (chamfer.alpha() > 0) {
                 const qreal cy = snapHairlineCoord(cardRect.top() + 1.0, dpr);
                 p.setPen(QPen(chamfer, 1.0, Qt::SolidLine, Qt::RoundCap));
@@ -257,7 +255,6 @@ protected:
     void paintEvent(QPaintEvent* event) override {
         const auto& tm = ThemeManager::instance();
         const auto& pal = tm.palette();
-        const bool isDark = (tm.mode() == ThemeMode::Dark);
         const QRectF fullRect(rect());
         if (fullRect.width() <= 2.0 || fullRect.height() <= 2.0) return;
 
@@ -277,12 +274,7 @@ protected:
             const qreal rightX = rimRect.right() - r;
             p.setPen(QPen(pal.border_hairline, 1.0));
             p.drawLine(QPointF(leftX, rimRect.top()), QPointF(rightX, rimRect.top()));
-            if (isDark && rimRect.width() > r * 2.0 + 4.0) {
-                p.setPen(QPen(QColor(255, 255, 255, 16), 0.9, Qt::SolidLine, Qt::RoundCap));
-                p.drawLine(QPointF(leftX, rimRect.top() + 1.0),
-                           QPointF(rightX, rimRect.top() + 1.0));
-            }
-            paintTopProgressBeam(p, rimRect, r, pal, isDark);
+            paintTopProgressBeam(p, rimRect, r, pal);
             return;
         }
 
@@ -303,15 +295,8 @@ protected:
             p.drawRect(rimRect);
         }
 
-        // 3. Dark mode whisper top chamfer bevel
-        if (isDark && rimRect.width() > r * 2.0 + 4.0) {
-            p.setPen(QPen(QColor(255, 255, 255, 16), 0.9, Qt::SolidLine, Qt::RoundCap));
-            p.drawLine(QPointF(rimRect.left() + r, rimRect.top() + 1.0),
-                       QPointF(rimRect.right() - r, rimRect.top() + 1.0));
-        }
-
-        // 4. D12: 1.5px low-saturation Cobalt-Iris deterministic progress or indeterminate shimmer
-        paintTopProgressBeam(p, rimRect, r, pal, isDark);
+        // 3. D12: 1.5px low-saturation Cobalt-Iris deterministic progress or indeterminate shimmer
+        paintTopProgressBeam(p, rimRect, r, pal);
     }
 
 private:
@@ -359,7 +344,7 @@ private:
     }
 
     void paintTopProgressBeam(QPainter& p, const QRectF& rimRect, qreal r,
-                              const ThemePalette& pal, bool isDark) const {
+                              const ThemePalette& pal) const {
         if (!shimmerActive_ || rimRect.width() <= r * 2.0 + 16.0) return;
 
         const qreal leftX = rimRect.left() + r;
@@ -379,9 +364,9 @@ private:
                 const qreal featherW = std::min<qreal>(36.0, std::max<qreal>(10.0, (endX - leftX) * 0.25));
                 QLinearGradient beam(leftX, seamY, endX, seamY);
                 QColor bodyCol = pal.accent;
-                bodyCol.setAlpha(isDark ? 150 : 128);
+                bodyCol.setAlpha(128);
                 QColor headCol = pal.accent;
-                headCol.setAlpha(isDark ? 185 : 165); // ~65% transparent feathered tip
+                headCol.setAlpha(165); // ~65% transparent feathered tip
                 QColor tipFade = pal.accent;
                 tipFade.setAlpha(0);
 
@@ -404,7 +389,7 @@ private:
             QColor transparentAcc = pal.accent;
             transparentAcc.setAlpha(0);
             QColor peakAcc = pal.accent;
-            peakAcc.setAlpha(isDark ? 175 : 155);
+            peakAcc.setAlpha(155);
             beam.setColorAt(0.0, transparentAcc);
             beam.setColorAt(0.5, peakAcc);
             beam.setColorAt(1.0, transparentAcc);
@@ -456,11 +441,6 @@ AurryWorkspaceCard::AurryWorkspaceCard(QWidget* parent) : QWidget(parent) {
     frameOverlay_->setGeometry(rect());
     frameOverlay_->show();
     frameOverlay_->raise();
-
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() {
-        update();
-        if (frameOverlay_) frameOverlay_->update();
-    });
 }
 
 void AurryWorkspaceCard::setCornerRadius(qreal radius) {
@@ -900,14 +880,6 @@ AurryHairlineSplitter::AurryHairlineSplitter(Qt::Orientation orientation,
     setHandleWidth(seamStyle_ == SeamStyle::ChromeGutter ? 6 : 1);
 
     connect(this, &QSplitter::splitterMoved, this, [this](int, int) { syncGrabOverlays(); });
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this](ThemeMode) {
-        for (int i = 0; i < count(); ++i) {
-            if (auto* h = dynamic_cast<AurryHairlineSplitterHandle*>(handle(i))) {
-                h->refreshTheme();
-            }
-        }
-        update();
-    });
 }
 
 AurryHairlineSplitter::~AurryHairlineSplitter() {
@@ -1050,8 +1022,6 @@ AurrySheetHeader::AurrySheetHeader(IconId icon, const QString& title, const QStr
     layout_->addWidget(closeBtn_, 0, Qt::AlignVCenter);
 
     applyTheme();
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this]() { applyTheme(); });
 }
 
 void AurrySheetHeader::setTitle(const QString& title) {
@@ -1236,8 +1206,6 @@ AurrySheetFooter::AurrySheetFooter(const QString& primaryLabel, const QString& c
     layout_->addWidget(primaryBtn_, 0, Qt::AlignVCenter);
 
     applyTheme();
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this]() { applyTheme(); });
 }
 
 void AurrySheetFooter::setStatusText(const QString& text) {
@@ -1312,8 +1280,6 @@ AurrySegmentedControl::AurrySegmentedControl(QWidget* parent) : QWidget(parent) 
     anim_ = new QPropertyAnimation(this, "thumbPos", this);
     anim_->setDuration(160);
     anim_->setEasingCurve(QEasingCurve::OutCubic);
-
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() { update(); });
 }
 
 void AurrySegmentedControl::setSegments(const std::vector<Segment>& segments) {
@@ -1411,7 +1377,6 @@ int AurrySegmentedControl::hitSegment(const QPointF& pos) const {
 void AurrySegmentedControl::paintEvent(QPaintEvent*) {
     const auto& tm = ThemeManager::instance();
     const auto& pal = tm.palette();
-    const bool isDark = (tm.mode() == ThemeMode::Dark);
 
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
@@ -1426,7 +1391,7 @@ void AurrySegmentedControl::paintEvent(QPaintEvent*) {
     p.drawRoundedRect(trackRect, trackRadius, trackRadius);
 
     QColor innerRecess = pal.shadow_color;
-    innerRecess.setAlpha(isDark ? 48 : 13);
+    innerRecess.setAlpha(13);
     p.setPen(QPen(innerRecess, 1.0, Qt::SolidLine, Qt::RoundCap));
     p.drawLine(QPointF(trackRect.left() + trackRadius, trackRect.top() + 1.0),
                QPointF(trackRect.right() - trackRadius, trackRect.top() + 1.0));
@@ -1447,7 +1412,7 @@ void AurrySegmentedControl::paintEvent(QPaintEvent*) {
         if (minDist < 0.72) continue;
         const qreal alphaFactor = std::clamp((minDist - 0.72) / 0.28, 0.0, 1.0);
         QColor divCol = pal.border_control;
-        divCol.setAlpha(static_cast<int>((isDark ? 125 : 150) * alphaFactor));
+        divCol.setAlpha(static_cast<int>(150 * alphaFactor));
         const qreal dx = kPad + (i + 1) * segW;
         const qreal dh = innerH * 0.44;
         p.setPen(QPen(divCol, 1.0));
@@ -1457,7 +1422,7 @@ void AurrySegmentedControl::paintEvent(QPaintEvent*) {
     // 3. Honest tonal hover wash on inactive segment
     if (hoveredIndex_ >= 0 && hoveredIndex_ < n && hoveredIndex_ != currentIndex_) {
         const QRectF hr = segmentRect(hoveredIndex_).adjusted(1.0, 1.0, -1.0, -1.0);
-        QColor hCol = isDark ? QColor(255, 255, 255, 9) : QColor(24, 23, 21, 9);
+        QColor hCol = QColor(24, 23, 21, 9);
         p.setPen(Qt::NoPen);
         p.setBrush(hCol);
         p.drawRoundedRect(hr, compact_ ? 5.0 : 6.0, compact_ ? 5.0 : 6.0);
@@ -1469,12 +1434,12 @@ void AurrySegmentedControl::paintEvent(QPaintEvent*) {
 
     p.setPen(Qt::NoPen);
     QColor sh = pal.shadow_color;
-    sh.setAlpha(isDark ? 44 : 15);
+    sh.setAlpha(15);
     p.setBrush(sh);
     p.drawRoundedRect(thumbRect.translated(0.0, 1.0), thumbRadius, thumbRadius);
 
     p.setBrush(pal.bg_elevated);
-    p.setPen(QPen(isDark ? pal.border_control : pal.border_hairline, 0.85));
+    p.setPen(QPen(pal.border_hairline, 0.85));
     p.drawRoundedRect(thumbRect, thumbRadius, thumbRadius);
 
     if (pal.specular_top.alpha() > 0) {
@@ -1585,8 +1550,6 @@ AurryTabBar::AurryTabBar(Variant variant, QWidget* parent)
     wAnim_ = new QPropertyAnimation(this, "indicatorW", this);
     wAnim_->setDuration(160);
     wAnim_->setEasingCurve(QEasingCurve::OutCubic);
-
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() { update(); });
 }
 
 void AurryTabBar::setTabs(const std::vector<TabItem>& tabs) {
@@ -1785,7 +1748,6 @@ void AurryTabBar::paintEvent(QPaintEvent*) {
 
     const auto& tm = ThemeManager::instance();
     const auto& pal = tm.palette();
-    const bool isDark = (tm.mode() == ThemeMode::Dark);
 
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
@@ -1808,12 +1770,12 @@ void AurryTabBar::paintEvent(QPaintEvent*) {
 
         p.setPen(Qt::NoPen);
         QColor sh = pal.shadow_color;
-        sh.setAlpha(isDark ? 36 : 11);
+        sh.setAlpha(11);
         p.setBrush(sh);
         p.drawRoundedRect(pillRect.translated(0.0, 1.0), 6.0, 6.0);
 
         p.setBrush(pal.bg_elevated);
-        p.setPen(QPen(isDark ? pal.border_control : pal.border_hairline, 1.0));
+        p.setPen(QPen(pal.border_hairline, 1.0));
         p.drawRoundedRect(pillRect.adjusted(0.5, 0.5, -0.5, -0.5), 6.0, 6.0);
     }
 
@@ -1857,12 +1819,6 @@ void AurryTabBar::paintEvent(QPaintEvent*) {
                 p.setPen(QPen(pal.border_hairline, 1.0));
                 p.setBrush(Qt::NoBrush);
                 p.drawPath(borderPath);
-
-                if (isDark && pal.specular_top.alpha() > 0) {
-                    p.setPen(QPen(pal.specular_top, 1.0));
-                    p.drawLine(QPointF(tr.left() + r, tr.top() + 1.5),
-                               QPointF(tr.right() - r, tr.top() + 1.5));
-                }
             } else if (isHover) {
                 QRectF hr = tl.rect.adjusted(2.0, 2.0, -2.0, -3.0);
                 p.setPen(Qt::NoPen);
@@ -2039,8 +1995,6 @@ AurryToggleSwitch::AurryToggleSwitch(const QString& label, QWidget* parent)
     anim_ = new QPropertyAnimation(this, "thumbProgress", this);
     anim_->setDuration(150);
     anim_->setEasingCurve(QEasingCurve::OutCubic);
-
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() { update(); });
 }
 
 void AurryToggleSwitch::setText(const QString& label) {
@@ -2102,7 +2056,6 @@ QSize AurryToggleSwitch::minimumSizeHint() const {
 void AurryToggleSwitch::paintEvent(QPaintEvent*) {
     const auto& tm = ThemeManager::instance();
     const auto& pal = tm.palette();
-    const bool isDark = (tm.mode() == ThemeMode::Dark);
 
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
@@ -2138,7 +2091,7 @@ void AurryToggleSwitch::paintEvent(QPaintEvent*) {
 
     p.setPen(Qt::NoPen);
     QColor sh = pal.shadow_color;
-    sh.setAlpha(isDark ? 64 : 28);
+    sh.setAlpha(28);
     p.setBrush(sh);
     p.drawEllipse(QPointF(cx, cy + 0.75), d * 0.5, d * 0.5);
 
@@ -2186,8 +2139,6 @@ AurryRadioCard::AurryRadioCard(const QString& title, const QString& subtitle,
     setFocusPolicy(Qt::TabFocus);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     setMinimumHeight(70);
-
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this]() { update(); });
 }
 
 void AurryRadioCard::setChecked(bool checked) {
@@ -2215,7 +2166,6 @@ QSize AurryRadioCard::minimumSizeHint() const {
 void AurryRadioCard::paintEvent(QPaintEvent*) {
     const auto& tm = ThemeManager::instance();
     const auto& pal = tm.palette();
-    const bool isDark = (tm.mode() == ThemeMode::Dark);
 
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
@@ -2247,7 +2197,7 @@ void AurryRadioCard::paintEvent(QPaintEvent*) {
         p.setPen(Qt::NoPen);
         p.setBrush(pal.accent);
         p.drawEllipse(radioCenter, 7.2, 7.2);
-        p.setBrush(isDark ? QColor("#0E1014") : QColor("#FFFFFF"));
+        p.setBrush(QColor("#FFFFFF"));
         p.drawEllipse(radioCenter, 2.75, 2.75);
     } else {
         p.setPen(QPen(hovered_ ? pal.border_strong : pal.border_control, 1.25));
@@ -2626,8 +2576,6 @@ public:
         }
 
         applyTheme();
-        connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-                [this](ThemeMode) { applyTheme(); });
     }
 
     void fitToMaxCardWidth(int maxCardW) {
@@ -2857,8 +2805,6 @@ void beginInlineEdit(QWidget* host,
                      pal.accent.name(), pal.bg_selection.name()));
     };
     applyEditStyle();
-    QObject::connect(&ThemeManager::instance(), &ThemeManager::themeChanged, edit,
-                     [applyEditStyle](ThemeMode) { applyEditStyle(); });
 
     QRect geom = targetRect;
     const QRect hostBounds = host->rect();
@@ -3109,9 +3055,6 @@ AurryPopover::AurryPopover(QWidget* parent) : QWidget(parent) {
     lay->setContentsMargins(kPopoverShadowGutter, kPopoverShadowGutter,
                             kPopoverShadowGutter, kPopoverShadowGutter);
     lay->setSpacing(0);
-
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this](ThemeMode) { update(); });
 }
 
 void AurryPopover::setContentWidget(QWidget* content) {
@@ -3554,15 +3497,11 @@ AurryDimScrim::AurryDimScrim(QWidget* parent) : QWidget(parent) {
     setObjectName(QStringLiteral("aurryDimScrim"));
     setAttribute(Qt::WA_StyledBackground, false);
     setAttribute(Qt::WA_NoSystemBackground, true);
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this](ThemeMode) { update(); });
 }
 
 QColor AurryDimScrim::scrimColor() const {
-    // Strictly cool-neutral ink veil: Light rgba(15,18,22,0.22) / Dark rgba(0,0,0,0.50)
-    return (ThemeManager::instance().mode() == ThemeMode::Dark)
-               ? QColor(0, 0, 0, 128)
-               : QColor(15, 18, 22, 56);
+    // Strictly cool-neutral ink veil: Light rgba(15,18,22,0.22)
+    return QColor(15, 18, 22, 56);
 }
 
 void AurryDimScrim::paintEvent(QPaintEvent*) {
@@ -3574,11 +3513,6 @@ AurryDialogSheet::AurryDialogSheet(QWidget* parent, bool dismissOnOutsideClick)
     : QDialog(parent), dismissOnOutsideClick_(dismissOnOutsideClick) {
     setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
     setAttribute(Qt::WA_TranslucentBackground, true);
-
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this](ThemeMode) {
-        update();
-        if (scrim_) scrim_->update();
-    });
 }
 
 AurryDialogSheet::~AurryDialogSheet() {
@@ -3812,21 +3746,6 @@ AurryConfirmSheet::AurryConfirmSheet(Tone tone,
     connect(footer, &AurrySheetFooter::acceptRequested, this, &QDialog::accept);
     connect(footer, &AurrySheetFooter::cancelRequested, this, &QDialog::reject);
     outer->addWidget(footer);
-
-    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this,
-            [this, header, msgLbl, tone](ThemeMode) {
-                const auto& p = ThemeManager::instance().palette();
-                if (tone == Tone::Warning) {
-                    header->setIcon(IconId::AlertTriangle, p.semantic_changed);
-                } else if (tone == Tone::Destructive) {
-                    header->setIcon(IconId::AlertTriangle, p.semantic_removed);
-                }
-                msgLbl->setStyleSheet(
-                    QStringLiteral("background: transparent; border: none; color: %1; font-size: 13px;")
-                        .arg(p.text_secondary.name()));
-                repolishWidget(primaryBtn_);
-                repolishWidget(cancelBtn_);
-            });
 
     adjustSize();
 }
