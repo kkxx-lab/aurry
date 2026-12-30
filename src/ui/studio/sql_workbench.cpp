@@ -2130,6 +2130,7 @@ SqlWorkbench::SqlWorkbench(IQueryEngine* engine,
     formatBtn_->setFixedHeight(26);
     formatBtn_->setIconSize(QSize(13, 13));
     formatBtn_->setCursor(Qt::PointingHandCursor);
+    formatBtn_->setToolTip(QStringLiteral("格式化当前 SQL 语句"));
 
     explainBtn_ = new QPushButton(QStringLiteral("执行计划"), studioHeader_);
     explainBtn_->setProperty("ribbonAction", true);
@@ -2144,6 +2145,7 @@ SqlWorkbench::SqlWorkbench(IQueryEngine* engine,
     paramsToggleBtn_->setFixedHeight(26);
     paramsToggleBtn_->setIconSize(QSize(13, 13));
     paramsToggleBtn_->setCursor(Qt::PointingHandCursor);
+    paramsToggleBtn_->setToolTip(QStringLiteral("展开 / 收起 $参数变量绑定面板"));
 
     auto* sep1 = new QFrame(studioHeader_);
     sep1->setFixedSize(1, 14);
@@ -2155,6 +2157,7 @@ SqlWorkbench::SqlWorkbench(IQueryEngine* engine,
     saveViewBtn_->setFixedHeight(26);
     saveViewBtn_->setIconSize(QSize(13, 13));
     saveViewBtn_->setCursor(Qt::PointingHandCursor);
+    saveViewBtn_->setToolTip(QStringLiteral("将当前 SQL 查询保存为持久化视图"));
 
     toAnalysisBtn_ = new QPushButton(QStringLiteral("转零代码"), studioHeader_);
     toAnalysisBtn_->setProperty("ribbonAction", true);
@@ -2168,6 +2171,7 @@ SqlWorkbench::SqlWorkbench(IQueryEngine* engine,
     exportBtn_->setFixedHeight(26);
     exportBtn_->setIconSize(QSize(13, 13));
     exportBtn_->setCursor(Qt::PointingHandCursor);
+    exportBtn_->setToolTip(QStringLiteral("导出当前 SQL 查询结果"));
 
     stopBtn_ = new QPushButton(QStringLiteral("停止"), studioHeader_);
     stopBtn_->setToolTip(QStringLiteral("中断当前执行中的查询 (Esc)"));
@@ -2453,6 +2457,7 @@ SqlWorkbench::SqlWorkbench(IQueryEngine* engine,
     addNewTab(QStringLiteral("查询 1"), {});
     fetchVocabularyAsync();
     applyTheme();
+    updateResponsiveLayout();
 }
 
 SqlWorkbench::~SqlWorkbench() {
@@ -2600,6 +2605,7 @@ void SqlWorkbench::emitCurrentCursorPosition() {
 
 void SqlWorkbench::setRunningUi(bool running) {
     const bool prev = queryRunning_.exchange(running);
+    updateResponsiveLayout();
     stopBtn_->setVisible(!externalCancelHost_ && running);
     stopBtn_->setEnabled(running);
     runCurBtn_->setEnabled(!running);
@@ -2607,6 +2613,48 @@ void SqlWorkbench::setRunningUi(bool running) {
     if (prev != running) {
         emit queryRunningChanged(running);
     }
+}
+
+void SqlWorkbench::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    updateResponsiveLayout();
+}
+
+void SqlWorkbench::updateResponsiveLayout() {
+    const int effectiveW = (width() > 80) ? width() : 1080;
+    const bool wantCompact = (effectiveW < 880);
+    if (compactActions_ == wantCompact && formatBtn_ &&
+        formatBtn_->text().isEmpty() == wantCompact && stopBtn_ &&
+        stopBtn_->text().isEmpty() == wantCompact) {
+        return;
+    }
+    compactActions_ = wantCompact;
+
+    auto applyActionBtn = [&](QPushButton* btn, const QString& fullLabel) {
+        if (!btn) return;
+        btn->setProperty("compactIcon", compactActions_);
+        if (btn->style()) {
+            btn->style()->unpolish(btn);
+            btn->style()->polish(btn);
+        }
+        if (compactActions_) {
+            btn->setText(QString());
+            btn->setFixedSize(28, 26);
+        } else {
+            btn->setMinimumWidth(0);
+            btn->setMaximumWidth(QWIDGETSIZE_MAX);
+            btn->setFixedHeight(26);
+            btn->setText(fullLabel);
+        }
+    };
+
+    applyActionBtn(formatBtn_, QStringLiteral("格式化"));
+    applyActionBtn(explainBtn_, QStringLiteral("执行计划"));
+    applyActionBtn(paramsToggleBtn_, QStringLiteral("参数 $"));
+    applyActionBtn(saveViewBtn_, QStringLiteral("存为视图"));
+    applyActionBtn(toAnalysisBtn_, QStringLiteral("转零代码"));
+    applyActionBtn(exportBtn_, QStringLiteral("导出"));
+    applyActionBtn(stopBtn_, QStringLiteral("停止"));
 }
 
 void SqlWorkbench::setBottomTab(int index) {
@@ -3435,7 +3483,8 @@ void SqlWorkbench::applyTheme() {
 
     if (studioHeader_) {
         studioHeader_->setStyleSheet(
-            QStringLiteral("QFrame#sqlToolbarSep { background:%1; }")
+            QStringLiteral("QFrame#sqlToolbarSep { background:%1; }"
+                           "QPushButton[compactIcon=\"true\"] { padding:0px; min-height:24px; max-height:24px; }")
                 .arg(p.border_hairline.name()));
         studioHeader_->update();
     }

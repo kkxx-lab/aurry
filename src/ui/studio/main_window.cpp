@@ -1032,6 +1032,7 @@ struct MainWindow::Impl {
     // 3a. 数据分析内部栈 (0=10px 浮动欢迎画布, 1=活跃工作表页)
     QStackedWidget* analysisStack = nullptr;
     QWidget* welcomeCanvas = nullptr;
+    QVBoxLayout* welcomeLayout = nullptr;
     QLabel* welcomeBrandMark = nullptr;
     QLabel* welcomeTitleLabel = nullptr;
     QLabel* welcomeSubLabel = nullptr;
@@ -2280,7 +2281,7 @@ struct MainWindow::Impl {
             QStringLiteral("color:%1; font-size:12px; background:transparent;")
                 .arg(p.text_secondary.name()));
         if (statusContextLabel) {
-            statusContextLabel->setFont(tm.monoFont(11.0, false));
+            statusContextLabel->setFont(tm.monoFont(12.0, false));
             statusContextLabel->setStyleSheet(
                 QStringLiteral("color:%1; background:transparent;").arg(p.text_muted.name()));
         }
@@ -2289,6 +2290,28 @@ struct MainWindow::Impl {
         applyActiveModeStatus();
         syncInspectorRibbonState();
         catalogTree->viewport()->update();
+    }
+
+    void updateWelcomeResponsiveMargins() {
+        if (!welcomeCanvas || !welcomeLayout) return;
+        const int w = welcomeCanvas->width();
+        const int h = welcomeCanvas->height();
+        const int hMargin = (w > 0 && w < 976) ? 24 : 48;
+        const int vTop = (h > 0 && h < 600) ? 18 : 28;
+        const int vBottom = (h > 0 && h < 600) ? 16 : 24;
+        const QMargins cur = welcomeLayout->contentsMargins();
+        if (cur.left() != hMargin || cur.right() != hMargin || cur.top() != vTop ||
+            cur.bottom() != vBottom) {
+            welcomeLayout->setContentsMargins(hMargin, vTop, hMargin, vBottom);
+        }
+        if (welcomeLedgerScroll) {
+            const int targetLedgerH =
+                (h > 0 && h < 600) ? std::clamp(((h - 310) / 48) * 48 + 2, 146, 290) : 290;
+            if (welcomeLedgerScroll->height() != targetLedgerH ||
+                welcomeLedgerScroll->minimumHeight() != targetLedgerH) {
+                welcomeLedgerScroll->setFixedHeight(targetLedgerH);
+            }
+        }
     }
 
     int findLastEnabledAggregateStep(const PipelineDef& pipe, int upTo) const {
@@ -3596,12 +3619,33 @@ MainWindow::MainWindow(IQueryEngine* engine,
     d_->welcomeCanvas = new QWidget();
     d_->welcomeCanvas->setObjectName(QStringLiteral("welcomeCanvas"));
     auto* wLay = new QVBoxLayout(d_->welcomeCanvas);
+    d_->welcomeLayout = wLay;
     wLay->setContentsMargins(48, 28, 48, 24);
     wLay->addStretch(2);
 
+    class WelcomeResizeFilter final : public QObject {
+    public:
+        explicit WelcomeResizeFilter(std::function<void()> onResize, QObject* parent = nullptr)
+            : QObject(parent), onResize_(std::move(onResize)) {}
+
+    protected:
+        bool eventFilter(QObject* watched, QEvent* event) override {
+            if (event && (event->type() == QEvent::Resize || event->type() == QEvent::Show)) {
+                if (onResize_) onResize_();
+            }
+            return QObject::eventFilter(watched, event);
+        }
+
+    private:
+        std::function<void()> onResize_;
+    };
+    d_->welcomeCanvas->installEventFilter(new WelcomeResizeFilter(
+        [this]() { d_->updateWelcomeResponsiveMargins(); }, d_->welcomeCanvas));
+
     auto* monograph = new QWidget(d_->welcomeCanvas);
     monograph->setObjectName(QStringLiteral("welcomeMonograph"));
-    monograph->setFixedWidth(880);
+    monograph->setMaximumWidth(880);
+    monograph->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     monograph->setStyleSheet(QStringLiteral("QWidget#welcomeMonograph { background:transparent; }"));
     auto* monoCol = new QVBoxLayout(monograph);
     monoCol->setContentsMargins(0, 0, 0, 0);
@@ -3670,6 +3714,7 @@ MainWindow::MainWindow(IQueryEngine* engine,
     d_->welcomeFormatsLabel = new QLabel(
         QStringLiteral("支持 CSV · Excel · Parquet · JSON · SQLite · DuckDB  ·  或按 ⌘V 粘贴剪贴板表格"),
         d_->welcomeDropWell);
+    d_->welcomeFormatsLabel->setWordWrap(true);
     dzTextCol->addStretch(1);
     dzTextCol->addWidget(d_->welcomeDropHint);
     dzTextCol->addWidget(d_->welcomeFormatsLabel);
@@ -3753,7 +3798,13 @@ MainWindow::MainWindow(IQueryEngine* engine,
     footerRow->addStretch(1);
     monoCol->addLayout(footerRow);
 
-    wLay->addWidget(monograph, 0, Qt::AlignHCenter);
+    auto* monoRow = new QHBoxLayout();
+    monoRow->setContentsMargins(0, 0, 0, 0);
+    monoRow->setSpacing(0);
+    monoRow->addStretch(0);
+    monoRow->addWidget(monograph, 1);
+    monoRow->addStretch(0);
+    wLay->addLayout(monoRow);
     wLay->addStretch(3);
 
     d_->welcomeFolio = wrapInArchitecturalFolio(d_->welcomeCanvas, d_->analysisStack);
@@ -3912,7 +3963,7 @@ MainWindow::MainWindow(IQueryEngine* engine,
 
     d_->statusContextLabel = new QLabel(d_->statusBarWidget);
     d_->statusContextLabel->setObjectName(QStringLiteral("statusContextLabel"));
-    d_->statusContextLabel->setFont(tm.monoFont(11.0, false));
+    d_->statusContextLabel->setFont(tm.monoFont(12.0, false));
     d_->statusContextLabel->setVisible(false);
 
     d_->thousandSepSwitch = new AurryToggleSwitch(QStringLiteral("千分位"), d_->statusBarWidget);
@@ -5469,6 +5520,7 @@ void MainWindow::dropEvent(QDropEvent* event) {
 
 void MainWindow::resizeEvent(QResizeEvent* event) {
     QMainWindow::resizeEvent(event);
+    d_->updateWelcomeResponsiveMargins();
     if (d_->commandPalette && d_->commandPalette->isOpen()) {
         d_->commandPalette->repositionToAnchor();
     }

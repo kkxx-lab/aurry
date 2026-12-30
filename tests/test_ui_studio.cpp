@@ -2396,6 +2396,189 @@ void testSheetCancelCancelsAllScopes(IQueryEngine* engine,
     verifyCancelled(fJoin);
 }
 
+void testNarrowViewportResponsivenessAndCjkFont(IQueryEngine* engine,
+                                                IPipelineCompiler* compiler,
+                                                IIngestService* ingest) {
+    MainWindow win(engine, compiler, ingest);
+    win.refreshCatalog();
+    win.resize(1440, 900);
+    win.show();
+    pumpEventsMs(180);
+
+    const QByteArray shotDirEnv = qgetenv("AURRY_NARROW_SHOT_DIR");
+    QDir shotDir;
+    const bool saveShots = !shotDirEnv.isEmpty();
+    if (saveShots) {
+        shotDir = QDir(QString::fromUtf8(shotDirEnv));
+        AURRY_EXPECT_TRUE(shotDir.mkpath(QStringLiteral(".")));
+    }
+
+    // 1. statusContextLabel CJK >= 12px font readability invariant
+    auto* statusCtx = win.findChild<QLabel*>(QStringLiteral("statusContextLabel"));
+    AURRY_EXPECT_TRUE(statusCtx != nullptr);
+    if (statusCtx) {
+        AURRY_EXPECT_TRUE(statusCtx->font().pixelSize() >= 12);
+    }
+
+    // Wide viewport baseline: welcomeMonograph expands to 880px
+    auto* welcomeCanvas = win.findChild<QWidget*>(QStringLiteral("welcomeCanvas"));
+    auto* welcomeMonograph = win.findChild<QWidget*>(QStringLiteral("welcomeMonograph"));
+    AURRY_EXPECT_TRUE(welcomeCanvas != nullptr);
+    AURRY_EXPECT_TRUE(welcomeMonograph != nullptr);
+    if (welcomeMonograph) {
+        AURRY_EXPECT_EQ(welcomeMonograph->width(), 880);
+    }
+
+    // 2. Narrow viewport: 1024x660 with catalog open (~774px folio)
+    win.resize(1024, 660);
+    win.setCatalogVisible(true);
+    win.switchViewMode(0);
+    pumpEventsMs(180);
+
+    AURRY_EXPECT_TRUE(win.isCatalogVisible());
+    if (welcomeCanvas && welcomeMonograph) {
+        AURRY_EXPECT_TRUE(welcomeMonograph->width() <= welcomeCanvas->width());
+        AURRY_EXPECT_TRUE(welcomeMonograph->geometry().right() <= welcomeCanvas->rect().right());
+        AURRY_EXPECT_TRUE(welcomeCanvas->minimumSizeHint().width() <= welcomeCanvas->width());
+        if (saveShots) {
+            AURRY_EXPECT_TRUE(
+                win.grab().save(shotDir.filePath(QStringLiteral("narrow_01_welcome_1024x660.png"))));
+        }
+    }
+
+    // 3. SqlWorkbench::studioHeader_ at 1024x660 with catalog open (idle + stopBtn visible)
+    win.switchViewMode(1);
+    win.setCatalogVisible(true);
+    pumpEventsMs(180);
+
+    auto* sqlWb = win.findChild<SqlWorkbench*>();
+    AURRY_EXPECT_TRUE(sqlWb != nullptr);
+    if (sqlWb) {
+        auto* saveViewBtn = sqlWb->findChild<QPushButton*>(QStringLiteral("sqlSaveViewBtn"));
+        AURRY_EXPECT_TRUE(saveViewBtn != nullptr);
+        QWidget* studioHeader = saveViewBtn ? saveViewBtn->parentWidget() : nullptr;
+        AURRY_EXPECT_TRUE(studioHeader != nullptr);
+        if (studioHeader) {
+            AURRY_EXPECT_TRUE(studioHeader->width() <= sqlWb->width());
+            AURRY_EXPECT_TRUE(studioHeader->minimumSizeHint().width() <= sqlWb->width());
+            AURRY_EXPECT_TRUE(saveViewBtn->text().isEmpty());
+            AURRY_EXPECT_FALSE(saveViewBtn->toolTip().isEmpty());
+            AURRY_EXPECT_EQ(saveViewBtn->width(), 28);
+            AURRY_EXPECT_EQ(saveViewBtn->height(), 26);
+
+            QPushButton* stopBtn = nullptr;
+            for (auto* b : studioHeader->findChildren<QPushButton*>()) {
+                if (b->toolTip().contains(QStringLiteral("中断"))) {
+                    stopBtn = b;
+                    break;
+                }
+            }
+            AURRY_EXPECT_TRUE(stopBtn != nullptr);
+
+            if (saveShots) {
+                AURRY_EXPECT_TRUE(win.grab().save(
+                    shotDir.filePath(QStringLiteral("narrow_02_sql_idle_1024x660.png"))));
+            }
+
+            // Simulate active query with internal stopBtn visible (externalCancelHost = false)
+            if (stopBtn) {
+                sqlWb->setExternalCancelHost(false);
+                stopBtn->setVisible(true);
+                stopBtn->setEnabled(true);
+                pumpEventsMs(100);
+                AURRY_EXPECT_TRUE(stopBtn->isVisible());
+                AURRY_EXPECT_TRUE(stopBtn->text().isEmpty());
+                AURRY_EXPECT_EQ(stopBtn->width(), 28);
+                AURRY_EXPECT_EQ(stopBtn->height(), 26);
+                AURRY_EXPECT_TRUE(studioHeader->width() <= sqlWb->width());
+                AURRY_EXPECT_TRUE(studioHeader->minimumSizeHint().width() <= sqlWb->width());
+                if (saveShots) {
+                    AURRY_EXPECT_TRUE(win.grab().save(
+                        shotDir.filePath(QStringLiteral("narrow_03_sql_running_1024x660.png"))));
+                }
+                stopBtn->setVisible(false);
+                sqlWb->setExternalCancelHost(true);
+            }
+        }
+    }
+
+    // 4. TableDiffView::commandBar_ at 1024x660 with catalog open
+    win.switchViewMode(2);
+    win.setCatalogVisible(true);
+    pumpEventsMs(200);
+
+    auto* diffView = win.findChild<TableDiffView*>();
+    AURRY_EXPECT_TRUE(diffView != nullptr);
+    if (diffView) {
+        auto* cmdBar = diffView->findChild<QWidget*>(QStringLiteral("diffCommandBar"));
+        auto* keyBtn = diffView->findChild<QPushButton*>(QStringLiteral("diffKeyColsBtn"));
+        auto* cmpBtn = diffView->findChild<QPushButton*>(QStringLiteral("diffCompareColsBtn"));
+        auto* optBtn = diffView->findChild<QPushButton*>(QStringLiteral("diffOptionsBtn"));
+        auto* dispSection =
+            diffView->findChild<QWidget*>(QStringLiteral("diffOptionsDisplaySection"));
+        AURRY_EXPECT_TRUE(cmdBar != nullptr);
+        AURRY_EXPECT_TRUE(keyBtn != nullptr);
+        AURRY_EXPECT_TRUE(cmpBtn != nullptr);
+        AURRY_EXPECT_TRUE(optBtn != nullptr);
+        AURRY_EXPECT_TRUE(dispSection != nullptr);
+
+        if (cmdBar) {
+            AURRY_EXPECT_EQ(cmdBar->height(), 40);
+            AURRY_EXPECT_TRUE(cmdBar->width() <= diffView->width());
+            AURRY_EXPECT_TRUE(cmdBar->minimumSizeHint().width() <= diffView->width());
+        }
+        if (keyBtn && cmpBtn && optBtn) {
+            AURRY_EXPECT_TRUE(keyBtn->text().isEmpty());
+            AURRY_EXPECT_TRUE(cmpBtn->text().isEmpty());
+            AURRY_EXPECT_TRUE(optBtn->text().isEmpty());
+            AURRY_EXPECT_FALSE(keyBtn->toolTip().isEmpty());
+            AURRY_EXPECT_FALSE(cmpBtn->toolTip().isEmpty());
+            AURRY_EXPECT_EQ(keyBtn->width(), 28);
+            AURRY_EXPECT_EQ(cmpBtn->width(), 28);
+            AURRY_EXPECT_EQ(optBtn->width(), 28);
+        }
+        if (dispSection) {
+            // Below 860px, diffModeSeg_ and onlyChangedSwitch_ are moved into optionsPopover_
+            AURRY_EXPECT_TRUE(dispSection->findChild<AurrySegmentedControl*>() != nullptr);
+            AURRY_EXPECT_TRUE(dispSection->findChild<AurryToggleSwitch*>() != nullptr);
+        }
+
+        // Edge case: updating spec/relations while compact must not restore full button labels
+        TableDiffSpec spec;
+        spec.left_relation = "orders_snapshot_a";
+        spec.right_relation = "orders_snapshot_b";
+        spec.key_columns = {"order_no"};
+        diffView->setSpec(spec);
+        pumpEventsMs(120);
+        if (keyBtn && cmpBtn) {
+            AURRY_EXPECT_TRUE(keyBtn->text().isEmpty());
+            AURRY_EXPECT_TRUE(cmpBtn->text().isEmpty());
+            AURRY_EXPECT_TRUE(keyBtn->toolTip().contains(QStringLiteral("order_no")));
+        }
+
+        if (saveShots) {
+            AURRY_EXPECT_TRUE(win.grab().save(
+                shotDir.filePath(QStringLiteral("narrow_04_table_diff_1024x660.png"))));
+        }
+
+        // Restoring to wide viewport restores full labels and moves display controls back to bar
+        win.resize(1440, 900);
+        win.setCatalogVisible(false);
+        pumpEventsMs(160);
+        if (cmdBar && keyBtn && optBtn) {
+            AURRY_EXPECT_FALSE(keyBtn->text().isEmpty());
+            AURRY_EXPECT_FALSE(optBtn->text().isEmpty());
+            AURRY_EXPECT_TRUE(cmdBar->findChild<AurrySegmentedControl*>() != nullptr);
+            AURRY_EXPECT_TRUE(cmdBar->findChild<AurryToggleSwitch*>() != nullptr);
+        }
+    }
+
+    // Re-check statusContextLabel font after mode switches
+    if (statusCtx) {
+        AURRY_EXPECT_TRUE(statusCtx->font().pixelSize() >= 12);
+    }
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -2419,6 +2602,7 @@ int main(int argc, char* argv[]) {
     testHarmonyInvariantsAndShowcase(engine.get(), compiler.get(), ingest.get());
     testDrillThroughStudioWiring(engine.get(), compiler.get(), ingest.get());
     testSheetCancelCancelsAllScopes(engine.get(), compiler.get(), ingest.get());
+    testNarrowViewportResponsivenessAndCjkFont(engine.get(), compiler.get(), ingest.get());
 
     return aurry_test_summary("test_ui_studio");
 }
