@@ -696,7 +696,7 @@ Result<std::string> EncodingDetector::transcode_from_utf8(
 
 Result<int64_t> EncodingDetector::transcode_utf8_file_to_encoding(
     std::string_view utf8_src_path, std::string_view dst_path, FileEncoding target_encoding,
-    bool prepend_bom, ProgressCallback on_progress) {
+    bool prepend_bom, ProgressCallback on_progress, bool count_records) {
     namespace fs = std::filesystem;
     std::error_code ec;
     fs::path spath(utf8_src_path);
@@ -761,7 +761,9 @@ Result<int64_t> EncodingDetector::transcode_utf8_file_to_encoding(
             const auto got = static_cast<size_t>(in.gcount());
             if (got == 0) break;
             bytes_read += got;
-            count_csv_records(buf.data(), got);
+            if (count_records) {
+                count_csv_records(buf.data(), got);
+            }
             out.write(buf.data(), static_cast<std::streamsize>(got));
             if (!out) {
                 out.close();
@@ -777,7 +779,7 @@ Result<int64_t> EncodingDetector::transcode_utf8_file_to_encoding(
                 }
             }
         }
-        if (line_has_content) ++record_count;
+        if (count_records && line_has_content) ++record_count;
         out.flush();
         return record_count;
     }
@@ -801,7 +803,7 @@ Result<int64_t> EncodingDetector::transcode_utf8_file_to_encoding(
         const auto got = static_cast<size_t>(in.gcount());
         const bool eof = (got == 0);
         bytes_read += got;
-        if (got > 0) {
+        if (count_records && got > 0) {
             count_csv_records(in_buf.data() + carry, got);
         }
 
@@ -881,7 +883,7 @@ Result<int64_t> EncodingDetector::transcode_utf8_file_to_encoding(
         }
     }
 
-    if (line_has_content) ++record_count;
+    if (count_records && line_has_content) ++record_count;
     out.flush();
     if (!out) {
         out.close();

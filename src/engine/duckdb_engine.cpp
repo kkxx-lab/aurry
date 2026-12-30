@@ -376,6 +376,20 @@ public:
         }
     }
 
+    Result<void> append_blob(std::string_view val) override {
+        if (finished_ || !appender_) {
+            return Error::make(ErrorCode::InvalidArgument, "流式写入器已关闭");
+        }
+        try {
+            const auto* ptr = val.data() ? reinterpret_cast<duckdb::const_data_ptr_t>(val.data())
+                                         : reinterpret_cast<duckdb::const_data_ptr_t>("");
+            appender_->Append(duckdb::Value::BLOB(ptr, static_cast<duckdb::idx_t>(val.size())));
+            return Result<void>::ok();
+        } catch (const std::exception& ex) {
+            return engine_internal::translate_duckdb_error(ex.what());
+        }
+    }
+
     Result<void> append_int64(int64_t val) override {
         if (finished_ || !appender_) {
             return Error::make(ErrorCode::InvalidArgument, "流式写入器已关闭");

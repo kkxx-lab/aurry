@@ -29,9 +29,11 @@ struct ZipWrittenEntry {
     std::string name;
     uint16_t compression_method = 8;
     uint32_t crc32_val = 0;
-    uint32_t compressed_size = 0;
-    uint32_t uncompressed_size = 0;
-    uint32_t local_header_offset = 0;
+    uint64_t compressed_size = 0;
+    uint64_t uncompressed_size = 0;
+    uint64_t local_header_offset = 0;
+    bool lfh_has_zip64_extra = false;
+    bool used_data_descriptor = false;
 };
 
 // 清洗 Excel 工作表名称：禁止 \ / ? * [ ] :，最长 31 个 Unicode 字符
@@ -128,6 +130,7 @@ struct XlsxWriter::Impl {
     bool opened = false;
     bool finished = false;
     bool aborted = false;
+    bool force_zip64 = false;
 
     // 当前活动 ZIP 条目流式压缩状态
     bool entry_open = false;
@@ -179,23 +182,31 @@ struct XlsxWriter::Impl {
         cur_entry.crc32_val = static_cast<uint32_t>(crc32(0L, Z_NULL, 0));
         cur_entry.compressed_size = 0;
         cur_entry.uncompressed_size = 0;
-        cur_entry.local_header_offset = static_cast<uint32_t>(pos);
+        cur_entry.local_header_offset = static_cast<uint64_t>(static_cast<std::streamoff>(pos));
+        cur_entry.lfh_has_zip64_extra = force_zip64;
+        cur_entry.used_data_descriptor = false;
 
-        // 写入 30 字节 Local File Header（CRC 与大小在 end_zip_entry 时回填）
+        // 写入 30 字节 Local File Header（CRC 与大小在 end_zip_entry 时回填；强制 ZIP64 时预留 20 字节扩展字段）
         std::string lfh;
-        lfh.reserve(30 + cur_entry.name.size());
+        lfh.reserve(30 + cur_entry.name.size() + (cur_entry.lfh_has_zip64_extra ? 20u : 0u));
         append_u32_le(lfh, 0x04034b50u);
-        append_u16_le(lfh, 20);      // version needed 2.0
+        append_u16_le(lfh, cur_entry.lfh_has_zip64_extra ? 45u : 20u); // version needed (4.5 for ZIP64)
         append_u16_le(lfh, 0x0800u); // UTF-8 flag
         append_u16_le(lfh, method);
         append_u16_le(lfh, 0x0000u); // mod time
         append_u16_le(lfh, 0x5A21u); // mod date (2025-01-01)
         append_u32_le(lfh, 0);       // crc32 placeholder
-        append_u32_le(lfh, 0);       // compressed size placeholder
-        append_u32_le(lfh, 0);       // uncompressed size placeholder
+        append_u32_le(lfh, cur_entry.lfh_has_zip64_extra ? 0xFFFFFFFFu : 0u); // compressed size
+        append_u32_le(lfh, cur_entry.lfh_has_zip64_extra ? 0xFFFFFFFFu : 0u); // uncompressed size
         append_u16_le(lfh, static_cast<uint16_t>(cur_entry.name.size()));
-        append_u16_le(lfh, 0);       // extra len
+        append_u16_le(lfh, cur_entry.lfh_has_zip64_extra ? 20u : 0u); // extra len
         lfh += cur_entry.name;
+        if (cur_entry.lfh_has_zip64_extra) {
+            append_u16_le(lfh, 0x0001u); // ZIP64 Extended Information Extra Field
+            append_u16_le(lfh, 16u);     // data size: uncompressed (8) + compressed (8)
+            append_u64_le(lfh, 0ULL);    // uncompressed size placeholder
+            append_u64_le(lfh, 0ULL);    // compressed size placeholder
+        }
 
         out.write(lfh.data(), static_cast<std::streamsize>(lfh.size()));
         if (!out) {
@@ -216,34 +227,40 @@ struct XlsxWriter::Impl {
 
     Result<void> feed_zip_bytes(const char* data, size_t len) {
         if (len == 0) return Result<void>::ok();
-        cur_entry.crc32_val = static_cast<uint32_t>(
-            crc32(cur_entry.crc32_val, reinterpret_cast<const Bytef*>(data),
-                  static_cast<uInt>(len)));
-        cur_entry.uncompressed_size += static_cast<uint32_t>(len);
+        constexpr size_t kMaxZlibChunk = 1ULL << 30; // 1 GiB safe uInt chunk
+        size_t offset = 0;
+        while (offset < len) {
+            const size_t step = std::min(len - offset, kMaxZlibChunk);
+            const char* ptr = data + offset;
+            cur_entry.crc32_val = static_cast<uint32_t>(
+                crc32(cur_entry.crc32_val, reinterpret_cast<const Bytef*>(ptr),
+                      static_cast<uInt>(step)));
+            cur_entry.uncompressed_size += static_cast<uint64_t>(step);
 
-        if (cur_entry.compression_method == 0) {
-            out.write(data, static_cast<std::streamsize>(len));
-            if (!out) return Error::make(ErrorCode::IoError, "写入 ZIP 数据块失败");
-            cur_entry.compressed_size += static_cast<uint32_t>(len);
-            return Result<void>::ok();
-        }
-
-        deflater.zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(data));
-        deflater.zs.avail_in = static_cast<uInt>(len);
-        while (deflater.zs.avail_in > 0) {
-            deflater.zs.next_out = comp_buf.data();
-            deflater.zs.avail_out = static_cast<uInt>(comp_buf.size());
-            int ret = deflate(&deflater.zs, Z_NO_FLUSH);
-            if (ret != Z_OK && ret != Z_BUF_ERROR) {
-                return Error::make(ErrorCode::InternalError, "zlib DEFLATE 压缩失败");
+            if (cur_entry.compression_method == 0) {
+                out.write(ptr, static_cast<std::streamsize>(step));
+                if (!out) return Error::make(ErrorCode::IoError, "写入 ZIP 数据块失败");
+                cur_entry.compressed_size += static_cast<uint64_t>(step);
+            } else {
+                deflater.zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(ptr));
+                deflater.zs.avail_in = static_cast<uInt>(step);
+                while (deflater.zs.avail_in > 0) {
+                    deflater.zs.next_out = comp_buf.data();
+                    deflater.zs.avail_out = static_cast<uInt>(comp_buf.size());
+                    int ret = deflate(&deflater.zs, Z_NO_FLUSH);
+                    if (ret != Z_OK && ret != Z_BUF_ERROR) {
+                        return Error::make(ErrorCode::InternalError, "zlib DEFLATE 压缩失败");
+                    }
+                    const size_t have = comp_buf.size() - deflater.zs.avail_out;
+                    if (have > 0) {
+                        out.write(reinterpret_cast<const char*>(comp_buf.data()),
+                                  static_cast<std::streamsize>(have));
+                        if (!out) return Error::make(ErrorCode::IoError, "写入压缩数据块失败");
+                        cur_entry.compressed_size += static_cast<uint64_t>(have);
+                    }
+                }
             }
-            const size_t have = comp_buf.size() - deflater.zs.avail_out;
-            if (have > 0) {
-                out.write(reinterpret_cast<const char*>(comp_buf.data()),
-                          static_cast<std::streamsize>(have));
-                if (!out) return Error::make(ErrorCode::IoError, "写入压缩数据块失败");
-                cur_entry.compressed_size += static_cast<uint32_t>(have);
-            }
+            offset += step;
         }
         return Result<void>::ok();
     }
@@ -271,7 +288,7 @@ struct XlsxWriter::Impl {
                     out.write(reinterpret_cast<const char*>(comp_buf.data()),
                               static_cast<std::streamsize>(have));
                     if (!out) return Error::make(ErrorCode::IoError, "写入压缩尾块失败");
-                    cur_entry.compressed_size += static_cast<uint32_t>(have);
+                    cur_entry.compressed_size += static_cast<uint64_t>(have);
                 }
                 if (ret == Z_STREAM_END) break;
                 if (ret != Z_OK && ret != Z_BUF_ERROR) {
@@ -282,16 +299,62 @@ struct XlsxWriter::Impl {
             deflater.active = false;
         }
 
-        // 回填 Local File Header 中的 CRC-32、压缩大小、原始大小
+        // 回填 Local File Header 中的 CRC-32、压缩大小、原始大小（超 4 GiB 自动升级为 ZIP64）
         auto end_pos = out.tellp();
-        std::string patch;
-        patch.reserve(12);
-        append_u32_le(patch, cur_entry.crc32_val);
-        append_u32_le(patch, cur_entry.compressed_size);
-        append_u32_le(patch, cur_entry.uncompressed_size);
-        out.seekp(static_cast<std::streamoff>(cur_entry.local_header_offset + 14), std::ios::beg);
-        out.write(patch.data(), 12);
-        out.seekp(end_pos, std::ios::beg);
+        if (end_pos < 0) {
+            return Error::make(ErrorCode::IoError, "获取 .xlsx 条目结束偏移失败");
+        }
+        const bool size_overflow =
+            (cur_entry.compressed_size >= 0xFFFFFFFFULL ||
+             cur_entry.uncompressed_size >= 0xFFFFFFFFULL);
+
+        if (cur_entry.lfh_has_zip64_extra) {
+            std::string crc_patch;
+            crc_patch.reserve(4);
+            append_u32_le(crc_patch, cur_entry.crc32_val);
+            out.seekp(static_cast<std::streamoff>(cur_entry.local_header_offset + 14ULL),
+                      std::ios::beg);
+            out.write(crc_patch.data(), 4);
+
+            std::string z64_patch;
+            z64_patch.reserve(16);
+            append_u64_le(z64_patch, cur_entry.uncompressed_size);
+            append_u64_le(z64_patch, cur_entry.compressed_size);
+            out.seekp(static_cast<std::streamoff>(cur_entry.local_header_offset + 30ULL +
+                                                  cur_entry.name.size() + 4ULL),
+                      std::ios::beg);
+            out.write(z64_patch.data(), 16);
+            out.seekp(end_pos, std::ios::beg);
+        } else if (size_overflow) {
+            // 流式条目在写入过程中超过 4 GiB：标记 Data Descriptor 位 (0x0808) 并在流尾附加 24 字节 ZIP64 Data Descriptor
+            cur_entry.used_data_descriptor = true;
+            std::string hdr_patch;
+            hdr_patch.reserve(4);
+            append_u16_le(hdr_patch, 45u);     // version needed 4.5
+            append_u16_le(hdr_patch, 0x0808u); // UTF-8 + Data Descriptor
+            out.seekp(static_cast<std::streamoff>(cur_entry.local_header_offset + 4ULL),
+                      std::ios::beg);
+            out.write(hdr_patch.data(), 4);
+
+            out.seekp(end_pos, std::ios::beg);
+            std::string dd;
+            dd.reserve(24);
+            append_u32_le(dd, 0x08074b50u);
+            append_u32_le(dd, cur_entry.crc32_val);
+            append_u64_le(dd, cur_entry.compressed_size);
+            append_u64_le(dd, cur_entry.uncompressed_size);
+            out.write(dd.data(), static_cast<std::streamsize>(dd.size()));
+        } else {
+            std::string patch;
+            patch.reserve(12);
+            append_u32_le(patch, cur_entry.crc32_val);
+            append_u32_le(patch, static_cast<uint32_t>(cur_entry.compressed_size));
+            append_u32_le(patch, static_cast<uint32_t>(cur_entry.uncompressed_size));
+            out.seekp(static_cast<std::streamoff>(cur_entry.local_header_offset + 14ULL),
+                      std::ios::beg);
+            out.write(patch.data(), 12);
+            out.seekp(end_pos, std::ios::beg);
+        }
         if (!out) {
             return Error::make(ErrorCode::IoError, "回填 ZIP 本地文件头校验信息失败");
         }
@@ -392,42 +455,105 @@ struct XlsxWriter::Impl {
             "</styleSheet>";
         AURRY_TRY_VOID(write_small_entry("xl/styles.xml", kStylesXml));
 
-        // 6. 写入 Central Directory
-        const uint32_t cd_offset = static_cast<uint32_t>(out.tellp());
+        // 6. 写入 Central Directory（按需附带 ZIP64 Extra Field 0x0001）
+        auto cd_pos = out.tellp();
+        if (cd_pos < 0) {
+            return Error::make(ErrorCode::IoError, "获取 .xlsx 中央目录偏移失败");
+        }
+        const uint64_t cd_offset = static_cast<uint64_t>(static_cast<std::streamoff>(cd_pos));
         std::string cd;
-        cd.reserve(entries.size() * 80);
+        cd.reserve(entries.size() * 112);
         for (const auto& e : entries) {
+            const bool need_z64_uncomp = force_zip64 || e.uncompressed_size >= 0xFFFFFFFFULL;
+            const bool need_z64_comp = force_zip64 || e.compressed_size >= 0xFFFFFFFFULL;
+            const bool need_z64_offset = force_zip64 || e.local_header_offset >= 0xFFFFFFFFULL;
+            const bool need_z64_entry = need_z64_uncomp || need_z64_comp || need_z64_offset ||
+                                        e.lfh_has_zip64_extra || e.used_data_descriptor;
+
+            std::string extra;
+            if (need_z64_uncomp || need_z64_comp || need_z64_offset) {
+                const uint16_t z64_payload_len = static_cast<uint16_t>(
+                    (need_z64_uncomp ? 8u : 0u) + (need_z64_comp ? 8u : 0u) +
+                    (need_z64_offset ? 8u : 0u));
+                extra.reserve(4u + z64_payload_len);
+                append_u16_le(extra, 0x0001u);
+                append_u16_le(extra, z64_payload_len);
+                if (need_z64_uncomp) append_u64_le(extra, e.uncompressed_size);
+                if (need_z64_comp) append_u64_le(extra, e.compressed_size);
+                if (need_z64_offset) append_u64_le(extra, e.local_header_offset);
+            }
+
+            const uint16_t ver = need_z64_entry ? 45u : 20u;
+            const uint16_t flags = e.used_data_descriptor ? 0x0808u : 0x0800u;
             append_u32_le(cd, 0x02014b50u);
-            append_u16_le(cd, 20);      // version made by
-            append_u16_le(cd, 20);      // version needed
-            append_u16_le(cd, 0x0800u); // UTF-8 flag
+            append_u16_le(cd, ver);   // version made by
+            append_u16_le(cd, ver);   // version needed
+            append_u16_le(cd, flags); // UTF-8 flag (+ optional Data Descriptor)
             append_u16_le(cd, e.compression_method);
             append_u16_le(cd, 0x0000u);
             append_u16_le(cd, 0x5A21u);
             append_u32_le(cd, e.crc32_val);
-            append_u32_le(cd, e.compressed_size);
-            append_u32_le(cd, e.uncompressed_size);
+            append_u32_le(cd, need_z64_comp ? 0xFFFFFFFFu : static_cast<uint32_t>(e.compressed_size));
+            append_u32_le(cd, need_z64_uncomp ? 0xFFFFFFFFu : static_cast<uint32_t>(e.uncompressed_size));
             append_u16_le(cd, static_cast<uint16_t>(e.name.size()));
-            append_u16_le(cd, 0); // extra len
-            append_u16_le(cd, 0); // comment len
-            append_u16_le(cd, 0); // disk number
-            append_u16_le(cd, 0); // internal attrs
-            append_u32_le(cd, 0); // external attrs
-            append_u32_le(cd, e.local_header_offset);
+            append_u16_le(cd, static_cast<uint16_t>(extra.size())); // extra len
+            append_u16_le(cd, 0);                                   // comment len
+            append_u16_le(cd, 0);                                   // disk number
+            append_u16_le(cd, 0);                                   // internal attrs
+            append_u32_le(cd, 0);                                   // external attrs
+            append_u32_le(cd, need_z64_offset ? 0xFFFFFFFFu
+                                              : static_cast<uint32_t>(e.local_header_offset));
             cd += e.name;
+            cd += extra;
         }
         out.write(cd.data(), static_cast<std::streamsize>(cd.size()));
 
-        // 7. 写入 End of Central Directory (EOCD)
+        const uint64_t cd_size = static_cast<uint64_t>(cd.size());
+        const uint64_t cd_entries = static_cast<uint64_t>(entries.size());
+        const bool need_z64_eocd = force_zip64 || cd_entries >= 0xFFFFULL ||
+                                   cd_size >= 0xFFFFFFFFULL || cd_offset >= 0xFFFFFFFFULL;
+
+        // 7. 若达到 32 位 / 16 位上限或强制 ZIP64，写入 ZIP64 EOCD (56B) 与 ZIP64 EOCD Locator (20B)
+        if (need_z64_eocd) {
+            const uint64_t z64_eocd_offset = cd_offset + cd_size;
+            std::string z64;
+            z64.reserve(56 + 20);
+            // ZIP64 End of Central Directory Record (0x06064b50)
+            append_u32_le(z64, 0x06064b50u);
+            append_u64_le(z64, 44ULL);      // size of remaining ZIP64 EOCD record
+            append_u16_le(z64, 45u);        // version made by
+            append_u16_le(z64, 45u);        // version needed
+            append_u32_le(z64, 0u);         // disk number
+            append_u32_le(z64, 0u);         // disk with CD
+            append_u64_le(z64, cd_entries); // entries on this disk
+            append_u64_le(z64, cd_entries); // total entries
+            append_u64_le(z64, cd_size);    // size of CD
+            append_u64_le(z64, cd_offset);  // offset of CD
+            // ZIP64 End of Central Directory Locator (0x07064b50)
+            append_u32_le(z64, 0x07064b50u);
+            append_u32_le(z64, 0u);              // disk with ZIP64 EOCD
+            append_u64_le(z64, z64_eocd_offset); // relative offset of ZIP64 EOCD
+            append_u32_le(z64, 1u);              // total number of disks
+            out.write(z64.data(), static_cast<std::streamsize>(z64.size()));
+        }
+
+        // 8. 写入 End of Central Directory (EOCD)
+        const uint16_t eocd_entries =
+            (force_zip64 || cd_entries >= 0xFFFFULL) ? 0xFFFFu : static_cast<uint16_t>(cd_entries);
+        const uint32_t eocd_cd_size =
+            (force_zip64 || cd_size >= 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(cd_size);
+        const uint32_t eocd_cd_offset =
+            (force_zip64 || cd_offset >= 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(cd_offset);
+
         std::string eocd;
         eocd.reserve(22);
         append_u32_le(eocd, 0x06054b50u);
         append_u16_le(eocd, 0);
         append_u16_le(eocd, 0);
-        append_u16_le(eocd, static_cast<uint16_t>(entries.size()));
-        append_u16_le(eocd, static_cast<uint16_t>(entries.size()));
-        append_u32_le(eocd, static_cast<uint32_t>(cd.size()));
-        append_u32_le(eocd, cd_offset);
+        append_u16_le(eocd, eocd_entries);
+        append_u16_le(eocd, eocd_entries);
+        append_u32_le(eocd, eocd_cd_size);
+        append_u32_le(eocd, eocd_cd_offset);
         append_u16_le(eocd, 0);
         out.write(eocd.data(), static_cast<std::streamsize>(eocd.size()));
 
@@ -545,9 +671,14 @@ Result<void> XlsxWriter::write_row(const std::vector<CellValue>& row) {
             int32_t days = 0;
             if (parse_iso_date(cell.text, days)) {
                 double serial = unix_days_to_excel_serial_1900(days);
-                char num_buf[32];
-                std::snprintf(num_buf, sizeof(num_buf), "%.0f", serial);
-                impl_->raw_chunk_buf += "<c r=\"" + ref + "\" s=\"3\"><v>" + num_buf + "</v></c>";
+                if (serial <= 0.0) {
+                    // 1900-01-01 之前的历史日期不支持 Excel 1900 序列号，改写为文本单元格避免负数序列号损坏
+                    append_inline_str_cell(impl_->raw_chunk_buf, ref, cell.text, 2);
+                } else {
+                    char num_buf[32];
+                    std::snprintf(num_buf, sizeof(num_buf), "%.0f", serial);
+                    impl_->raw_chunk_buf += "<c r=\"" + ref + "\" s=\"3\"><v>" + num_buf + "</v></c>";
+                }
             } else {
                 append_inline_str_cell(impl_->raw_chunk_buf, ref, cell.text, 2);
             }
@@ -558,9 +689,14 @@ Result<void> XlsxWriter::write_row(const std::vector<CellValue>& row) {
             int64_t us = 0;
             if (parse_iso_timestamp(cell.text, us)) {
                 double serial = unix_micros_to_excel_serial_1900(us);
-                char num_buf[48];
-                std::snprintf(num_buf, sizeof(num_buf), "%.10f", serial);
-                impl_->raw_chunk_buf += "<c r=\"" + ref + "\" s=\"4\"><v>" + num_buf + "</v></c>";
+                if (serial < 1.0) {
+                    // 1900-01-01 00:00:00 之前的历史时间戳以 ISO 文本单元格保真输出
+                    append_inline_str_cell(impl_->raw_chunk_buf, ref, cell.text, 2);
+                } else {
+                    char num_buf[48];
+                    std::snprintf(num_buf, sizeof(num_buf), "%.10f", serial);
+                    impl_->raw_chunk_buf += "<c r=\"" + ref + "\" s=\"4\"><v>" + num_buf + "</v></c>";
+                }
             } else {
                 append_inline_str_cell(impl_->raw_chunk_buf, ref, cell.text, 2);
             }
@@ -625,6 +761,12 @@ void XlsxWriter::abort() {
     }
     std::error_code ec;
     std::filesystem::remove(std::filesystem::path(impl_->output_path), ec);
+}
+
+void XlsxWriter::set_force_zip64(bool enabled) noexcept {
+    if (impl_) {
+        impl_->force_zip64 = enabled;
+    }
 }
 
 } // namespace aurry

@@ -524,10 +524,370 @@ struct ParsedRow {
     bool has_any_value = false;
 };
 
+// ============================================================================
+// 有界内存共享字符串表：超过内存上限时自动溢写至 RAII 临时文件并提供分页缓存查询
+// ============================================================================
+
+class SharedStringTable {
+public:
+    static constexpr size_t kPageSize = 64 * 1024;
+    static constexpr size_t kMaxCachedPages = 32;
+
+    explicit SharedStringTable(size_t mem_cap_bytes = XlsxReader::kDefaultSharedStringMemoryCapBytes)
+        : mem_cap_bytes_(mem_cap_bytes) {}
+
+    ~SharedStringTable() { cleanup(); }
+
+    SharedStringTable(const SharedStringTable&) = delete;
+    SharedStringTable& operator=(const SharedStringTable&) = delete;
+
+    Result<void> push(std::string&& s) {
+        if (!spilled_) {
+            const size_t entry_bytes = s.size() + sizeof(std::string);
+            if (in_mem_bytes_ + entry_bytes > mem_cap_bytes_) {
+                AURRY_TRY_VOID(spill_to_disk());
+            } else {
+                in_mem_bytes_ += entry_bytes;
+                in_mem_.push_back(std::move(s));
+                return Result<void>::ok();
+            }
+        }
+        return append_spilled(s);
+    }
+
+    Result<void> finish_building() {
+        if (spilled_ && spill_out_.is_open()) {
+            spill_out_.flush();
+            if (!spill_out_) {
+                return Error::make(ErrorCode::IoError, "刷新 Excel 共享字符串溢写文件失败",
+                                   spill_path_.string());
+            }
+            spill_out_.close();
+        }
+        return Result<void>::ok();
+    }
+
+    [[nodiscard]] size_t size() const noexcept {
+        return spilled_ ? (offsets_.empty() ? 0 : offsets_.size() - 1) : in_mem_.size();
+    }
+
+    [[nodiscard]] bool is_spilled() const noexcept { return spilled_; }
+    [[nodiscard]] const std::filesystem::path& spill_path() const noexcept { return spill_path_; }
+
+    [[nodiscard]] std::string get(size_t idx) const {
+        if (!spilled_) {
+            return (idx < in_mem_.size()) ? in_mem_[idx] : std::string{};
+        }
+        if (idx + 1 >= offsets_.size()) {
+            return {};
+        }
+        const uint64_t start = offsets_[idx];
+        const uint64_t end = offsets_[idx + 1];
+        if (end <= start) {
+            return {};
+        }
+        const size_t len = static_cast<size_t>(end - start);
+        if (!ensure_reader_open()) {
+            return {};
+        }
+        if (len > kPageSize) {
+            std::string out(len, '\0');
+            spill_in_.clear();
+            spill_in_.seekg(static_cast<std::streamoff>(start), std::ios::beg);
+            spill_in_.read(out.data(), static_cast<std::streamsize>(len));
+            const auto got = static_cast<size_t>(spill_in_.gcount());
+            out.resize(got);
+            return out;
+        }
+
+        std::string out;
+        out.reserve(len);
+        uint64_t cur = start;
+        size_t rem = len;
+        while (rem > 0) {
+            const uint64_t page_id = cur / kPageSize;
+            const size_t page_off = static_cast<size_t>(cur % kPageSize);
+            const std::string& page = load_page(page_id);
+            if (page_off >= page.size()) {
+                break;
+            }
+            const size_t take = std::min(rem, page.size() - page_off);
+            out.append(page.data() + page_off, take);
+            cur += take;
+            rem -= take;
+        }
+        return out;
+    }
+
+private:
+    Result<void> spill_to_disk() {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::path tmp_dir = fs::temp_directory_path(ec);
+        if (ec || tmp_dir.empty()) {
+            return Error::make(ErrorCode::IoError, "无法获取共享字符串溢写临时目录", ec.message());
+        }
+        spill_path_ = tmp_dir / (generate_id("aurry_xlsx_sst") + ".bin");
+        spill_out_.open(spill_path_, std::ios::binary | std::ios::trunc);
+        if (!spill_out_) {
+            spill_path_.clear();
+            return Error::make(ErrorCode::IoError, "无法创建 Excel 共享字符串溢写文件");
+        }
+        offsets_.clear();
+        offsets_.reserve(in_mem_.size() + 64);
+        offsets_.push_back(0);
+        spill_write_offset_ = 0;
+
+        for (const auto& existing : in_mem_) {
+            AURRY_TRY_VOID(append_spilled(existing));
+        }
+        in_mem_.clear();
+        in_mem_.shrink_to_fit();
+        in_mem_bytes_ = 0;
+        spilled_ = true;
+        return Result<void>::ok();
+    }
+
+    Result<void> append_spilled(std::string_view sv) {
+        if (!sv.empty()) {
+            spill_out_.write(sv.data(), static_cast<std::streamsize>(sv.size()));
+            if (!spill_out_) {
+                return Error::make(ErrorCode::IoError, "写入 Excel 共享字符串溢写文件失败",
+                                   spill_path_.string());
+            }
+        }
+        spill_write_offset_ += sv.size();
+        offsets_.push_back(spill_write_offset_);
+        return Result<void>::ok();
+    }
+
+    bool ensure_reader_open() const {
+        if (spill_in_.is_open()) return true;
+        if (spill_path_.empty()) return false;
+        spill_in_.open(spill_path_, std::ios::binary);
+        return spill_in_.is_open();
+    }
+
+    const std::string& load_page(uint64_t page_id) const {
+        if (auto it = page_cache_.find(page_id); it != page_cache_.end()) {
+            return it->second;
+        }
+        if (page_cache_.size() >= kMaxCachedPages && !page_order_.empty()) {
+            const uint64_t victim = page_order_.front();
+            page_order_.erase(page_order_.begin());
+            page_cache_.erase(victim);
+        }
+        const uint64_t offset = page_id * kPageSize;
+        const size_t to_read = (offset < spill_write_offset_)
+                                   ? static_cast<size_t>(
+                                         std::min<uint64_t>(kPageSize, spill_write_offset_ - offset))
+                                   : 0;
+        std::string buf(to_read, '\0');
+        if (to_read > 0) {
+            spill_in_.clear();
+            spill_in_.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            spill_in_.read(buf.data(), static_cast<std::streamsize>(to_read));
+            buf.resize(static_cast<size_t>(spill_in_.gcount()));
+        }
+        page_order_.push_back(page_id);
+        auto [it, _] = page_cache_.emplace(page_id, std::move(buf));
+        return it->second;
+    }
+
+    void cleanup() noexcept {
+        if (spill_out_.is_open()) {
+            spill_out_.close();
+        }
+        if (spill_in_.is_open()) {
+            spill_in_.close();
+        }
+        if (!spill_path_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(spill_path_, ec);
+            spill_path_.clear();
+        }
+    }
+
+    size_t mem_cap_bytes_ = XlsxReader::kDefaultSharedStringMemoryCapBytes;
+    bool spilled_ = false;
+    std::vector<std::string> in_mem_;
+    size_t in_mem_bytes_ = 0;
+
+    std::filesystem::path spill_path_;
+    std::ofstream spill_out_;
+    mutable std::ifstream spill_in_;
+    std::vector<uint64_t> offsets_;
+    uint64_t spill_write_offset_ = 0;
+    mutable std::unordered_map<uint64_t, std::string> page_cache_;
+    mutable std::vector<uint64_t> page_order_;
+};
+
+// 从单个 <si>...</si> 内部 XML 提取纯文本（拼接所有 <t>，跳过 <rPh> 注音节点）
+[[nodiscard]] std::string parse_si_body(std::string_view body) {
+    std::string out;
+    size_t pos = 0;
+    const size_t n = body.size();
+    bool in_rph = false;
+    while (pos < n) {
+        size_t lt = body.find('<', pos);
+        if (lt == std::string_view::npos) break;
+        if (lt + 4 <= n && body.substr(lt, 4) == "<!--") {
+            size_t ec = body.find("-->", lt + 4);
+            if (ec == std::string_view::npos) break;
+            pos = ec + 3;
+            continue;
+        }
+        size_t gt = find_tag_close(body, lt + 1);
+        if (gt == std::string_view::npos) break;
+        std::string_view tag = body.substr(lt + 1, gt - lt - 1);
+        if (!tag.empty() && tag[0] == '/') {
+            auto ln = strip_xml_ns(tag.substr(1));
+            if (ln == "rPh") in_rph = false;
+            pos = gt + 1;
+            continue;
+        }
+        bool sc = (!tag.empty() && tag.back() == '/');
+        if (sc) tag.remove_suffix(1);
+        size_t sp = tag.find_first_of(" \t\r\n");
+        auto ln = strip_xml_ns(sp == std::string_view::npos ? tag : tag.substr(0, sp));
+        if (ln == "rPh") {
+            if (!sc) in_rph = true;
+            pos = gt + 1;
+        } else if (ln == "t" && !in_rph) {
+            if (sc) {
+                pos = gt + 1;
+            } else {
+                size_t close_t = body.find("</", gt + 1);
+                if (close_t == std::string_view::npos) break;
+                out += xml_unescape(body.substr(gt + 1, close_t - gt - 1));
+                size_t close_gt = body.find('>', close_t + 2);
+                pos = (close_gt == std::string_view::npos) ? n : close_gt + 1;
+            }
+        } else {
+            pos = gt + 1;
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] bool parse_decimal_literal_dims(std::string_view sv, size_t& int_digits,
+                                              size_t& frac_digits) noexcept {
+    if (sv.empty()) return false;
+    size_t i = 0;
+    if (sv[i] == '+' || sv[i] == '-') ++i;
+    if (i >= sv.size()) return false;
+
+    size_t total_digits = 0;
+    size_t leading_int_start = i;
+    bool seen_dot = false;
+    size_t frac = 0;
+    size_t int_end = sv.size();
+    for (; i < sv.size(); ++i) {
+        char c = sv[i];
+        if (c >= '0' && c <= '9') {
+            ++total_digits;
+            if (seen_dot) ++frac;
+        } else if (c == '.' && !seen_dot) {
+            seen_dot = true;
+            int_end = i;
+        } else {
+            return false;
+        }
+    }
+    if (total_digits == 0) return false;
+    size_t p = leading_int_start;
+    while (p + 1 < int_end && sv[p] == '0') ++p;
+    int_digits = (int_end > p) ? (int_end - p) : 1;
+    frac_digits = frac;
+    return true;
+}
+
+[[nodiscard]] bool parse_decimal_type_dims(std::string_view type_str, size_t& width,
+                                           size_t& scale) noexcept {
+    std::string up;
+    up.reserve(type_str.size());
+    for (char c : type_str) {
+        up.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+    }
+    if (up.rfind("DECIMAL(", 0) != 0 || up.back() != ')') return false;
+    std::string_view inner(up.data() + 8, up.size() - 9);
+    size_t comma = inner.find(',');
+    if (comma == std::string_view::npos) return false;
+    int64_t w = 0, s = 0;
+    if (!parse_int64_strict(inner.substr(0, comma), w) ||
+        !parse_int64_strict(inner.substr(comma + 1), s)) {
+        return false;
+    }
+    if (w < 1 || w > 38 || s < 0 || s > w) return false;
+    width = static_cast<size_t>(w);
+    scale = static_cast<size_t>(s);
+    return true;
+}
+
+[[nodiscard]] std::string compute_widened_decimal_type(std::string_view current_type,
+                                                       std::string_view literal) {
+    size_t int_d = 0, frac_d = 0;
+    if (!parse_decimal_literal_dims(literal, int_d, frac_d)) {
+        return "VARCHAR";
+    }
+    size_t cur_w = 18, cur_s = 2;
+    (void)parse_decimal_type_dims(current_type, cur_w, cur_s);
+    const size_t cur_i = (cur_w > cur_s) ? (cur_w - cur_s) : 1;
+    const size_t new_s = std::max(cur_s, frac_d);
+    const size_t new_i = std::max(cur_i, int_d);
+    const size_t new_w = new_i + new_s;
+    if (new_w > 38) {
+        return "VARCHAR";
+    }
+    return "DECIMAL(" + std::to_string(std::max<size_t>(new_w, cur_w)) + "," +
+           std::to_string(new_s) + ")";
+}
+
+void record_xlsx_drift(std::vector<XlsxTypeDrift>& drifts,
+                       size_t col_idx,
+                       const ColumnSchema& col,
+                       std::string target_type,
+                       int64_t row_num,
+                       std::string_view sample_val) {
+    for (auto& d : drifts) {
+        if (d.column_index == col_idx) {
+            if (d.widened_type == "VARCHAR") return;
+            if (target_type == "VARCHAR") {
+                d.widened_type = "VARCHAR";
+                return;
+            }
+            size_t w1 = 18, s1 = 2, w2 = 18, s2 = 2;
+            if (parse_decimal_type_dims(d.widened_type, w1, s1) &&
+                parse_decimal_type_dims(target_type, w2, s2)) {
+                const size_t ms = std::max(s1, s2);
+                const size_t mi = std::max(w1 - s1, w2 - s2);
+                const size_t mw = mi + ms;
+                if (mw > 38) {
+                    d.widened_type = "VARCHAR";
+                } else {
+                    d.widened_type =
+                        "DECIMAL(" + std::to_string(mw) + "," + std::to_string(ms) + ")";
+                }
+            } else {
+                d.widened_type = "VARCHAR";
+            }
+            return;
+        }
+    }
+    XlsxTypeDrift drift;
+    drift.column_index = col_idx;
+    drift.column_name = col.name;
+    drift.original_type = col.duckdb_type;
+    drift.widened_type = std::move(target_type);
+    drift.first_row_number = row_num;
+    drift.sample_value = std::string(sample_val.substr(0, 128));
+    drifts.push_back(std::move(drift));
+}
+
 // 从单个完整的 <row ...>...</row> 切片解析所有单元格（自动处理稀疏坐标与各类型）
 ParsedRow parse_worksheet_row(std::string_view row_xml,
                               uint64_t fallback_row_num,
-                              const std::vector<std::string>& shared_strings,
+                              const SharedStringTable& shared_strings,
                               const std::vector<NumFormatKind>& xf_formats,
                               bool date1904) {
     ParsedRow result;
@@ -727,7 +1087,7 @@ ParsedRow parse_worksheet_row(std::string_view row_xml,
             int64_t idx = -1;
             if (parse_int64_strict(val_str, idx) && idx >= 0 &&
                 static_cast<size_t>(idx) < shared_strings.size()) {
-                val_str = shared_strings[static_cast<size_t>(idx)];
+                val_str = shared_strings.get(static_cast<size_t>(idx));
             } else {
                 cell_is_null = true;
             }
@@ -800,9 +1160,12 @@ struct XlsxReader::Impl {
     ZipArchive zip;
     std::vector<XlsxSheetInfo> sheets;
     std::vector<std::string> sheet_paths; // 与 sheets 一一对应的 ZIP 条目路径
-    std::vector<std::string> shared_strings;
+    SharedStringTable shared_strings;
     std::vector<NumFormatKind> xf_formats;
     bool date1904 = false;
+
+    explicit Impl(size_t shared_strings_mem_cap_bytes)
+        : shared_strings(shared_strings_mem_cap_bytes) {}
 
     Result<void> parse_workbook_and_rels() {
         // 1. 解析 xl/_rels/workbook.xml.rels（如存在）
@@ -887,73 +1250,110 @@ struct XlsxReader::Impl {
         if (zip.find("xl/sharedStrings.xml") == nullptr) {
             return Result<void>::ok();
         }
-        AURRY_TRY(ss_xml, zip.extract_string("xl/sharedStrings.xml"));
 
-        size_t pos = 0;
-        const size_t n = ss_xml.size();
-        bool in_si = false;
-        bool in_rph = false;
-        std::string current;
+        std::string pending;
+        pending.reserve(128 * 1024);
+        size_t cursor = 0;
+        std::optional<Error> parse_error;
 
-        while (pos < n) {
-            size_t lt = ss_xml.find('<', pos);
-            if (lt == std::string::npos) break;
-            if (ss_xml.compare(lt, 4, "<!--") == 0) {
-                size_t ec = ss_xml.find("-->", lt + 4);
-                if (ec == std::string::npos) break;
-                pos = ec + 3;
-                continue;
+        auto compact = [&]() {
+            if (cursor > 0 && (cursor >= 32768 || cursor == pending.size())) {
+                pending.erase(0, cursor);
+                cursor = 0;
             }
-            size_t gt = find_tag_close(ss_xml, lt + 1);
-            if (gt == std::string::npos) break;
-            std::string_view tag = std::string_view(ss_xml).substr(lt + 1, gt - lt - 1);
+        };
 
-            if (!tag.empty() && tag[0] == '/') {
-                auto ln = strip_xml_ns(tag.substr(1));
-                if (ln == "si" && in_si) {
-                    shared_strings.push_back(std::move(current));
-                    current.clear();
-                    in_si = false;
-                } else if (ln == "rPh") {
-                    in_rph = false;
-                }
-                pos = gt + 1;
-                continue;
-            }
+        auto stream_res = zip.extract_stream(
+            "xl/sharedStrings.xml",
+            [&](const char* data, size_t len, uint64_t, uint64_t) -> bool {
+                pending.append(data, len);
+                while (cursor < pending.size()) {
+                    size_t lt = pending.find('<', cursor);
+                    if (lt == std::string::npos) {
+                        cursor = pending.size();
+                        compact();
+                        break;
+                    }
+                    if (lt + 1 >= pending.size()) {
+                        cursor = lt;
+                        compact();
+                        break;
+                    }
+                    if (pending.size() - lt >= 4 && pending.compare(lt, 4, "<!--") == 0) {
+                        size_t ec = pending.find("-->", lt + 4);
+                        if (ec == std::string::npos) {
+                            cursor = lt;
+                            compact();
+                            break;
+                        }
+                        cursor = ec + 3;
+                        continue;
+                    }
+                    size_t gt = find_tag_close(pending, lt + 1);
+                    if (gt == std::string::npos) {
+                        cursor = lt;
+                        compact();
+                        break;
+                    }
 
-            bool sc = (!tag.empty() && tag.back() == '/');
-            if (sc) tag.remove_suffix(1);
-            size_t sp = tag.find_first_of(" \t\r\n");
-            auto ln = strip_xml_ns(sp == std::string_view::npos ? tag : tag.substr(0, sp));
+                    std::string_view tag_body =
+                        std::string_view(pending).substr(lt + 1, gt - lt - 1);
+                    if (!tag_body.empty() && tag_body[0] == '/') {
+                        cursor = gt + 1;
+                        continue;
+                    }
+                    bool sc = (!tag_body.empty() && tag_body.back() == '/');
+                    std::string_view trimmed =
+                        sc ? tag_body.substr(0, tag_body.size() - 1) : tag_body;
+                    size_t sp = trimmed.find_first_of(" \t\r\n");
+                    std::string_view raw_name =
+                        (sp == std::string_view::npos) ? trimmed : trimmed.substr(0, sp);
+                    auto ln = strip_xml_ns(raw_name);
 
-            if (ln == "si") {
-                if (sc) {
-                    shared_strings.emplace_back();
-                } else {
-                    in_si = true;
-                    in_rph = false;
-                    current.clear();
+                    if (ln != "si") {
+                        cursor = gt + 1;
+                        continue;
+                    }
+
+                    if (sc) {
+                        auto pr = shared_strings.push(std::string{});
+                        if (!pr) {
+                            parse_error = pr.error();
+                            return false;
+                        }
+                        cursor = gt + 1;
+                        compact();
+                        continue;
+                    }
+
+                    std::string close_pat = "</" + std::string(raw_name) + ">";
+                    size_t close_pos = pending.find(close_pat, gt + 1);
+                    if (close_pos == std::string::npos) {
+                        cursor = lt;
+                        compact();
+                        break;
+                    }
+
+                    std::string text = parse_si_body(
+                        std::string_view(pending).substr(gt + 1, close_pos - gt - 1));
+                    auto pr = shared_strings.push(std::move(text));
+                    if (!pr) {
+                        parse_error = pr.error();
+                        return false;
+                    }
+                    cursor = close_pos + close_pat.size();
+                    compact();
                 }
-                pos = gt + 1;
-            } else if (ln == "rPh" && in_si) {
-                if (!sc) in_rph = true;
-                pos = gt + 1;
-            } else if (ln == "t" && in_si && !in_rph) {
-                if (sc) {
-                    pos = gt + 1;
-                } else {
-                    size_t close_t = ss_xml.find("</", gt + 1);
-                    if (close_t == std::string::npos) break;
-                    current += xml_unescape(
-                        std::string_view(ss_xml).substr(gt + 1, close_t - gt - 1));
-                    size_t close_gt = ss_xml.find('>', close_t + 2);
-                    pos = (close_gt == std::string::npos) ? n : close_gt + 1;
-                }
-            } else {
-                pos = gt + 1;
-            }
+                return true;
+            });
+
+        if (parse_error.has_value()) {
+            return *parse_error;
         }
-        return Result<void>::ok();
+        if (!stream_res.has_value()) {
+            return stream_res.error();
+        }
+        return shared_strings.finish_building();
     }
 
     Result<void> parse_styles() {
@@ -1188,8 +1588,9 @@ XlsxReader::~XlsxReader() = default;
 XlsxReader::XlsxReader(XlsxReader&&) noexcept = default;
 XlsxReader& XlsxReader::operator=(XlsxReader&&) noexcept = default;
 
-Result<XlsxReader> XlsxReader::open(std::string_view path) {
-    auto impl = std::make_unique<Impl>();
+Result<XlsxReader> XlsxReader::open(std::string_view path,
+                                    size_t shared_strings_mem_cap_bytes) {
+    auto impl = std::make_unique<Impl>(shared_strings_mem_cap_bytes);
     AURRY_TRY_VOID(impl->zip.open(path));
     AURRY_TRY_VOID(impl->parse_workbook_and_rels());
     AURRY_TRY_VOID(impl->parse_shared_strings());
@@ -1199,6 +1600,18 @@ Result<XlsxReader> XlsxReader::open(std::string_view path) {
 
 const std::vector<XlsxSheetInfo>& XlsxReader::sheets() const noexcept {
     return impl_->sheets;
+}
+
+bool XlsxReader::shared_strings_spilled() const noexcept {
+    return impl_ && impl_->shared_strings.is_spilled();
+}
+
+size_t XlsxReader::shared_string_count() const noexcept {
+    return impl_ ? impl_->shared_strings.size() : 0;
+}
+
+std::string XlsxReader::shared_strings_spill_path() const {
+    return impl_ ? impl_->shared_strings.spill_path().string() : std::string{};
 }
 
 Result<XlsxPreviewResult> XlsxReader::preview_sheet(
@@ -1287,16 +1700,89 @@ Result<int64_t> XlsxReader::stream_sheet_to_appender(
     const XlsxImportOptions& opts,
     const std::vector<ColumnSchema>& schema,
     IRowAppender& appender,
-    ProgressCallback on_progress) const {
+    ProgressCallback on_progress,
+    std::vector<XlsxTypeDrift>* out_drifts) const {
     if (schema.empty()) {
         return Error::make(ErrorCode::InvalidArgument, "目标工作表不包含任何有效列");
     }
     AURRY_TRY(sheet_idx, impl_->resolve_sheet_index(opts.sheet_name));
+    if (out_drifts != nullptr) {
+        out_drifts->clear();
+    }
 
     const uint64_t skip = static_cast<uint64_t>(std::max<int32_t>(0, opts.skip_rows));
     bool header_skipped = !opts.has_header;
     int64_t written_rows = 0;
+    int64_t scanned_rows = 0;
+    bool drift_detected = false;
     std::optional<Error> stream_error;
+
+    // 仅校验单个单元格是否与当前 schema 类型兼容（用于漂移后单遍扫描其余列/行）
+    auto inspect_cell_drift = [&](size_t c, std::string_view tv, int64_t row_num) {
+        if (out_drifts == nullptr || tv.empty()) return;
+        const auto cat = schema[c].category;
+        switch (cat) {
+            case LogicalCategory::Boolean:
+                if (!(tv == "true" || tv == "TRUE" || tv == "True" || tv == "1" ||
+                      tv == "false" || tv == "FALSE" || tv == "False" || tv == "0")) {
+                    record_xlsx_drift(*out_drifts, c, schema[c], "VARCHAR", row_num, tv);
+                }
+                break;
+            case LogicalCategory::Integer: {
+                int64_t iv = 0;
+                if (!parse_int64_strict(tv, iv)) {
+                    double dv = 0.0;
+                    if (!(parse_double_c(tv, dv) && std::trunc(dv) == dv &&
+                          dv >= -9007199254740992.0 && dv <= 9007199254740992.0)) {
+                        record_xlsx_drift(*out_drifts, c, schema[c], "VARCHAR", row_num, tv);
+                    }
+                }
+                break;
+            }
+            case LogicalCategory::Decimal: {
+                size_t int_d = 0, frac_d = 0;
+                if (!parse_decimal_literal_dims(tv, int_d, frac_d)) {
+                    record_xlsx_drift(*out_drifts, c, schema[c], "VARCHAR", row_num, tv);
+                } else {
+                    size_t cur_w = 18, cur_s = 2;
+                    if (parse_decimal_type_dims(schema[c].duckdb_type, cur_w, cur_s)) {
+                        const size_t cur_i = (cur_w > cur_s) ? (cur_w - cur_s) : 1;
+                        if (int_d > cur_i || frac_d > cur_s) {
+                            record_xlsx_drift(*out_drifts, c, schema[c],
+                                              compute_widened_decimal_type(schema[c].duckdb_type, tv),
+                                              row_num, tv);
+                        }
+                    }
+                }
+                break;
+            }
+            case LogicalCategory::Float: {
+                double dv = 0.0;
+                if (!parse_double_c(tv, dv)) {
+                    record_xlsx_drift(*out_drifts, c, schema[c], "VARCHAR", row_num, tv);
+                }
+                break;
+            }
+            case LogicalCategory::Date: {
+                int32_t days = 0;
+                int64_t us = 0;
+                if (!parse_iso_date(tv, days) && !parse_iso_timestamp(tv, us)) {
+                    record_xlsx_drift(*out_drifts, c, schema[c], "VARCHAR", row_num, tv);
+                }
+                break;
+            }
+            case LogicalCategory::Timestamp: {
+                int64_t us = 0;
+                int32_t days = 0;
+                if (!parse_iso_timestamp(tv, us) && !parse_iso_date(tv, days)) {
+                    record_xlsx_drift(*out_drifts, c, schema[c], "VARCHAR", row_num, tv);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    };
 
     AURRY_TRY_VOID(impl_->stream_rows(
         sheet_idx, [&](ParsedRow&& row, uint64_t comp_read, uint64_t comp_total) -> bool {
@@ -1308,6 +1794,21 @@ Result<int64_t> XlsxReader::stream_sheet_to_appender(
             }
             if (!header_skipped) {
                 header_skipped = true;
+                return true;
+            }
+            ++scanned_rows;
+            const int64_t cur_row_1based = static_cast<int64_t>(row.row_num_1based);
+
+            if (drift_detected) {
+                // 已检测到漂移：继续单遍扫描剩余行以一次性收集全部需拓宽列
+                for (size_t c = 0; c < schema.size(); ++c) {
+                    if (c >= row.cells.size() || row.is_null[c]) continue;
+                    const std::string& val = row.cells[c];
+                    size_t s = 0, e = val.size();
+                    while (s < e && (val[s] == ' ' || val[s] == '\t')) ++s;
+                    while (e > s && (val[e - 1] == ' ' || val[e - 1] == '\t')) --e;
+                    inspect_cell_drift(c, std::string_view(val.data() + s, e - s), cur_row_1based);
+                }
                 return true;
             }
 
@@ -1354,6 +1855,9 @@ Result<int64_t> XlsxReader::stream_sheet_to_appender(
                     }
 
                     Result<void> r = Result<void>::ok();
+                    bool cell_drifted = false;
+                    std::string widened_target = "VARCHAR";
+
                     switch (cat) {
                         case LogicalCategory::Boolean: {
                             if (tv == "true" || tv == "TRUE" || tv == "True" || tv == "1") {
@@ -1361,7 +1865,7 @@ Result<int64_t> XlsxReader::stream_sheet_to_appender(
                             } else if (tv == "false" || tv == "FALSE" || tv == "False" || tv == "0") {
                                 r = appender.append_bool(false);
                             } else {
-                                r = appender.append_null();
+                                cell_drifted = true;
                             }
                             break;
                         }
@@ -1371,23 +1875,28 @@ Result<int64_t> XlsxReader::stream_sheet_to_appender(
                                 r = appender.append_int64(iv);
                             } else {
                                 double dv = 0.0;
-                                if (parse_double_c(tv, dv) && std::trunc(dv) == dv) {
+                                if (parse_double_c(tv, dv) && std::trunc(dv) == dv &&
+                                    dv >= -9007199254740992.0 && dv <= 9007199254740992.0) {
                                     r = appender.append_int64(static_cast<int64_t>(dv));
                                 } else {
-                                    r = appender.append_null();
+                                    cell_drifted = true;
                                 }
                             }
                             break;
                         }
                         case LogicalCategory::Decimal: {
-                            // 优先使用精确字符串转入 DECIMAL，保留全部十进制精度；若失败则降级 double
-                            r = appender.append_varchar(tv);
-                            if (!r) {
-                                double dv = 0.0;
-                                if (parse_double_c(tv, dv)) {
-                                    r = appender.append_double(dv);
-                                } else {
-                                    r = appender.append_null();
+                            // 严格使用精确十进制字符串写入 DECIMAL，严禁降级为 double 丢失精度或静默置 NULL
+                            size_t int_d = 0, frac_d = 0;
+                            if (!parse_decimal_literal_dims(tv, int_d, frac_d)) {
+                                cell_drifted = true;
+                                widened_target = "VARCHAR";
+                            } else {
+                                r = appender.append_varchar(tv);
+                                if (!r) {
+                                    cell_drifted = true;
+                                    widened_target =
+                                        compute_widened_decimal_type(schema[c].duckdb_type, tv);
+                                    r = Result<void>::ok();
                                 }
                             }
                             break;
@@ -1397,7 +1906,7 @@ Result<int64_t> XlsxReader::stream_sheet_to_appender(
                             if (parse_double_c(tv, dv)) {
                                 r = appender.append_double(dv);
                             } else {
-                                r = appender.append_null();
+                                cell_drifted = true;
                             }
                             break;
                         }
@@ -1408,9 +1917,14 @@ Result<int64_t> XlsxReader::stream_sheet_to_appender(
                             } else {
                                 int64_t us = 0;
                                 if (parse_iso_timestamp(tv, us)) {
-                                    r = appender.append_date_days(static_cast<int32_t>(us / 86400000000LL));
+                                    constexpr int64_t kUsPerDay = 86400000000LL;
+                                    int64_t fl_days = us / kUsPerDay;
+                                    if (us % kUsPerDay < 0) {
+                                        --fl_days;
+                                    }
+                                    r = appender.append_date_days(static_cast<int32_t>(fl_days));
                                 } else {
-                                    r = appender.append_null();
+                                    cell_drifted = true;
                                 }
                             }
                             break;
@@ -1423,13 +1937,38 @@ Result<int64_t> XlsxReader::stream_sheet_to_appender(
                             } else if (parse_iso_date(tv, days)) {
                                 r = appender.append_timestamp_us(static_cast<int64_t>(days) * 86400000000LL);
                             } else {
-                                r = appender.append_null();
+                                cell_drifted = true;
                             }
                             break;
                         }
                         default:
                             r = appender.append_varchar(val);
                             break;
+                    }
+
+                    if (cell_drifted) {
+                        if (out_drifts != nullptr) {
+                            record_xlsx_drift(*out_drifts, c, schema[c], std::move(widened_target),
+                                              cur_row_1based, tv);
+                            drift_detected = true;
+                            // 顺便检查本行剩余列
+                            for (size_t rc = c + 1; rc < schema.size(); ++rc) {
+                                if (rc >= row.cells.size() || row.is_null[rc]) continue;
+                                const std::string& rv = row.cells[rc];
+                                size_t rs = 0, re = rv.size();
+                                while (rs < re && (rv[rs] == ' ' || rv[rs] == '\t')) ++rs;
+                                while (re > rs && (rv[re - 1] == ' ' || rv[re - 1] == '\t')) --re;
+                                inspect_cell_drift(rc, std::string_view(rv.data() + rs, re - rs),
+                                                   cur_row_1based);
+                            }
+                            return true;
+                        }
+                        stream_error = Error::make(
+                            ErrorCode::FormatError,
+                            "Excel 列类型不匹配，无法无损写入目标类型",
+                            schema[c].name + " (" + schema[c].duckdb_type + ") row " +
+                                std::to_string(cur_row_1based) + ": " + std::string(tv));
+                        return false;
                     }
                     if (!r) {
                         stream_error = r.error();
@@ -1460,6 +1999,9 @@ Result<int64_t> XlsxReader::stream_sheet_to_appender(
 
     if (stream_error.has_value()) {
         return *stream_error;
+    }
+    if (drift_detected) {
+        return int64_t{0};
     }
 
     return appender.finish();

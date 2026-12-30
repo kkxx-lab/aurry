@@ -92,6 +92,28 @@ struct TempFileGuard {
     return int64_t{0};
 }
 
+void write_csv_field(std::string& out, std::string_view field) {
+    bool needs_quote = false;
+    for (char c : field) {
+        if (c == ',' || c == '"' || c == '\n' || c == '\r') {
+            needs_quote = true;
+            break;
+        }
+    }
+    if (!needs_quote) {
+        out.append(field);
+        return;
+    }
+    out.push_back('"');
+    for (char c : field) {
+        if (c == '"') {
+            out.push_back('"');
+        }
+        out.push_back(c);
+    }
+    out.push_back('"');
+}
+
 } // namespace
 
 ExportService::ExportService(IQueryEngine* engine) : engine_(engine) {}
@@ -120,7 +142,7 @@ Result<ExportResult> ExportService::export_csv_with_encoding(
         return Error::make(ErrorCode::Cancelled, "用户已取消导出");
     }
 
-    // 零拷贝快速路径：纯 UTF-8（无 BOM）直接通过 DuckDB COPY 落盘到目标路径，免除临时文件与二次读写
+    // 零拷贝单遍快速路径：纯 UTF-8 直接通过 DuckDB COPY 落盘到目标路径
     if (encoding == FileEncoding::Utf8) {
         std::string copy_sql = "COPY (" + clean_sql + ") TO " + quote_literal(output_path) +
                                " (FORMAT CSV, HEADER " + (include_header ? "true" : "false") + ")";
@@ -134,7 +156,87 @@ Result<ExportResult> ExportService::export_csv_with_encoding(
         return ExportResult{std::string(output_path), rows_exported, elapsed_ms};
     }
 
-    // 使用 DuckDB COPY 单次高速导出 UTF-8 中间 CSV，再流式添加 BOM 或 iconv 转码为 GB18030/GBK
+    // 单遍无临时文件快速路径：UTF-8-BOM 直接通过 stream_query 流式写出 BOM + RFC 4180 CSV
+    if (encoding == FileEncoding::Utf8Bom) {
+        std::ofstream ofs(std::filesystem::path(output_path), std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return Error::make(ErrorCode::IoError, "无法创建 CSV 导出文件",
+                               std::string(output_path));
+        }
+        static constexpr char kUtf8Bom[3] = {'\xEF', '\xBB', '\xBF'};
+        ofs.write(kUtf8Bom, 3);
+        if (!ofs.good()) {
+            return Error::make(ErrorCode::IoError, "写入 UTF-8 BOM 失败",
+                               std::string(output_path));
+        }
+
+        std::string buf;
+        buf.reserve(256 * 1024);
+        int64_t rows_exported = 0;
+
+        auto flush_buf = [&]() -> Result<void> {
+            if (buf.empty()) return Result<void>::ok();
+            ofs.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+            buf.clear();
+            if (!ofs.good()) {
+                return Error::make(ErrorCode::IoError, "写入 CSV 数据失败",
+                                   std::string(output_path));
+            }
+            return Result<void>::ok();
+        };
+
+        auto stream_res = engine_->stream_query(
+            clean_sql,
+            [&](const std::vector<ColumnSchema>& cols) -> Result<void> {
+                if (!include_header) return Result<void>::ok();
+                for (size_t i = 0; i < cols.size(); ++i) {
+                    if (i > 0) buf.push_back(',');
+                    write_csv_field(buf, cols[i].name);
+                }
+                buf.push_back('\n');
+                return flush_buf();
+            },
+            [&](const std::vector<std::vector<CellValue>>& rows) -> Result<void> {
+                for (const auto& row : rows) {
+                    for (size_t i = 0; i < row.size(); ++i) {
+                        if (i > 0) buf.push_back(',');
+                        if (!row[i].is_null) {
+                            write_csv_field(buf, row[i].text);
+                        }
+                    }
+                    buf.push_back('\n');
+                    ++rows_exported;
+                    if (buf.size() >= 256 * 1024) {
+                        AURRY_TRY_VOID(flush_buf());
+                    }
+                }
+                if (on_progress && !on_progress(-1.0, "正在单遍流式写入 UTF-8-BOM CSV...")) {
+                    return Error::make(ErrorCode::Cancelled, "用户已取消导出");
+                }
+                return Result<void>::ok();
+            });
+        if (!stream_res.has_value()) {
+            ofs.close();
+            std::error_code ec;
+            std::filesystem::remove(std::filesystem::path(output_path), ec);
+            return stream_res.error();
+        }
+        AURRY_TRY_VOID(flush_buf());
+        ofs.flush();
+        if (!ofs.good()) {
+            return Error::make(ErrorCode::IoError, "刷新 CSV 导出文件失败",
+                               std::string(output_path));
+        }
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                .count();
+        if (on_progress) {
+            on_progress(1.0, "CSV 导出完成");
+        }
+        return ExportResult{std::string(output_path), rows_exported, elapsed_ms};
+    }
+
+    // 非 UTF-8 编码：通过 DuckDB COPY 单次高速导出 UTF-8 中间 CSV，再流式 iconv 转码为 GB18030/GBK/UTF-16（跳过无用行计数扫描）
     const auto tmp_dir = resolve_temp_dir(engine_);
     TempFileGuard tmp_guard{tmp_dir / (generate_id("aurry_exp_csv") + ".csv")};
 
@@ -147,7 +249,6 @@ Result<ExportResult> ExportService::export_csv_with_encoding(
         return Error::make(ErrorCode::Cancelled, "用户已取消导出");
     }
 
-    const bool prepend_bom = (encoding == FileEncoding::Utf8Bom);
     ProgressCallback sub_cb;
     if (on_progress) {
         sub_cb = [&](double p, std::string_view msg) -> bool {
@@ -155,10 +256,12 @@ Result<ExportResult> ExportService::export_csv_with_encoding(
         };
     }
 
-    AURRY_TRY(total_records, EncodingDetector::transcode_utf8_file_to_encoding(
-                                 tmp_guard.path.string(), output_path, encoding, prepend_bom,
-                                 sub_cb));
-    (void)total_records;
+    auto tr_res = EncodingDetector::transcode_utf8_file_to_encoding(
+        tmp_guard.path.string(), output_path, encoding, /*prepend_bom=*/false, sub_cb,
+        /*count_records=*/false);
+    if (!tr_res.has_value()) {
+        return tr_res.error();
+    }
 
     const double elapsed_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

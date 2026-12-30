@@ -45,10 +45,11 @@ public:
     [[nodiscard]] static Result<std::string> transcode_from_utf8(
         std::string_view utf8_text, FileEncoding target_encoding, bool include_bom = false);
 
-    // 流式将 UTF-8 源文件转码为目标编码文件（如 GB18030/GBK 导出，支持 UTF-8-BOM 写入与行计数）
+    // 流式将 UTF-8 源文件转码为目标编码文件（如 GB18030/GBK 导出，按需启用行计数避免多余字节扫描）
     [[nodiscard]] static Result<int64_t> transcode_utf8_file_to_encoding(
         std::string_view utf8_src_path, std::string_view dst_path, FileEncoding target_encoding,
-        bool prepend_bom = false, ProgressCallback on_progress = nullptr);
+        bool prepend_bom = false, ProgressCallback on_progress = nullptr,
+        bool count_records = false);
 
     // 严格校验是否为合法 UTF-8（is_truncated 允许末尾 1..3 字节不完整）
     [[nodiscard]] static bool is_valid_utf8(std::span<const uint8_t> data,

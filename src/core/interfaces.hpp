@@ -26,6 +26,7 @@ public:
     virtual Result<void> begin_row() = 0;
     virtual Result<void> append_null() = 0;
     virtual Result<void> append_varchar(std::string_view val) = 0;
+    virtual Result<void> append_blob(std::string_view val) = 0;
     virtual Result<void> append_int64(int64_t val) = 0;
     virtual Result<void> append_double(double val) = 0;
     virtual Result<void> append_bool(bool val) = 0;

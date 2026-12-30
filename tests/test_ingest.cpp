@@ -4,6 +4,7 @@
 #include "ingest/encoding_detector.hpp"
 #include "ingest/export_service.hpp"
 #include "ingest/ingest_factory.hpp"
+#include "ingest/ingest_service.hpp"
 #include "ingest/xlsx_reader.hpp"
 #include "ingest/xlsx_writer.hpp"
 #include "tests/test_harness.hpp"
@@ -1474,6 +1475,455 @@ void test_duckdb_sniff_csv_rejects_and_decimals(const fs::path& tmp) {
     }
 }
 
+// ============================================================================
+// 7. 加固专项测试（ZIP64 / pre-1900 / pre-1970 / SST 溢出 / XLSX 宽化 /
+//    SQLite BLOB & 漂移 / FolderBatch 单次嗅探 & 跨文件 ID 保护 / 单遍 CSV 导出）
+// ============================================================================
+void test_ingest_export_hardening(const fs::path& tmp) {
+    using namespace aurry;
+
+    auto engine = create_duckdb_engine();
+    AURRY_EXPECT_TRUE(engine->open_scratch().has_value());
+    auto ingest = create_ingest_service(engine.get());
+    ExportService exporter(engine.get());
+
+    // ------------------------------------------------------------------------
+    // 7.1 XlsxWriter ZIP64 强制模式：验证 ZIP64 EOCD/Locator 签名与 XlsxReader 往返
+    // ------------------------------------------------------------------------
+    {
+        fs::path z64_path = tmp / "forced_zip64.xlsx";
+        XlsxWriter writer(z64_path.string());
+        writer.set_force_zip64(true);
+
+        std::vector<ColumnSchema> cols = {
+            {"id", "BIGINT", LogicalCategory::Integer, false, false},
+            {"name", "VARCHAR", LogicalCategory::Text, true, false},
+            {"amount", "DECIMAL(18,2)", LogicalCategory::Decimal, true, false},
+        };
+        AURRY_EXPECT_TRUE(writer.begin_sheet("ZIP64表", cols, true).has_value());
+        for (int i = 1; i <= 25; ++i) {
+            std::vector<CellValue> row = {
+                CellValue{false, std::to_string(i), static_cast<double>(i)},
+                CellValue{false, "条目_" + std::to_string(i), std::nullopt},
+                CellValue{false, std::to_string(i) + ".50", static_cast<double>(i) + 0.50},
+            };
+            AURRY_EXPECT_TRUE(writer.write_row(row).has_value());
+        }
+        AURRY_EXPECT_TRUE(writer.end_sheet().has_value());
+        AURRY_EXPECT_TRUE(writer.finish().has_value());
+
+        // 检验 ZIP64 EOCD (0x06064b50) 与 ZIP64 EOCD Locator (0x07064b50) 存在
+        std::string raw_zip = read_bytes(z64_path);
+        const std::string sig_z64_eocd("\x50\x4b\x06\x06", 4);
+        const std::string sig_z64_loc("\x50\x4b\x06\x07", 4);
+        AURRY_EXPECT_TRUE(raw_zip.find(sig_z64_eocd) != std::string::npos);
+        AURRY_EXPECT_TRUE(raw_zip.find(sig_z64_loc) != std::string::npos);
+
+        // XlsxReader 往返校验
+        auto reader = XlsxReader::open(z64_path.string());
+        AURRY_EXPECT_TRUE(reader.has_value());
+        if (reader.has_value()) {
+            AURRY_EXPECT_EQ(reader->sheets().size(), static_cast<size_t>(1));
+            AURRY_EXPECT_EQ(reader->sheets()[0].name, std::string("ZIP64表"));
+            XlsxImportOptions opts;
+            auto prev = reader->preview_sheet(opts, 50);
+            AURRY_EXPECT_TRUE(prev.has_value());
+            AURRY_EXPECT_EQ(prev->sample_rows.size(), static_cast<size_t>(25));
+            AURRY_EXPECT_EQ(prev->sample_rows[0][1].text, std::string("条目_1"));
+            AURRY_EXPECT_EQ(prev->sample_rows[24][2].text, std::string("25.50"));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 7.2 XlsxWriter 1900 年之前日期/时间戳：写为 ISO inlineStr 文本单元格（样式 2），无负序列号
+    // ------------------------------------------------------------------------
+    {
+        fs::path pre1900_path = tmp / "pre1900_dates.xlsx";
+        XlsxWriter writer(pre1900_path.string());
+        std::vector<ColumnSchema> cols = {
+            {"d", "DATE", LogicalCategory::Date, true, false},
+            {"ts", "TIMESTAMP", LogicalCategory::Timestamp, true, false},
+        };
+        AURRY_EXPECT_TRUE(writer.begin_sheet("Dates", cols, true).has_value());
+        AURRY_EXPECT_TRUE(writer.write_row({
+            CellValue{false, "1899-12-31", std::nullopt},
+            CellValue{false, "1899-12-31 12:30:45", std::nullopt},
+        }).has_value());
+        AURRY_EXPECT_TRUE(writer.write_row({
+            CellValue{false, "1850-06-15", std::nullopt},
+            CellValue{false, "1900-01-01 00:00:00", std::nullopt},
+        }).has_value());
+        AURRY_EXPECT_TRUE(writer.write_row({
+            CellValue{false, "2025-03-14", std::nullopt},
+            CellValue{false, "2025-03-14 08:00:00", std::nullopt},
+        }).has_value());
+        AURRY_EXPECT_TRUE(writer.end_sheet().has_value());
+        AURRY_EXPECT_TRUE(writer.finish().has_value());
+
+        auto reader = XlsxReader::open(pre1900_path.string());
+        AURRY_EXPECT_TRUE(reader.has_value());
+        if (reader.has_value()) {
+            XlsxImportOptions opts;
+            auto prev = reader->preview_sheet(opts, 10);
+            AURRY_EXPECT_TRUE(prev.has_value());
+            AURRY_EXPECT_EQ(prev->sample_rows.size(), static_cast<size_t>(3));
+            AURRY_EXPECT_EQ(prev->sample_rows[0][0].text, std::string("1899-12-31"));
+            AURRY_EXPECT_EQ(prev->sample_rows[0][1].text, std::string("1899-12-31 12:30:45"));
+            AURRY_EXPECT_EQ(prev->sample_rows[1][0].text, std::string("1850-06-15"));
+            AURRY_EXPECT_EQ(prev->sample_rows[1][1].text, std::string("1900-01-01 00:00:00"));
+            AURRY_EXPECT_EQ(prev->sample_rows[2][0].text, std::string("2025-03-14"));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 7.3 XlsxReader pre-1970 非午夜时间戳转 Date（floor division 向负无穷取整）
+    //     以及 SharedStrings 流式磁盘溢出 + RAII 临时文件清理
+    // ------------------------------------------------------------------------
+    {
+        auto push_u16 = [](std::string& b, uint16_t v) {
+            b.push_back(static_cast<char>(v & 0xFF));
+            b.push_back(static_cast<char>((v >> 8) & 0xFF));
+        };
+        auto push_u32 = [](std::string& b, uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
+        };
+        auto make_store_zip = [&](const fs::path& out_path,
+                                  const std::vector<std::pair<std::string, std::string>>& files) {
+            std::string zip;
+            std::string cd;
+            for (const auto& [name, content] : files) {
+                uint32_t off = static_cast<uint32_t>(zip.size());
+                uint32_t crc = static_cast<uint32_t>(crc32(
+                    0L, reinterpret_cast<const Bytef*>(content.data()),
+                    static_cast<uInt>(content.size())));
+                uint32_t sz = static_cast<uint32_t>(content.size());
+                push_u32(zip, 0x04034b50u);
+                push_u16(zip, 20);
+                push_u16(zip, 0);
+                push_u16(zip, 0);
+                push_u16(zip, 0);
+                push_u16(zip, 0);
+                push_u32(zip, crc);
+                push_u32(zip, sz);
+                push_u32(zip, sz);
+                push_u16(zip, static_cast<uint16_t>(name.size()));
+                push_u16(zip, 0);
+                zip += name;
+                zip += content;
+
+                push_u32(cd, 0x02014b50u);
+                push_u16(cd, 20);
+                push_u16(cd, 20);
+                push_u16(cd, 0);
+                push_u16(cd, 0);
+                push_u16(cd, 0);
+                push_u16(cd, 0);
+                push_u32(cd, crc);
+                push_u32(cd, sz);
+                push_u32(cd, sz);
+                push_u16(cd, static_cast<uint16_t>(name.size()));
+                push_u16(cd, 0);
+                push_u16(cd, 0);
+                push_u16(cd, 0);
+                push_u16(cd, 0);
+                push_u32(cd, 0);
+                push_u32(cd, off);
+                cd += name;
+            }
+            uint32_t cd_off = static_cast<uint32_t>(zip.size());
+            zip += cd;
+            push_u32(zip, 0x06054b50u);
+            push_u16(zip, 0);
+            push_u16(zip, 0);
+            push_u16(zip, static_cast<uint16_t>(files.size()));
+            push_u16(zip, static_cast<uint16_t>(files.size()));
+            push_u32(zip, static_cast<uint32_t>(cd.size()));
+            push_u32(zip, cd_off);
+            push_u16(zip, 0);
+            write_bytes(out_path, zip);
+        };
+
+        // 构造包含 120 个共享字符串与 pre-1970 非午夜日期序列号 (25568.5 = 1969-12-31 12:00:00) 的 XLSX
+        std::string sst_xml = "<sst>";
+        sst_xml += "<si><t>label</t></si>";
+        sst_xml += "<si><t>dt</t></si>";
+        for (int i = 0; i < 120; ++i) {
+            sst_xml += "<si><t>SPILL_STR_" + std::to_string(i) + "_PAYLOAD_ABCDEF</t></si>";
+        }
+        sst_xml += "</sst>";
+
+        std::string sheet_xml = "<worksheet><sheetData>";
+        sheet_xml += "<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c></row>";
+        // 第 2 行: 1969-12-31 12:00:00 (Excel 1900 序列号 25568.5)
+        sheet_xml += "<row r=\"2\"><c r=\"A2\" t=\"s\"><v>2</v></c><c r=\"B2\" s=\"1\"><v>25568.5</v></c></row>";
+        // 第 3 行: 1969-12-30 23:00:00 (序列号 25567.9583333333)
+        sheet_xml += "<row r=\"3\"><c r=\"A3\" t=\"s\"><v>121</v></c><c r=\"B3\" s=\"1\"><v>25567.9583333333</v></c></row>";
+        sheet_xml += "</sheetData></worksheet>";
+
+        fs::path spill_xlsx = tmp / "sst_spill_pre1970.xlsx";
+        make_store_zip(spill_xlsx, {
+            {"xl/workbook.xml",
+             "<workbook><sheets><sheet name=\"S1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"},
+            {"xl/_rels/workbook.xml.rels",
+             "<Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>"},
+            {"xl/sharedStrings.xml", sst_xml},
+            {"xl/styles.xml",
+             "<styleSheet><cellXfs count=\"2\"><xf numFmtId=\"0\"/><xf numFmtId=\"14\"/></cellXfs></styleSheet>"},
+            {"xl/worksheets/sheet1.xml", sheet_xml},
+        });
+
+        fs::path spill_file_recorded;
+        {
+            // 使用极小内存上限 (128 字节) 强制触发磁盘溢出
+            auto reader = XlsxReader::open(spill_xlsx.string(), 128);
+            AURRY_EXPECT_TRUE(reader.has_value());
+            AURRY_EXPECT_TRUE(reader->shared_strings_spilled());
+            AURRY_EXPECT_EQ(reader->shared_string_count(), static_cast<size_t>(122));
+            spill_file_recorded = reader->shared_strings_spill_path();
+            AURRY_EXPECT_FALSE(spill_file_recorded.empty());
+            AURRY_EXPECT_TRUE(fs::exists(spill_file_recorded));
+
+            XlsxImportOptions opts;
+            auto prev = reader->preview_sheet(opts, 10);
+            AURRY_EXPECT_TRUE(prev.has_value());
+            AURRY_EXPECT_EQ(prev->sample_rows.size(), static_cast<size_t>(2));
+            AURRY_EXPECT_EQ(prev->sample_rows[0][0].text, std::string("SPILL_STR_0_PAYLOAD_ABCDEF"));
+            AURRY_EXPECT_EQ(prev->sample_rows[1][0].text, std::string("SPILL_STR_119_PAYLOAD_ABCDEF"));
+
+            // 流式写入 DuckDB DATE 列，验证 25568.5 -> 1969-12-31（而非截断成 1970-01-01）
+            std::vector<ColumnSchema> date_schema = {
+                {"label", "VARCHAR", LogicalCategory::Text, true, false},
+                {"dt", "DATE", LogicalCategory::Date, true, false},
+            };
+            auto app_res = engine->create_appender("pre1970_date_tbl", date_schema, true);
+            AURRY_EXPECT_TRUE(app_res.has_value());
+            auto streamed = reader->stream_sheet_to_appender(opts, date_schema, *app_res.value());
+            AURRY_EXPECT_TRUE(streamed.has_value());
+            AURRY_EXPECT_TRUE(app_res.value()->finish().has_value());
+
+            auto q = engine->execute_sync("SELECT label, CAST(dt AS VARCHAR) FROM pre1970_date_tbl");
+            AURRY_EXPECT_TRUE(q.has_value());
+            AURRY_EXPECT_EQ(q->rows.size(), static_cast<size_t>(2));
+            AURRY_EXPECT_EQ(q->rows[0][0].text, std::string("SPILL_STR_0_PAYLOAD_ABCDEF"));
+            AURRY_EXPECT_EQ(q->rows[0][1].text, std::string("1969-12-31"));
+            AURRY_EXPECT_EQ(q->rows[1][0].text, std::string("SPILL_STR_119_PAYLOAD_ABCDEF"));
+            AURRY_EXPECT_EQ(q->rows[1][1].text, std::string("1969-12-30"));
+        }
+        // XlsxReader 析构后溢出临时文件必须被确定性删除
+        AURRY_EXPECT_FALSE(fs::exists(spill_file_recorded));
+    }
+
+    // ------------------------------------------------------------------------
+    // 7.4 XLSX 超过 2,000 行采样窗口后的类型漂移：禁止静默变 NULL / DECIMAL 降级，
+    //     自动宽化重流并填充 ImportResult::warnings
+    // ------------------------------------------------------------------------
+    {
+        fs::path drift_xlsx = tmp / "post_sample_drift.xlsx";
+        XlsxWriter writer(drift_xlsx.string());
+        std::vector<ColumnSchema> cols = {
+            {"id", "BIGINT", LogicalCategory::Integer, false, false},
+            {"code_num", "VARCHAR", LogicalCategory::Text, true, false},
+            {"amt", "VARCHAR", LogicalCategory::Text, true, false},
+        };
+        AURRY_EXPECT_TRUE(writer.begin_sheet("Drift", cols, true).has_value());
+        // 前 2,010 行全部为整数与小精度小数，使 2,000 行采样推断为 BIGINT 与 DECIMAL
+        for (int i = 1; i <= 2010; ++i) {
+            AURRY_EXPECT_TRUE(writer.write_row({
+                CellValue{false, std::to_string(i), static_cast<double>(i)},
+                CellValue{false, std::to_string(100 + i), static_cast<double>(100 + i)},
+                CellValue{false, "12.34", 12.34},
+            }).has_value());
+        }
+        // 第 2,011 行：code_num 出现非数字字符串，amt 出现超高精度大额小数（24 位有效数字，超越 double 53-bit）
+        AURRY_EXPECT_TRUE(writer.write_row({
+            CellValue{false, "2011", 2011.0},
+            CellValue{false, "LATE_TEXT_VAL", std::nullopt},
+            CellValue{false, "12345678901234567890.1234", std::nullopt},
+        }).has_value());
+        AURRY_EXPECT_TRUE(writer.end_sheet().has_value());
+        AURRY_EXPECT_TRUE(writer.finish().has_value());
+
+        ImportRequest req;
+        req.path = drift_xlsx.string();
+        req.target_name = "xlsx_drift_tbl";
+        req.mode = ImportMode::ManagedTable;
+        auto imp = ingest->import_data(req);
+        AURRY_EXPECT_TRUE(imp.has_value());
+        AURRY_EXPECT_EQ(imp->row_count, int64_t{2011});
+        AURRY_EXPECT_FALSE(imp->warnings.empty());
+
+        auto q = engine->execute_sync(
+            "SELECT code_num, CAST(amt AS VARCHAR) FROM xlsx_drift_tbl WHERE id = 2011");
+        AURRY_EXPECT_TRUE(q.has_value());
+        AURRY_EXPECT_EQ(q->rows.size(), static_cast<size_t>(1));
+        AURRY_EXPECT_FALSE(q->rows[0][0].is_null);
+        AURRY_EXPECT_EQ(q->rows[0][0].text, std::string("LATE_TEXT_VAL"));
+        AURRY_EXPECT_EQ(q->rows[0][1].text, std::string("12345678901234567890.1234"));
+    }
+
+    // ------------------------------------------------------------------------
+    // 7.5 SQLite BLOB 保真 + 超过 200 行采样后的动态类型漂移宽化（不强制转 0/0.0）
+    // ------------------------------------------------------------------------
+    {
+        fs::path sq_path = tmp / "hardening_sqlite.db";
+        sqlite3* db = nullptr;
+        AURRY_EXPECT_EQ(sqlite3_open(sq_path.string().c_str(), &db), SQLITE_OK);
+        const char* ddl =
+            "CREATE TABLE mixed_t ("
+            "  id INTEGER,"
+            "  raw_blob BLOB,"
+            "  dyn_num INTEGER,"
+            "  dyn_real REAL"
+            ");";
+        AURRY_EXPECT_EQ(sqlite3_exec(db, ddl, nullptr, nullptr, nullptr), SQLITE_OK);
+        AURRY_EXPECT_EQ(sqlite3_exec(db, "BEGIN;", nullptr, nullptr, nullptr), SQLITE_OK);
+
+        const uint8_t blob_bytes[6] = {0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x00};
+        sqlite3_stmt* ins = nullptr;
+        AURRY_EXPECT_EQ(
+            sqlite3_prepare_v2(db, "INSERT INTO mixed_t VALUES (?, ?, ?, ?);", -1, &ins, nullptr),
+            SQLITE_OK);
+        // 前 210 行全为整型/浮点 + 原始 BLOB
+        for (int i = 1; i <= 210; ++i) {
+            sqlite3_reset(ins);
+            sqlite3_bind_int64(ins, 1, i);
+            sqlite3_bind_blob(ins, 2, blob_bytes, 6, SQLITE_STATIC);
+            sqlite3_bind_int64(ins, 3, i * 10);
+            sqlite3_bind_double(ins, 4, static_cast<double>(i) + 0.25);
+            AURRY_EXPECT_EQ(sqlite3_step(ins), SQLITE_DONE);
+        }
+        // 第 211 行：dyn_num 漂移为 SQLITE_TEXT，dyn_real 漂移为 SQLITE_TEXT
+        sqlite3_reset(ins);
+        sqlite3_bind_int64(ins, 1, 211);
+        sqlite3_bind_blob(ins, 2, blob_bytes, 6, SQLITE_STATIC);
+        sqlite3_bind_text(ins, 3, "N/A_CODE", -1, SQLITE_STATIC);
+        sqlite3_bind_text(ins, 4, "PENDING", -1, SQLITE_STATIC);
+        AURRY_EXPECT_EQ(sqlite3_step(ins), SQLITE_DONE);
+        sqlite3_finalize(ins);
+        AURRY_EXPECT_EQ(sqlite3_exec(db, "COMMIT;", nullptr, nullptr, nullptr), SQLITE_OK);
+        sqlite3_close(db);
+
+        // 预览中 BLOB 列应映射为 BLOB 类型，且样本以安全占位符 "<BLOB 6B>" 展示
+        auto prev = ingest->preview_file(sq_path.string(), {}, {}, 5);
+        AURRY_EXPECT_TRUE(prev.has_value());
+        AURRY_EXPECT_EQ(prev->columns[1].duckdb_type, std::string("BLOB"));
+        AURRY_EXPECT_EQ(prev->sample_rows[0][1].text, std::string("<BLOB 6B>"));
+
+        // 导入后验证：raw_blob 在 DuckDB 中为 BLOB 且字节完全一致；dyn_num/dyn_real 宽化为 VARCHAR 且保留文本值
+        ImportRequest imp_req;
+        imp_req.path = sq_path.string();
+        imp_req.sub_table_name = "mixed_t";
+        imp_req.target_name = "sqlite_hardened_tbl";
+        imp_req.mode = ImportMode::ManagedTable;
+        auto imp = ingest->import_data(imp_req);
+        AURRY_EXPECT_TRUE(imp.has_value());
+        AURRY_EXPECT_EQ(imp->row_count, int64_t{211});
+        AURRY_EXPECT_FALSE(imp->warnings.empty());
+
+        auto desc = engine->describe_sql("SELECT * FROM sqlite_hardened_tbl");
+        AURRY_EXPECT_TRUE(desc.has_value());
+        AURRY_EXPECT_EQ((*desc)[1].duckdb_type, std::string("BLOB"));
+        AURRY_EXPECT_EQ((*desc)[2].duckdb_type, std::string("VARCHAR"));
+        AURRY_EXPECT_EQ((*desc)[3].duckdb_type, std::string("VARCHAR"));
+
+        auto q = engine->execute_sync(
+            "SELECT octet_length(raw_blob), hex(raw_blob), dyn_num, dyn_real "
+            "FROM sqlite_hardened_tbl WHERE id = 211");
+        AURRY_EXPECT_TRUE(q.has_value());
+        AURRY_EXPECT_EQ(q->rows.size(), static_cast<size_t>(1));
+        AURRY_EXPECT_EQ(q->rows[0][0].text, std::string("6"));
+        AURRY_EXPECT_EQ(q->rows[0][1].text, std::string("00DEADBEEF00"));
+        AURRY_EXPECT_EQ(q->rows[0][2].text, std::string("N/A_CODE"));
+        AURRY_EXPECT_EQ(q->rows[0][3].text, std::string("PENDING"));
+    }
+
+    // ------------------------------------------------------------------------
+    // 7.6 FolderBatch 混合编码（UTF-8 + GBK）：单次嗅探缓存 + 跨文件 protect_long_ids 统一保护
+    // ------------------------------------------------------------------------
+    {
+        fs::path mix_dir = tmp / "folder_mixed_enc_id";
+        fs::create_directories(mix_dir);
+
+        // 文件 1 (UTF-8)：code 列全是普通短数字（单文件嗅探不会触发前导零保护）
+        write_bytes(mix_dir / "a_utf8.csv",
+                    "code,city,amt\n100,北京,10.50\n200,上海,20.50\n");
+
+        // 文件 2 (GBK)：code 列包含带前导零的长编码 "0001234567890123"
+        std::string gbk_utf8 = "code,city,amt\n0001234567890123,成都,30.50\n";
+        auto gbk_bytes = EncodingDetector::transcode_from_utf8(gbk_utf8, FileEncoding::Gb18030);
+        AURRY_EXPECT_TRUE(gbk_bytes.has_value());
+        write_bytes(mix_dir / "b_gbk.csv", *gbk_bytes);
+
+        IngestService::reset_csv_sniff_count_for_test();
+
+        ImportRequest req;
+        req.path = mix_dir.string();
+        req.target_name = "folder_mixed_id_tbl";
+        req.format = SourceFormat::FolderBatch;
+        req.mode = ImportMode::ManagedTable;
+        req.folder.glob_pattern = "*.csv";
+        req.folder.csv_options.protect_long_ids = true;
+        auto imp = ingest->import_data(req);
+        AURRY_EXPECT_TRUE(imp.has_value());
+        AURRY_EXPECT_EQ(imp->row_count, int64_t{3});
+
+        // 2 个 CSV 文件，每个文件最多嗅探 1 次（总计 == 2）
+        AURRY_EXPECT_EQ(IngestService::csv_sniff_count_for_test(), int64_t{2});
+
+        // 跨文件统一保护：code 必须为 VARCHAR，且前导零完整保留
+        auto desc = engine->describe_sql("SELECT code FROM folder_mixed_id_tbl");
+        AURRY_EXPECT_TRUE(desc.has_value());
+        AURRY_EXPECT_EQ((*desc)[0].duckdb_type, std::string("VARCHAR"));
+
+        auto q = engine->execute_sync(
+            "SELECT code FROM folder_mixed_id_tbl WHERE city = '成都'");
+        AURRY_EXPECT_TRUE(q.has_value());
+        AURRY_EXPECT_EQ(q->rows.size(), static_cast<size_t>(1));
+        AURRY_EXPECT_EQ(q->rows[0][0].text, std::string("0001234567890123"));
+    }
+
+    // ------------------------------------------------------------------------
+    // 7.7 单遍 CSV 导出（Utf8Bom 无临时文件 + transcode count_records 开关）
+    // ------------------------------------------------------------------------
+    {
+        AURRY_EXPECT_TRUE(engine->execute_ddl(
+            "CREATE TABLE exp_single_pass (id INT, note VARCHAR);"
+            "INSERT INTO exp_single_pass VALUES (1, 'hello, \"world\"'), (2, NULL), (3, '中文行');"
+        ).has_value());
+
+        fs::path bom_out = tmp / "single_pass_bom.csv";
+        auto r_bom = exporter.export_csv_with_encoding(
+            "SELECT * FROM exp_single_pass ORDER BY id", bom_out.string(),
+            FileEncoding::Utf8Bom, true);
+        AURRY_EXPECT_TRUE(r_bom.has_value());
+        AURRY_EXPECT_EQ(r_bom->rows_exported, int64_t{3});
+
+        std::string bom_bytes = read_bytes(bom_out);
+        AURRY_EXPECT_TRUE(bom_bytes.size() >= 3);
+        AURRY_EXPECT_EQ(static_cast<unsigned char>(bom_bytes[0]), static_cast<unsigned char>(0xEF));
+        AURRY_EXPECT_EQ(static_cast<unsigned char>(bom_bytes[1]), static_cast<unsigned char>(0xBB));
+        AURRY_EXPECT_EQ(static_cast<unsigned char>(bom_bytes[2]), static_cast<unsigned char>(0xBF));
+        AURRY_EXPECT_TRUE(bom_bytes.find("\"hello, \"\"world\"\"\"") != std::string::npos);
+
+        // 验证 transcode_utf8_file_to_encoding count_records=false 跳过记录计数扫描返回 0，
+        // count_records=true 精确返回记录数
+        fs::path src_utf8 = tmp / "tr_src.csv";
+        fs::path dst_gbk_nocount = tmp / "tr_dst_nocount.csv";
+        fs::path dst_gbk_count = tmp / "tr_dst_count.csv";
+        write_bytes(src_utf8, "a,b\n1,北京\n2,上海\n");
+
+        auto rc0 = EncodingDetector::transcode_utf8_file_to_encoding(
+            src_utf8.string(), dst_gbk_nocount.string(), FileEncoding::Gb18030, false, {}, false);
+        AURRY_EXPECT_TRUE(rc0.has_value());
+        AURRY_EXPECT_EQ(*rc0, int64_t{0});
+
+        auto rc1 = EncodingDetector::transcode_utf8_file_to_encoding(
+            src_utf8.string(), dst_gbk_count.string(), FileEncoding::Gb18030, false, {}, true);
+        AURRY_EXPECT_TRUE(rc1.has_value());
+        AURRY_EXPECT_EQ(*rc1, int64_t{3});
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1484,5 +1934,6 @@ int main() {
     test_xlsx_shared_strings_and_1904_dates(scope.dir);
     test_full_ingest_and_export_with_real_engine(scope.dir);
     test_duckdb_sniff_csv_rejects_and_decimals(scope.dir);
+    test_ingest_export_hardening(scope.dir);
     return aurry_test_summary("test_ingest");
 }
