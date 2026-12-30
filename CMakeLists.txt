@@ -144,6 +144,7 @@ target_link_libraries(aurry_ingest
 add_library(aurry_ui_grid STATIC
     src/ui/theme/embedded_resources.hpp
     src/ui/theme/embedded_resources.cpp
+    src/ui/theme/o3_palette.hpp
     src/ui/theme/theme_manager.hpp
     src/ui/theme/theme_manager.cpp
     src/ui/theme/aurry_controls.hpp

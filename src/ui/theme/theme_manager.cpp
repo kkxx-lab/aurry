@@ -3,6 +3,7 @@
 #include "ui/common/hidpi_paint.hpp"
 #include "ui/theme/aurry_icons.hpp"
 #include "ui/theme/embedded_resources.hpp"
+#include "ui/theme/o3_palette.hpp"
 
 #include <QAbstractSpinBox>
 #include <QApplication>
@@ -187,7 +188,7 @@ void AurryCraftStyle::drawPrimitive(PrimitiveElement element, const QStyleOption
                 painter->setPen(Qt::NoPen);
                 painter->drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 4.0, 4.0);
 
-                const QColor markCol = enabled ? QColor("#FFFFFF") : pal.bg_surface;
+                const QColor markCol = enabled ? o3::toColor(o3::kWhite) : pal.bg_surface;
                 painter->setPen(QPen(markCol, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
                 painter->setBrush(Qt::NoBrush);
                 if (partial) {
@@ -234,7 +235,7 @@ void AurryCraftStyle::drawPrimitive(PrimitiveElement element, const QStyleOption
 
                 // Crisp centered HiDPI inner dot (eliminates blurry QSS border-blob artifacts)
                 painter->setPen(Qt::NoPen);
-                painter->setBrush(enabled ? QColor("#FFFFFF") : pal.bg_surface);
+                painter->setBrush(enabled ? o3::toColor(o3::kWhite) : pal.bg_surface);
                 const qreal dotR = std::max(2.2, side * 0.19);
                 painter->drawEllipse(r.center(), dotR, dotR);
             } else {
@@ -500,7 +501,6 @@ ThemeManager& ThemeManager::instance() {
 ThemeManager::ThemeManager(QObject* parent) : QObject(parent) {
     (void)initializeEmbeddedResources();
     QPixmapCache::setCacheLimit(16384); // 16 MB HiDPI vector icon & brand-mark cache budget
-    rebuildPalette();
     ensureCraftStyleInstalled(qApp);
 }
 
@@ -524,103 +524,113 @@ void ThemeManager::applyToApplication(QApplication* app) {
     ensureCraftStyleInstalled(app);
     if (!app) return;
 
+    const auto& p = palette();
     QPalette appPal;
-    appPal.setColor(QPalette::Window, palette_.bg_canvas);
-    appPal.setColor(QPalette::WindowText, palette_.text_primary);
-    appPal.setColor(QPalette::Base, palette_.bg_surface);
-    appPal.setColor(QPalette::AlternateBase, palette_.bg_surface);
-    appPal.setColor(QPalette::ToolTipBase, palette_.bg_popover);
-    appPal.setColor(QPalette::ToolTipText, palette_.text_primary);
-    appPal.setColor(QPalette::Text, palette_.text_primary);
-    appPal.setColor(QPalette::Button, palette_.bg_surface);
-    appPal.setColor(QPalette::ButtonText, palette_.text_primary);
-    appPal.setColor(QPalette::Highlight, palette_.bg_selection);
-    appPal.setColor(QPalette::HighlightedText, palette_.text_primary);
-    appPal.setColor(QPalette::PlaceholderText, palette_.text_muted);
-    appPal.setColor(QPalette::Disabled, QPalette::Text, palette_.text_faint);
-    appPal.setColor(QPalette::Disabled, QPalette::ButtonText, palette_.text_faint);
+    appPal.setColor(QPalette::Window, p.bg_canvas);
+    appPal.setColor(QPalette::WindowText, p.text_primary);
+    appPal.setColor(QPalette::Base, p.bg_surface);
+    appPal.setColor(QPalette::AlternateBase, p.bg_surface);
+    appPal.setColor(QPalette::ToolTipBase, p.bg_popover);
+    appPal.setColor(QPalette::ToolTipText, p.text_primary);
+    appPal.setColor(QPalette::Text, p.text_primary);
+    appPal.setColor(QPalette::Button, p.bg_surface);
+    appPal.setColor(QPalette::ButtonText, p.text_primary);
+    appPal.setColor(QPalette::Highlight, p.bg_selection);
+    appPal.setColor(QPalette::HighlightedText, p.text_primary);
+    appPal.setColor(QPalette::PlaceholderText, p.text_muted);
+    appPal.setColor(QPalette::Disabled, QPalette::Text, p.text_faint);
+    appPal.setColor(QPalette::Disabled, QPalette::ButtonText, p.text_faint);
     app->setPalette(appPal);
     app->setFont(uiFont(13));
     app->setStyleSheet(buildStylesheet());
 }
 
-void ThemeManager::rebuildPalette() {
-    // Aurry v5 Light — Direction 2A "Alabaster-Zinc & Obsidian Ink + Cobalt-Iris"
-    // OKLCH 100% sRGB in-gamut, 100% WCAG AA/AAA (>= 4.53:1 across surface/chrome/tinted fills)
-    palette_ = ThemePalette{
-        .bg_canvas = QColor("#F4F5F7"),
-        .bg_surface = QColor("#FFFFFF"),
-        .bg_subtle = QColor("#F8F9FB"),
-        .bg_hover = QColor("#EFEFF3"),
-        .bg_selection = QColor("#EAEFF8"),
-        .border_hairline = QColor("#E5E7EB"),
-        .border_strong = QColor("#C5C9D3"),
-        .text_primary = QColor("#111318"),
-        .text_secondary = QColor("#4B505A"),
-        .text_muted = QColor("#6A6D73"),
-        .accent = QColor("#2E60DA"),
-        .accent_hover = QColor("#1F4EC4"),
-        .accent_subtle = QColor("#EEF3FD"),
-        .semantic_added = QColor("#12805C"),
-        .semantic_added_bg = QColor("#EDF8F3"),
-        .semantic_changed = QColor("#A85E08"),
-        .semantic_changed_bg = QColor("#FDF6EC"),
-        .semantic_removed = QColor("#C43342"),
-        .semantic_removed_bg = QColor("#FDF0F2"),
-        .sparkline_bar = QColor("#848A96"),
-        .sparkline_bar_hover = QColor("#2E60DA"),
-        .null_bar = QColor("#C97C24"),
-        .bg_chrome = QColor("#F4F5F7"),
-        .bg_recessed = QColor("#ECEEF2"),
-        .bg_elevated = QColor("#FFFFFF"),
-        .bg_popover = QColor("#FFFFFF"),
-        .bg_pressed = QColor("#E3E5EB"),
-        .border_control = QColor("#D5D8DF"),
-        .grid_line = QColor("#F0F2F5"),
-        .specular_top = QColor(255, 255, 255, 190),
-        .text_faint = QColor("#9BA0A8"),
-        .primary_bg = QColor("#13161B"),
-        .primary_hover = QColor("#232730"),
-        .primary_fg = QColor("#FFFFFF"),
+const ThemePalette& ThemeManager::palette() const noexcept {
+    // Immutable Financial Times Origami O3 Core Light palette (100% WCAG AA >= 4.5:1 text & semantic contrast)
+    static const ThemePalette kO3Palette{
+        .bg_canvas = o3::toColor(o3::kPaper),
+        .bg_surface = o3::toColor(o3::kWhite),
+        .bg_subtle = o3::toColor(o3::kPaper),
+        .bg_hover = o3::toColor(o3::kBlack5),
+        .bg_selection = o3::toColor(o3::kSky),
+        .border_hairline = o3::toColor(o3::kBlack20),
+        .border_strong = o3::toColor(o3::kBlack30),
+        .text_primary = o3::toColor(o3::kBlack80),
+        .text_secondary = o3::toColor(o3::kBlack70),
+        .text_muted = o3::toColor(o3::kBlack60),
+        .accent = o3::toColor(o3::kTeal),
+        .accent_hover = o3::toColor(o3::kTeal40),
+        .accent_subtle = o3::toColor(o3::kTeal100),
+        .semantic_added = o3::toColor(o3::kJade40),
+        .semantic_added_bg = o3::toColor(o3::kJade100),
+        .semantic_changed = o3::toColor(o3::kMandarin40),
+        .semantic_changed_bg = o3::toColor(o3::kMandarin100),
+        .semantic_removed = o3::toColor(o3::kClaret),
+        .semantic_removed_bg = o3::toColor(o3::kClaret100),
+        .sparkline_bar = o3::toColor(o3::kBlack60),
+        .sparkline_bar_hover = o3::toColor(o3::kTeal),
+        .null_bar = o3::toColor(o3::kMandarin),
+        .bg_chrome = o3::toColor(o3::kPaper),
+        .bg_recessed = o3::toColor(o3::kWheat),
+        .bg_elevated = o3::toColor(o3::kWhite),
+        .bg_popover = o3::toColor(o3::kWhite),
+        .bg_pressed = o3::toColor(o3::kBlack10),
+        .border_control = o3::toColor(o3::kBlack20),
+        .grid_line = o3::toColor(o3::kBlack10),
+        .specular_top = o3::toColor(o3::kSpecularTop),
+        .text_faint = o3::toColor(o3::kBlack60),
+        .primary_bg = o3::toColor(o3::kSlate),
+        .primary_hover = o3::toColor(o3::kBlack90),
+        .primary_fg = o3::toColor(o3::kWhite),
         .chart_series = {
-            QColor("#2E60DA"), // 0: Cobalt-Iris
-            QColor("#228676"), // 1: Crisp Mineral Teal
-            QColor("#CC7219"), // 2: Clean Amber
-            QColor("#C43D4D"), // 3: Modern Coral-Crimson
-            QColor("#8459BB"), // 4: Muted Orchid-Slate
-            QColor("#767B82"), // 5: Cool Graphite
+            o3::toColor(o3::kTeal),     // 0: Origami Teal
+            o3::toColor(o3::kOxford),   // 1: Origami Oxford
+            o3::toColor(o3::kMandarin), // 2: Origami Mandarin (non-text chart fill/bar)
+            o3::toColor(o3::kClaret),   // 3: Origami Claret
+            o3::toColor(o3::kVelvet),   // 4: Origami Velvet
+            o3::toColor(o3::kJade),     // 5: Origami Jade (non-text chart fill/bar)
         },
-        .border_accent = QColor(46, 96, 218, 71),
-        .primary_top = QColor("#1A1E25"),
-        .primary_bottom = QColor("#0F1217"),
-        .primary_border = QColor("#0B0D12"),
-        .primary_shadow = QColor(0, 0, 0, 0),
-        .control_top = QColor("#FFFFFF"),
-        .control_bottom = QColor("#FAFBFD"),
-        .ambient_glow = QColor(0, 0, 0, 0),
-        .shadow_color = QColor("#0F1216"),
+        .border_accent = o3::toColor(o3::kTealFocusRing),
+        .primary_top = o3::toColor(o3::kSlate),
+        .primary_bottom = o3::toColor(o3::kBlack90),
+        .primary_border = o3::toColor(o3::kBlack90),
+        .primary_shadow = o3::toColor(o3::kTransparent),
+        .control_top = o3::toColor(o3::kWhite),
+        .control_bottom = o3::toColor(o3::kPaper),
+        .ambient_glow = o3::toColor(o3::kTransparent),
+        .shadow_color = o3::toColor(o3::kBlack90),
         .chart_ramp = {
-            QColor("#2E60DA"), // Rank #1 Cobalt-Iris Focus
-            QColor("#5F86D0"),
-            QColor("#8CA6D0"),
-            QColor("#B6BBC2"), // Below-Focus Cool-Zinc
-            QColor("#D5D9E2"),
+            o3::toColor(o3::kTeal),     // Rank #1 Origami Teal Focus
+            o3::toColor(o3::kOxford),
+            o3::toColor(o3::kOxford50),
+            o3::toColor(o3::kBlack30),
+            o3::toColor(o3::kBlack20),
         },
-        .data_bar_neutral = QColor("#D5D9E2"),
-        .sql_function = QColor("#6755A5"),
+        .data_bar_neutral = o3::toColor(o3::kBlack20),
+        .sql_function = o3::toColor(o3::kVelvet),
     };
+    return kO3Palette;
 }
 
 QString ThemeManager::buildStylesheet() const {
-    const auto& p = palette_;
+    const auto& p = palette();
 
-    const QString dangerHover = QStringLiteral("#FCE2E5");
+    const auto formatCssRgba = [](QRgb rgba) -> QString {
+        const double alpha = static_cast<double>(qAlpha(rgba)) / 255.0;
+        return QStringLiteral("rgba(%1, %2, %3, %4)")
+            .arg(qRed(rgba))
+            .arg(qGreen(rgba))
+            .arg(qBlue(rgba))
+            .arg(QString::number(alpha, 'f', 2));
+    };
+
+    const QString dangerHover = o3::toColor(o3::kClaret100).name();
     const QString dangerPrimaryBg = p.semantic_removed.name();
-    const QString dangerPrimaryHover = QStringLiteral("#AD2736");
-    const QString dangerPrimaryBorder = QStringLiteral("#99222F");
-    const QString dangerPrimaryFg = QStringLiteral("#FFFFFF");
-    const QString scrollHandle = QStringLiteral("rgba(17, 19, 24, 0.16)");
-    const QString scrollHandleHover = QStringLiteral("rgba(17, 19, 24, 0.30)");
+    const QString dangerPrimaryHover = o3::toColor(o3::kClaret40).name();
+    const QString dangerPrimaryBorder = o3::toColor(o3::kClaret40).name();
+    const QString dangerPrimaryFg = o3::toColor(o3::kWhite).name();
+    const QString scrollHandle = formatCssRgba(o3::kScrollHandle);
+    const QString scrollHandleHover = formatCssRgba(o3::kScrollHandleHover);
 
     QString qss;
     qss.reserve(12288);
