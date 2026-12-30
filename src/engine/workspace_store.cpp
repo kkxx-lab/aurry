@@ -1086,23 +1086,115 @@ LogicalCategory classify_duckdb_type_name(std::string_view raw) noexcept {
 }
 
 std::string sanitize_explain_text(std::string text, const std::string& current_db) {
-    auto erase_all = [](std::string& s, const std::string& needle) {
-        if (needle.empty()) return;
-        size_t pos = 0;
-        while ((pos = s.find(needle, pos)) != std::string::npos) {
-            s.erase(pos, needle.size());
-        }
+    auto is_ident_char = [](unsigned char c) noexcept {
+        return std::isalnum(c) || c == '_' || c >= 0x80;
     };
+    auto is_ident_start = [](unsigned char c) noexcept {
+        return std::isalpha(c) || c == '_' || c == '"' || c >= 0x80;
+    };
+    auto is_boundary_before = [&](size_t pos) noexcept {
+        if (pos == 0) return true;
+        const unsigned char prev = static_cast<unsigned char>(text[pos - 1]);
+        if (is_ident_char(prev)) return false;
+        if (prev == '/' || prev == '\\' || prev == '.') return false;
+        return true;
+    };
+    auto is_common_file_or_domain_ext = [](std::string_view token) noexcept {
+        static constexpr std::string_view kExts[] = {
+            "parquet", "csv", "tsv", "json", "jsonl", "ndjson",
+            "xlsx", "xls", "db", "duckdb", "aurrydb", "sqlite",
+            "txt", "gz", "zst", "zip", "com", "org", "net", "io",
+        };
+        std::string lower;
+        lower.reserve(token.size());
+        for (char c : token) {
+            lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+        for (std::string_view ext : kExts) {
+            if (lower == ext) return true;
+        }
+        return false;
+    };
+
+    struct PrefixRule {
+        std::string prefix;
+        bool check_filename_ext;
+    };
+    std::vector<PrefixRule> rules;
     if (!current_db.empty()) {
-        erase_all(text, "\"" + current_db + "\".\"main\".");
-        erase_all(text, "\"" + current_db + "\".main.");
-        erase_all(text, current_db + ".main.");
+        rules.push_back({"\"" + current_db + "\".\"main\".", false});
+        rules.push_back({"\"" + current_db + "\".main.", false});
+        rules.push_back({current_db + ".main.", false});
     }
-    erase_all(text, "\"memory\".\"main\".");
-    erase_all(text, "\"memory\".main.");
-    erase_all(text, "memory.main.");
-    erase_all(text, "main.");
-    return text;
+    rules.push_back({"\"memory\".\"main\".", false});
+    rules.push_back({"\"memory\".main.", false});
+    rules.push_back({"memory.main.", false});
+    rules.push_back({"\"main\".", false});
+    rules.push_back({"main.", true});
+
+    std::string out;
+    out.reserve(text.size());
+    bool in_single_quote = false;
+    size_t i = 0;
+    while (i < text.size()) {
+        const char ch = text[i];
+        if (in_single_quote) {
+            out.push_back(ch);
+            if (ch == '\'') {
+                if (i + 1 < text.size() && text[i + 1] == '\'') {
+                    out.push_back(text[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                in_single_quote = false;
+            }
+            ++i;
+            continue;
+        }
+        if (ch == '\'') {
+            in_single_quote = true;
+            out.push_back(ch);
+            ++i;
+            continue;
+        }
+
+        bool stripped = false;
+        if (is_boundary_before(i)) {
+            const std::string_view rest(text.data() + i, text.size() - i);
+            for (const auto& rule : rules) {
+                if (rest.starts_with(rule.prefix)) {
+                    const size_t after = i + rule.prefix.size();
+                    if (after < text.size() &&
+                        is_ident_start(static_cast<unsigned char>(text[after]))) {
+                        bool skip = false;
+                        if (rule.check_filename_ext && text[after] != '"') {
+                            size_t tok_end = after;
+                            while (tok_end < text.size() &&
+                                   is_ident_char(static_cast<unsigned char>(text[tok_end]))) {
+                                ++tok_end;
+                            }
+                            const std::string_view next_tok(text.data() + after, tok_end - after);
+                            const bool followed_by_dot =
+                                (tok_end < text.size() && text[tok_end] == '.');
+                            if (!followed_by_dot && is_common_file_or_domain_ext(next_tok)) {
+                                skip = true;
+                            }
+                        }
+                        if (!skip) {
+                            i = after;
+                            stripped = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!stripped) {
+            out.push_back(ch);
+            ++i;
+        }
+    }
+    return out;
 }
 
 void sanitize_explain_tree(ExplainNode& node, const std::string& current_db) {

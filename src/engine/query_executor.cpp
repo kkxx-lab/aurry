@@ -137,7 +137,6 @@ Result<QueryResultTable> execute_query_on_connection(
                     if (!chunk) {
                         break;
                     }
-                    chunk->Flatten();
                     append_chunk_rows(*chunk, out.columns, out.rows, max_rows, out.truncated);
                     if (out.truncated) {
                         stream.Close();
@@ -369,7 +368,6 @@ Result<int64_t> stream_query_on_connection(
                         break;
                     }
                     if (chunk->size() == 0) continue;
-                    chunk->Flatten();
                     chunk_rows.clear();
                     append_chunk_rows(*chunk, cols, chunk_rows, 0, truncated);
                     total_rows += static_cast<int64_t>(chunk_rows.size());

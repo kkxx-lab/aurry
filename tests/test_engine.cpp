@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <clocale>
 #include <cmath>
 #include <condition_variable>
 #include <filesystem>
@@ -1762,7 +1763,8 @@ void test_v5_duckdb_superpowers_track_b(const std::string& tmp_dir) {
         auto asof_rep = engine->analyze_join(
             "SELECT id, region, amount FROM memo_src", "memo_src",
             {JoinKeyPair{"region", "region", false, JoinOp::Eq},
-             JoinKeyPair{"id", "id", false, JoinOp::Gte}});
+             JoinKeyPair{"id", "id", false, JoinOp::Gte}},
+            JoinType::AsofLeft);
         AURRY_EXPECT_TRUE(asof_rep.has_value());
         if (asof_rep.has_value()) {
             AURRY_EXPECT_FALSE(asof_rep->has_fanout_warning);
@@ -2484,6 +2486,217 @@ void test_sparse_histogram_map_mapping() {
     }
 }
 
+// ============================================================================
+// 14. 区域无关解析、未展平块向量化格式化、非 ASOF 区间关联扇出预检与 EXPLAIN 边界清洗
+// ============================================================================
+void test_locale_chunk_formatting_range_join_and_explain_sanitize() {
+    auto engine = create_duckdb_engine();
+    AURRY_EXPECT_TRUE(engine->open_scratch().has_value());
+
+    // 14.1 非 C 区域设置下 DECIMAL / HUGEINT numeric_hint 解析必须保持点号格式
+    {
+        const char* prev_c_loc = std::setlocale(LC_NUMERIC, nullptr);
+        const std::string saved_c_loc = prev_c_loc ? prev_c_loc : "C";
+        struct LocaleGuard {
+            std::string loc;
+            ~LocaleGuard() { std::setlocale(LC_NUMERIC, loc.c_str()); }
+        } guard{saved_c_loc};
+
+        static constexpr const char* kCommaLocales[] = {
+            "de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "fr_FR.utf8",
+        };
+        for (const char* loc : kCommaLocales) {
+            if (std::setlocale(LC_NUMERIC, loc) != nullptr) {
+                break;
+            }
+        }
+
+        auto r = engine->execute_sync(
+            "SELECT CAST('1234.5678' AS DECIMAL(18,4)) AS dec_v, "
+            "CAST('98765432101234567890' AS HUGEINT) AS huge_v, "
+            "CAST(3.25 AS DOUBLE) AS dbl_v");
+        AURRY_EXPECT_TRUE(r.has_value());
+        if (r.has_value() && !r->rows.empty()) {
+            AURRY_EXPECT_EQ(r->rows[0][0].text, std::string("1234.5678"));
+            AURRY_EXPECT_TRUE(r->rows[0][0].numeric_hint.has_value());
+            if (r->rows[0][0].numeric_hint.has_value()) {
+                AURRY_EXPECT_TRUE(approx_eq(*r->rows[0][0].numeric_hint, 1234.5678, 1e-6));
+            }
+            AURRY_EXPECT_EQ(r->rows[0][1].text, std::string("98765432101234567890"));
+            AURRY_EXPECT_TRUE(r->rows[0][1].numeric_hint.has_value());
+            AURRY_EXPECT_EQ(r->rows[0][2].text, std::string("3.25"));
+            AURRY_EXPECT_TRUE(r->rows[0][2].numeric_hint.has_value());
+            if (r->rows[0][2].numeric_hint.has_value()) {
+                AURRY_EXPECT_TRUE(approx_eq(*r->rows[0][2].numeric_hint, 3.25, 1e-9));
+            }
+        }
+    }
+
+    // 14.2 常量向量与字典/筛选向量（未调用 Flatten）上的 FLOAT/DOUBLE/特殊浮点与多精度 TIMESTAMP 格式化
+    {
+        auto r = engine->execute_sync(
+            "SELECT "
+            "  1.5::FLOAT AS f_const, "
+            "  CAST('-0.0' AS DOUBLE) AS d_negzero, "
+            "  'nan'::DOUBLE AS d_nan, "
+            "  'inf'::DOUBLE AS d_inf, "
+            "  '-inf'::DOUBLE AS d_ninf, "
+            "  TIMESTAMP_S '2025-03-14 09:30:45' AS ts_s, "
+            "  TIMESTAMP_MS '2025-03-14 09:30:45.123' AS ts_ms, "
+            "  TIMESTAMP_NS '2025-03-14 09:30:45.123456789' AS ts_ns, "
+            "  TIMESTAMPTZ '2025-03-14 09:30:45+00' AS ts_tz "
+            "FROM range(6) t(i) WHERE i % 2 = 0",
+            100);
+        AURRY_EXPECT_TRUE(r.has_value());
+        if (r.has_value()) {
+            AURRY_EXPECT_EQ(r->rows.size(), static_cast<size_t>(3));
+            for (const auto& row : r->rows) {
+                AURRY_EXPECT_EQ(row[0].text, std::string("1.5"));
+                AURRY_EXPECT_TRUE(row[0].numeric_hint.has_value());
+                AURRY_EXPECT_TRUE(row[1].text.starts_with("-0"));
+                AURRY_EXPECT_EQ(row[2].text, std::string("nan"));
+                AURRY_EXPECT_FALSE(row[2].numeric_hint.has_value());
+                AURRY_EXPECT_EQ(row[3].text, std::string("inf"));
+                AURRY_EXPECT_FALSE(row[3].numeric_hint.has_value());
+                AURRY_EXPECT_EQ(row[4].text, std::string("-inf"));
+                AURRY_EXPECT_FALSE(row[4].numeric_hint.has_value());
+                AURRY_EXPECT_EQ(row[5].text, std::string("2025-03-14 09:30:45"));
+                AURRY_EXPECT_EQ(row[6].text, std::string("2025-03-14 09:30:45.123"));
+                AURRY_EXPECT_EQ(row[7].text, std::string("2025-03-14 09:30:45.123456789"));
+                AURRY_EXPECT_TRUE(row[8].text.find("2025-03-14") != std::string::npos);
+            }
+        }
+
+        // 流式接口 stream_query 同样在不调用 Flatten 的情况下正确处理筛选后的向量
+        int64_t streamed = 0;
+        auto sr = engine->stream_query(
+            "SELECT i::FLOAT * 0.5 AS fv, TIMESTAMP_MS '2025-01-01 00:00:00.250' AS tms "
+            "FROM range(20) t(i) WHERE i % 3 = 0",
+            nullptr,
+            [&](const std::vector<std::vector<CellValue>>& rows) -> Result<void> {
+                for (const auto& row : rows) {
+                    AURRY_EXPECT_EQ(row[1].text, std::string("2025-01-01 00:00:00.25"));
+                    ++streamed;
+                }
+                return Result<void>::ok();
+            });
+        AURRY_EXPECT_TRUE(sr.has_value());
+        AURRY_EXPECT_EQ(streamed, int64_t{7});
+    }
+
+    // 14.3 非 ASOF 区间/不等式关联必须报告真实扇出预警，仅 AsofLeft/AsofInner 走 ASOF 零扇出路径
+    {
+        AURRY_EXPECT_TRUE(engine->execute_ddl(
+            "CREATE TABLE rj_l (grp INT, ts INT);"
+            "INSERT INTO rj_l VALUES (1, 10), (1, 20), (1, 30);"
+            "CREATE TABLE rj_r (grp INT, ts INT, ts_hi INT);"
+            "INSERT INTO rj_r VALUES (1, 5, 25), (1, 10, 35), (1, 15, 40);"
+        ).has_value());
+
+        const std::vector<JoinKeyPair> ineq_keys = {
+            JoinKeyPair{"grp", "grp", false, JoinOp::Eq},
+            JoinKeyPair{"ts", "ts", false, JoinOp::Gte},
+        };
+
+        // LEFT JOIN 带单个 >= 不等式：ts=10 匹配 2 行，ts=20 匹配 3 行，ts=30 匹配 3 行 -> 共 8 行，扇出 8/3 ≈ 2.67
+        auto left_rep = engine->analyze_join("SELECT * FROM rj_l", "rj_r", ineq_keys, JoinType::Left);
+        AURRY_EXPECT_TRUE(left_rep.has_value());
+        if (left_rep.has_value()) {
+            AURRY_EXPECT_EQ(left_rep->left_rows, int64_t{3});
+            AURRY_EXPECT_EQ(left_rep->right_rows, int64_t{3});
+            AURRY_EXPECT_EQ(left_rep->left_matched_rows, int64_t{3});
+            AURRY_EXPECT_EQ(left_rep->estimated_output_rows, int64_t{8});
+            AURRY_EXPECT_TRUE(left_rep->fanout_ratio > 2.5);
+            AURRY_EXPECT_TRUE(left_rep->has_fanout_warning);
+            AURRY_EXPECT_FALSE(left_rep->warning_text.empty());
+        }
+
+        // INNER JOIN 同样报告真实扇出
+        auto inner_rep = engine->analyze_join("SELECT * FROM rj_l", "rj_r", ineq_keys, JoinType::Inner);
+        AURRY_EXPECT_TRUE(inner_rep.has_value());
+        if (inner_rep.has_value()) {
+            AURRY_EXPECT_EQ(inner_rep->estimated_output_rows, int64_t{8});
+            AURRY_EXPECT_TRUE(inner_rep->has_fanout_warning);
+        }
+
+        // ASOF LEFT JOIN 才视为 ASOF 最近邻（无扇出预警）
+        auto asof_rep = engine->analyze_join("SELECT * FROM rj_l", "rj_r", ineq_keys, JoinType::AsofLeft);
+        AURRY_EXPECT_TRUE(asof_rep.has_value());
+        if (asof_rep.has_value()) {
+            AURRY_EXPECT_FALSE(asof_rep->has_fanout_warning);
+            AURRY_EXPECT_TRUE(approx_eq(asof_rep->fanout_ratio, 1.0));
+            AURRY_EXPECT_EQ(asof_rep->estimated_output_rows, int64_t{3});
+        }
+
+        // 双重区间条件（左列 ts 重复引用：ts >= r.ts AND ts <= r.ts_hi）
+        const std::vector<JoinKeyPair> between_keys = {
+            JoinKeyPair{"ts", "ts", false, JoinOp::Gte},
+            JoinKeyPair{"ts", "ts_hi", false, JoinOp::Lte},
+        };
+        auto range_rep =
+            engine->analyze_join("SELECT * FROM rj_l", "rj_r", between_keys, JoinType::Left);
+        AURRY_EXPECT_TRUE(range_rep.has_value());
+        if (range_rep.has_value()) {
+            AURRY_EXPECT_EQ(range_rep->estimated_output_rows, int64_t{7});
+            AURRY_EXPECT_TRUE(range_rep->has_fanout_warning);
+        }
+
+        // 大表区间关联走有界采样路径，必须在毫秒级返回并报扇出预警
+        AURRY_EXPECT_TRUE(engine->execute_ddl(
+            "CREATE TABLE rj_big_l AS SELECT i AS ts FROM range(2000) t(i);"
+            "CREATE TABLE rj_big_r AS SELECT i AS ts FROM range(2000) t(i);"
+        ).has_value());
+        const auto t0 = std::chrono::steady_clock::now();
+        auto big_rep = engine->analyze_join(
+            "SELECT * FROM rj_big_l", "rj_big_r",
+            {JoinKeyPair{"ts", "ts", false, JoinOp::Gte}}, JoinType::Inner);
+        const auto ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                .count();
+        AURRY_EXPECT_TRUE(big_rep.has_value());
+        AURRY_EXPECT_TRUE(ms < 1000.0);
+        if (big_rep.has_value()) {
+            AURRY_EXPECT_TRUE(big_rep->has_fanout_warning);
+            AURRY_EXPECT_TRUE(big_rep->fanout_ratio > 10.0);
+        }
+    }
+
+    // 14.4 EXPLAIN 清洗仅在标识符边界剥离 main.，保留 domain.com / remain.csv / main.parquet 等内容
+    {
+        AURRY_EXPECT_TRUE(engine->execute_ddl(
+            "CREATE TABLE domain_events (url VARCHAR, fname VARCHAR, val INT);"
+            "INSERT INTO domain_events VALUES "
+            "  ('domain.com', 'remain.csv', 1), "
+            "  ('https://domain.com/main.parquet', 'main.parquet', 2);"
+        ).has_value());
+
+        auto exp = engine->explain_analyze(
+            "SELECT * FROM domain_events "
+            "WHERE url = 'domain.com' OR fname = 'remain.csv' OR fname = 'main.parquet'");
+        AURRY_EXPECT_TRUE(exp.has_value());
+        if (exp.has_value()) {
+            std::string all_extra;
+            auto collect = [&](auto&& self, const ExplainNode& node) -> void {
+                if (!node.extra_info.empty()) {
+                    all_extra += node.extra_info;
+                    all_extra += "\n";
+                }
+                for (const auto& ch : node.children) {
+                    self(self, ch);
+                }
+            };
+            collect(collect, *exp);
+
+            AURRY_EXPECT_TRUE(all_extra.find("domain.com") != std::string::npos);
+            AURRY_EXPECT_TRUE(all_extra.find("remain.csv") != std::string::npos);
+            AURRY_EXPECT_TRUE(all_extra.find("main.parquet") != std::string::npos);
+            AURRY_EXPECT_TRUE(all_extra.find("memory.main.") == std::string::npos);
+            AURRY_EXPECT_TRUE(all_extra.find("main.domain_events") == std::string::npos);
+        }
+    }
+}
+
+
 } // namespace
 
 int main() {
@@ -2506,6 +2719,7 @@ int main() {
     test_wide_table_100plus_columns();
     test_time_types_histograms();
     test_sparse_histogram_map_mapping();
+    test_locale_chunk_formatting_range_join_and_explain_sanitize();
 
     std::error_code ec;
     fs::remove_all(tmp_dir, ec);
