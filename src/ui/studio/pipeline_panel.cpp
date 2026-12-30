@@ -235,7 +235,21 @@ std::vector<std::pair<QString, QString>> buildStructuredStepParams(const Pipelin
             if (s.mode == AggregateMode::Pivot) {
                 rows.emplace_back(QStringLiteral("透视方式"),
                                   QStringLiteral("列透视 [%1]").arg(studio::toQ(s.pivot.pivot_column)));
-                rows.emplace_back(QStringLiteral("统计值列"), studio::toQ(s.pivot.value_column));
+                if (!s.pivot.aggregations.empty()) {
+                    QStringList pMetrics;
+                    for (size_t i = 0; i < s.pivot.aggregations.size() && i < 3; ++i) {
+                        const auto& a = s.pivot.aggregations[i];
+                        pMetrics << (a.alias.empty()
+                                         ? studio::aggFuncLabelZh(a.func).section(' ', 0, 0)
+                                         : studio::toQ(a.alias));
+                    }
+                    rows.emplace_back(QStringLiteral("透视指标"),
+                                      QStringLiteral("%1 项 · %2")
+                                          .arg(s.pivot.aggregations.size())
+                                          .arg(pMetrics.join(QStringLiteral(", "))));
+                } else {
+                    rows.emplace_back(QStringLiteral("统计值列"), studio::toQ(s.pivot.value_column));
+                }
             } else if (s.mode == AggregateMode::Unpivot) {
                 rows.emplace_back(QStringLiteral("逆透视列"),
                                   QStringLiteral("%1 列 → %2 / %3")
@@ -309,6 +323,11 @@ std::vector<std::pair<QString, QString>> buildStructuredStepParams(const Pipelin
                 sliceTxt = QStringLiteral("Top %1").arg(s.limit);
             } else if (s.slice_mode == SliceMode::BottomN) {
                 sliceTxt = QStringLiteral("Bottom %1").arg(s.limit);
+            }
+            if (!s.partition_by.empty() && s.slice_mode != SliceMode::None) {
+                QStringList parts;
+                for (const auto& p : s.partition_by) parts << studio::toQ(p);
+                sliceTxt = QStringLiteral("每组 [%1] %2").arg(parts.join(QStringLiteral(", ")), sliceTxt);
             }
             rows.emplace_back(QStringLiteral("结果切片"), sliceTxt);
             break;

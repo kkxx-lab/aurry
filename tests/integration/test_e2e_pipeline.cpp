@@ -1504,6 +1504,396 @@ void test_sql_workbench_backend(IQueryEngine* engine, IPipelineCompiler* compile
               << cancel_latency_ms << " ms (< 500 ms)\n";
 }
 
+// ----------------------------------------------------------------------------
+// 12. DuckDB 2.0.1 分析原语扩展端到端验证
+//     (分组 Top-N、RANGE 间隔窗口、CumulativePct/PctChange、FILTER/ArgMax/ArgMin、
+//      多指标 PIVOT、会计负数解析、DateTrunc/NullIfBlank/FillFromColumn、JSON/STRUCT/LIST 提取)
+// ----------------------------------------------------------------------------
+void test_v6_duckdb_analytics_e2e(IQueryEngine* engine, IPipelineCompiler* compiler) {
+    // 12a. SortSlice 分组 Top-N 与带偏移 LimitOffset (QUALIFY ROW_NUMBER)
+    {
+        AURRY_EXPECT_TRUE(engine->execute_ddl(R"SQL(
+            CREATE OR REPLACE TABLE grp_scores AS
+            SELECT * FROM (VALUES
+                ('A', 'p1', 100),
+                ('A', 'p2', 300),
+                ('A', 'p3', 200),
+                ('A', 'p4', 50),
+                ('B', 'q1', 400),
+                ('B', 'q2', 150),
+                ('B', 'q3', 250)
+            ) AS t(grp, item, score);
+        )SQL").has_value());
+
+        PipelineDef p;
+        p.source_relation = "grp_scores";
+        SortSliceSpec ss;
+        ss.partition_by = {"grp"};
+        ss.slice_mode = SliceMode::TopN;
+        ss.rank_column = "score";
+        ss.limit = 2;
+        p.steps.push_back(PipelineStep{"s1", StepKind::SortSlice, "每组Top2", true, ss});
+
+        auto compiled = compiler->compile(p);
+        AURRY_EXPECT_TRUE(compiled.has_value());
+        auto res = engine->execute_sync(compiled->sql + " ORDER BY \"grp\" ASC, \"score\" DESC");
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_EQ(res->rows.size(), 4u);
+        AURRY_EXPECT_EQ(res->rows[0][1].text, std::string("p2")); // A: 300
+        AURRY_EXPECT_EQ(res->rows[1][1].text, std::string("p3")); // A: 200
+        AURRY_EXPECT_EQ(res->rows[2][1].text, std::string("q1")); // B: 400
+        AURRY_EXPECT_EQ(res->rows[3][1].text, std::string("q3")); // B: 250
+
+        // Per-group LimitOffset (rank 2 only: limit=1, offset=1)
+        ss.slice_mode = SliceMode::LimitOffset;
+        ss.sort_keys = {SortSpec{"score", false, true}};
+        ss.limit = 1;
+        ss.offset = 1;
+        p.steps[0].spec = ss;
+        auto lo_sql = compiler->compile(p);
+        AURRY_EXPECT_TRUE(lo_sql.has_value());
+        auto lo_res = engine->execute_sync(lo_sql->sql + " ORDER BY \"grp\" ASC");
+        AURRY_EXPECT_TRUE(lo_res.has_value());
+        AURRY_EXPECT_EQ(lo_res->rows.size(), 2u);
+        AURRY_EXPECT_EQ(lo_res->rows[0][1].text, std::string("p3")); // A #2
+        AURRY_EXPECT_EQ(lo_res->rows[1][1].text, std::string("q3")); // B #2
+    }
+
+    // 12b. Gapped-date RANGE INTERVAL 窗口 + CumulativePct + PctChange
+    {
+        AURRY_EXPECT_TRUE(engine->execute_ddl(R"SQL(
+            CREATE OR REPLACE TABLE gapped_ts AS
+            SELECT * FROM (VALUES
+                ('East', DATE '2025-01-01', 100.0),
+                ('East', DATE '2025-01-03', 200.0),
+                ('East', DATE '2025-01-15', 300.0),
+                ('Zero', DATE '2025-01-01', 0.0),
+                ('Zero', DATE '2025-01-02', 0.0)
+            ) AS t(region, dt, amt);
+        )SQL").has_value());
+
+        PipelineDef p;
+        p.source_relation = "gapped_ts";
+        ComputeWindowSpec cw;
+
+        ComputeItem rng;
+        rng.output_column = "roll_7d";
+        rng.mode = ComputeMode::Window;
+        rng.window_func = WindowFunc::Sum;
+        rng.target_column = "amt";
+        rng.partition_by = {"region"};
+        rng.order_by = {SortSpec{"dt", true, false}};
+        rng.frame = WindowFrameMode::RangeInterval;
+        rng.range_preceding_value = 7;
+        rng.range_following_value = 0;
+        rng.range_unit = "DAY";
+        cw.items.push_back(rng);
+
+        ComputeItem cp;
+        cp.output_column = "cum_pct";
+        cp.mode = ComputeMode::Window;
+        cp.window_func = WindowFunc::CumulativePct;
+        cp.target_column = "amt";
+        cp.partition_by = {"region"};
+        cp.order_by = {SortSpec{"dt", true, false}};
+        cw.items.push_back(cp);
+
+        ComputeItem pc;
+        pc.output_column = "pct_chg";
+        pc.mode = ComputeMode::Window;
+        pc.window_func = WindowFunc::PctChange;
+        pc.target_column = "amt";
+        pc.partition_by = {"region"};
+        pc.order_by = {SortSpec{"dt", true, false}};
+        pc.offset = 1;
+        cw.items.push_back(pc);
+
+        p.steps.push_back(PipelineStep{"w1", StepKind::ComputeWindow, "时序窗口", true, cw});
+        auto compiled = compiler->compile(p);
+        AURRY_EXPECT_TRUE(compiled.has_value());
+        auto res = engine->execute_sync(compiled->sql + " ORDER BY \"region\" ASC, \"dt\" ASC");
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_EQ(res->rows.size(), 5u);
+
+        // East 2025-01-01: roll_7d=100, cum_pct=100/600, pct_chg=NULL
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(res->rows[0][3]), 100.0));
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(res->rows[0][4]), 100.0 / 600.0));
+        AURRY_EXPECT_TRUE(res->rows[0][5].is_null);
+
+        // East 2025-01-03 (2 days after 01-01 -> within 7 DAY): roll_7d=300, cum_pct=300/600=0.5, pct_chg=(200-100)/100=1.0
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(res->rows[1][3]), 300.0));
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(res->rows[1][4]), 0.5));
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(res->rows[1][5]), 1.0));
+
+        // East 2025-01-15 (12 days after 01-03 -> outside 7 DAY!): roll_7d=300 (NOT 600!), cum_pct=1.0, pct_chg=(300-200)/200=0.5
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(res->rows[2][3]), 300.0));
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(res->rows[2][4]), 1.0));
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(res->rows[2][5]), 0.5));
+
+        // Zero partition: NULLIF guards divide-by-zero -> cum_pct=NULL, pct_chg=NULL
+        AURRY_EXPECT_TRUE(res->rows[3][4].is_null);
+        AURRY_EXPECT_TRUE(res->rows[4][4].is_null);
+        AURRY_EXPECT_TRUE(res->rows[4][5].is_null);
+    }
+
+    // 12c. Conditional FILTER aggregates, ArgMax/ArgMin, and Multi-metric PIVOT
+    {
+        AURRY_EXPECT_TRUE(engine->execute_ddl(R"SQL(
+            CREATE OR REPLACE TABLE agg_orders AS
+            SELECT * FROM (VALUES
+                ('East', 'Q1', DATE '2025-01-10', 'paid',     100.0),
+                ('East', 'Q1', DATE '2025-02-20', 'refunded', 40.0),
+                ('East', 'Q2', DATE '2025-04-05', 'paid',     250.0),
+                ('West', 'Q1', DATE '2025-01-15', 'paid',     300.0),
+                ('West', 'Q2', DATE '2025-05-01', 'pending',  120.0)
+            ) AS t(region, qtr, order_date, status, amount);
+        )SQL").has_value());
+
+        PipelineDef p;
+        p.source_relation = "agg_orders";
+        AggregatePivotSpec agg;
+        agg.mode = AggregateMode::GroupBy;
+        agg.group_by = {"region"};
+
+        AggSpec paid_sum;
+        paid_sum.func = AggFunc::Sum;
+        paid_sum.column = "amount";
+        paid_sum.alias = "paid_sum";
+        paid_sum.filter = FilterNode::make_condition("status", FilterOp::Eq, "paid", "text");
+        agg.aggregations.push_back(paid_sum);
+
+        AggSpec latest_st;
+        latest_st.func = AggFunc::ArgMax;
+        latest_st.column = "status";
+        latest_st.order_column = "order_date";
+        latest_st.alias = "latest_status";
+        agg.aggregations.push_back(latest_st);
+
+        AggSpec first_amt;
+        first_amt.func = AggFunc::ArgMin;
+        first_amt.column = "amount";
+        first_amt.order_column = "order_date";
+        first_amt.alias = "first_amount";
+        agg.aggregations.push_back(first_amt);
+
+        p.steps.push_back(PipelineStep{"a1", StepKind::AggregatePivot, "条件与极值", true, agg});
+        auto compiled = compiler->compile(p);
+        AURRY_EXPECT_TRUE(compiled.has_value());
+        auto res = engine->execute_sync(compiled->sql + " ORDER BY \"region\" ASC");
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_EQ(res->rows.size(), 2u);
+        // East: paid_sum=350, latest_status='paid' (2025-04-05), first_amount=100 (2025-01-10)
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(res->rows[0][1]), 350.0));
+        AURRY_EXPECT_EQ(res->rows[0][2].text, std::string("paid"));
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(res->rows[0][3]), 100.0));
+        // West: paid_sum=300, latest_status='pending' (2025-05-01), first_amount=300 (2025-01-15)
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(res->rows[1][1]), 300.0));
+        AURRY_EXPECT_EQ(res->rows[1][2].text, std::string("pending"));
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(res->rows[1][3]), 300.0));
+
+        // Multi-metric PIVOT: SUM(amount) AS rev, COUNT(*) FILTER (WHERE status='paid') AS paid_cnt
+        PipelineDef mp;
+        mp.source_relation = "agg_orders";
+        AggregatePivotSpec mpiv;
+        mpiv.mode = AggregateMode::Pivot;
+        mpiv.pivot.row_keys = {"region"};
+        mpiv.pivot.pivot_column = "qtr";
+        mpiv.pivot.in_values = {"Q1", "Q2"};
+        AggSpec m1;
+        m1.func = AggFunc::Sum;
+        m1.column = "amount";
+        m1.alias = "rev";
+        AggSpec m2;
+        m2.func = AggFunc::CountAll;
+        m2.alias = "paid_cnt";
+        m2.filter = FilterNode::make_condition("status", FilterOp::Eq, "paid", "text");
+        mpiv.pivot.aggregations = {m1, m2};
+        mp.steps.push_back(PipelineStep{"p1", StepKind::AggregatePivot, "多指标透视", true, mpiv});
+
+        auto mp_sql = compiler->compile(mp);
+        AURRY_EXPECT_TRUE(mp_sql.has_value());
+        auto mp_res = engine->execute_sync(mp_sql->sql + " ORDER BY \"region\" ASC");
+        AURRY_EXPECT_TRUE(mp_res.has_value());
+        AURRY_EXPECT_EQ(mp_res->rows.size(), 2u);
+        // Columns: region, Q1_rev, Q1_paid_cnt, Q2_rev, Q2_paid_cnt
+        AURRY_EXPECT_EQ(mp_res->columns.size(), 5u);
+        // East: Q1_rev=140, Q1_paid_cnt=1, Q2_rev=250, Q2_paid_cnt=1
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(mp_res->rows[0][1]), 140.0));
+        AURRY_EXPECT_EQ(cell_to_i64(mp_res->rows[0][2]), 1);
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(mp_res->rows[0][3]), 250.0));
+        AURRY_EXPECT_EQ(cell_to_i64(mp_res->rows[0][4]), 1);
+        // West: Q1_rev=300, Q1_paid_cnt=1, Q2_rev=120, Q2_paid_cnt=0
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(mp_res->rows[1][1]), 300.0));
+        AURRY_EXPECT_EQ(cell_to_i64(mp_res->rows[1][2]), 1);
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(mp_res->rows[1][3]), 120.0));
+        AURRY_EXPECT_EQ(cell_to_i64(mp_res->rows[1][4]), 0);
+    }
+
+    // 12d. ColumnOps: accounting negatives clean_numeric, DateTrunc, NullIfBlank,
+    //      FillFromColumn, JSON extraction, and nested STRUCT / LIST extraction
+    {
+        AURRY_EXPECT_TRUE(engine->execute_ddl(R"SQL(
+            CREATE OR REPLACE TABLE semi_struct AS
+            SELECT
+                1 AS id,
+                '(1,234.50)' AS raw_amt,
+                TIMESTAMP '2025-03-19 14:25:00' AS ts,
+                '   ' AS note,
+                CAST(NULL AS VARCHAR) AS phone,
+                '138-0000-0001' AS backup_phone,
+                '{"user":{"name":"Alice"},"score":98}' AS json_col,
+                {'address': {'city': 'Shanghai'}} AS profile_struct,
+                [{'sku': 'SKU-1'}, {'sku': 'SKU-2'}] AS items_list
+            UNION ALL
+            SELECT
+                2,
+                '€99.50',
+                TIMESTAMP '2025-07-04 08:00:00',
+                'ok',
+                '139-1111-2222',
+                '138-0000-0002',
+                '{"user":{"name":"Bob"},"score":85}',
+                {'address': {'city': 'Beijing'}},
+                [{'sku': 'SKU-9'}]
+            UNION ALL
+            SELECT
+                3,
+                '£1,000.00',
+                TIMESTAMP '2025-11-22 23:59:59',
+                '',
+                NULL,
+                '138-0000-0003',
+                '{"user":{"name":"Cara"},"score":77}',
+                {'address': {'city': 'Shenzhen'}},
+                [{'sku': 'SKU-7'}, {'sku': 'SKU-8'}]
+            UNION ALL
+            SELECT
+                4,
+                '45.5%',
+                TIMESTAMP '2025-01-05 00:00:00',
+                'hi',
+                '137-3333-4444',
+                NULL,
+                '{"user":{"name":"Dan"},"score":91}',
+                {'address': {'city': 'Hangzhou'}},
+                [{'sku': 'SKU-3'}];
+        )SQL").has_value());
+
+        PipelineDef p;
+        p.source_relation = "semi_struct";
+        ColumnOpsSpec co;
+
+        ColumnAction cn;
+        cn.op = ColumnActionKind::Cast;
+        cn.column = "raw_amt";
+        cn.target_type = "DOUBLE";
+        cn.safe_try_cast = true;
+        cn.clean_numeric = true;
+        co.actions.push_back(cn);
+
+        ColumnAction dt;
+        dt.op = ColumnActionKind::DateTrunc;
+        dt.column = "ts";
+        dt.date_trunc_unit = "month";
+        dt.output_column = "ts_month";
+        co.actions.push_back(dt);
+
+        ColumnAction nib;
+        nib.op = ColumnActionKind::NullIfBlank;
+        nib.column = "note";
+        co.actions.push_back(nib);
+
+        ColumnAction ffc;
+        ffc.op = ColumnActionKind::FillFromColumn;
+        ffc.column = "phone";
+        ffc.fallback_column = "backup_phone";
+        ffc.output_column = "best_phone";
+        co.actions.push_back(ffc);
+
+        ColumnAction jname;
+        jname.op = ColumnActionKind::JsonExtract;
+        jname.column = "json_col";
+        jname.json_path = "$.user.name";
+        jname.json_extract_as_string = true;
+        jname.output_column = "uname";
+        co.actions.push_back(jname);
+
+        ColumnAction jscore;
+        jscore.op = ColumnActionKind::JsonExtract;
+        jscore.column = "json_col";
+        jscore.json_path = "$.score";
+        jscore.json_extract_as_string = false;
+        jscore.output_column = "score_raw";
+        co.actions.push_back(jscore);
+
+        ColumnAction scity;
+        scity.op = ColumnActionKind::JsonExtract;
+        scity.column = "profile_struct";
+        scity.json_path = "address.city";
+        scity.output_column = "city";
+        co.actions.push_back(scity);
+
+        ColumnAction lsku;
+        lsku.op = ColumnActionKind::JsonExtract;
+        lsku.column = "items_list";
+        lsku.json_path = "[1].sku";
+        lsku.output_column = "first_sku";
+        co.actions.push_back(lsku);
+
+        p.steps.push_back(PipelineStep{"c1", StepKind::ColumnOps, "半结构化清洗", true, co});
+        auto compiled = compiler->compile(p);
+        AURRY_EXPECT_TRUE(compiled.has_value());
+        auto res = engine->execute_sync(compiled->sql + " ORDER BY \"id\" ASC");
+        AURRY_EXPECT_TRUE(res.has_value());
+        AURRY_EXPECT_EQ(res->rows.size(), 4u);
+
+        auto col_idx = [&](const std::string& name) -> size_t {
+            for (size_t i = 0; i < res->columns.size(); ++i) {
+                if (res->columns[i].name == name) return i;
+            }
+            return res->columns.size();
+        };
+        const size_t i_amt = col_idx("raw_amt");
+        const size_t i_month = col_idx("ts_month");
+        const size_t i_note = col_idx("note");
+        const size_t i_phone = col_idx("best_phone");
+        const size_t i_uname = col_idx("uname");
+        const size_t i_score = col_idx("score_raw");
+        const size_t i_city = col_idx("city");
+        const size_t i_sku = col_idx("first_sku");
+
+        // Accounting negative & currency/percent parsing
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(res->rows[0][i_amt]), -1234.50));
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(res->rows[1][i_amt]), 99.50));
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(res->rows[2][i_amt]), 1000.00));
+        AURRY_EXPECT_TRUE(approx_eq(cell_to_double(res->rows[3][i_amt]), 45.5));
+
+        // DateTrunc('month')
+        AURRY_EXPECT_TRUE(res->rows[0][i_month].text.starts_with("2025-03-01"));
+        AURRY_EXPECT_TRUE(res->rows[1][i_month].text.starts_with("2025-07-01"));
+
+        // NullIfBlank
+        AURRY_EXPECT_TRUE(res->rows[0][i_note].is_null);
+        AURRY_EXPECT_EQ(res->rows[1][i_note].text, std::string("ok"));
+        AURRY_EXPECT_TRUE(res->rows[2][i_note].is_null);
+
+        // FillFromColumn
+        AURRY_EXPECT_EQ(res->rows[0][i_phone].text, std::string("138-0000-0001"));
+        AURRY_EXPECT_EQ(res->rows[1][i_phone].text, std::string("139-1111-2222"));
+
+        // JSON extraction (string & raw)
+        AURRY_EXPECT_EQ(res->rows[0][i_uname].text, std::string("Alice"));
+        AURRY_EXPECT_EQ(res->rows[1][i_uname].text, std::string("Bob"));
+        AURRY_EXPECT_EQ(res->rows[0][i_score].text, std::string("98"));
+
+        // Nested STRUCT & LIST extraction
+        AURRY_EXPECT_EQ(res->rows[0][i_city].text, std::string("Shanghai"));
+        AURRY_EXPECT_EQ(res->rows[2][i_city].text, std::string("Shenzhen"));
+        AURRY_EXPECT_EQ(res->rows[0][i_sku].text, std::string("SKU-1"));
+        AURRY_EXPECT_EQ(res->rows[1][i_sku].text, std::string("SKU-9"));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1524,6 +1914,7 @@ int main() {
     test_universal_table_diff(engine.get(), compiler.get());
     test_join_preflight(engine.get());
     test_sql_workbench_backend(engine.get(), compiler.get());
+    test_v6_duckdb_analytics_e2e(engine.get(), compiler.get());
 
     return aurry_test_summary("test_e2e_pipeline");
 }

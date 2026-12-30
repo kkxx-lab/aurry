@@ -143,6 +143,127 @@ constexpr int kMaxFilterCompileDepth = 64;
     return std::string(t);
 }
 
+[[nodiscard]] Result<std::string> validate_date_trunc_unit(std::string_view raw_unit) {
+    std::string u = to_lower_ascii(trim_sv(raw_unit));
+    if (u == "microsecond" || u == "millisecond" || u == "second" || u == "minute" ||
+        u == "hour" || u == "day" || u == "week" || u == "month" || u == "quarter" ||
+        u == "year") {
+        return u;
+    }
+    return Error::make(ErrorCode::InvalidArgument,
+                       "不支持的日期截断单位：" + std::string(raw_unit));
+}
+
+[[nodiscard]] Result<std::string> validate_range_interval_unit(std::string_view raw_unit) {
+    std::string u = to_upper_ascii(trim_sv(raw_unit));
+    if (u == "MICROSECOND" || u == "MILLISECOND" || u == "SECOND" || u == "MINUTE" ||
+        u == "HOUR" || u == "DAY" || u == "WEEK" || u == "MONTH" || u == "QUARTER" ||
+        u == "YEAR") {
+        return u;
+    }
+    return Error::make(ErrorCode::InvalidArgument,
+                       "不支持的时间间隔单位：" + std::string(raw_unit));
+}
+
+[[nodiscard]] Result<std::string> compile_json_or_nested_extract(std::string_view cur_expr,
+                                                                 std::string_view raw_path,
+                                                                 bool as_string) {
+    auto path = trim_sv(raw_path);
+    if (path.empty()) {
+        return Error::make(ErrorCode::InvalidArgument, "JSON / 嵌套提取路径不能为空");
+    }
+    for (unsigned char c : path) {
+        if (c < 0x20 || c == 0x7F) {
+            return Error::make(ErrorCode::InvalidArgument, "JSON / 嵌套提取路径包含非法控制字符");
+        }
+    }
+
+    // JSONPath 模式：以 '$' 开头，调用 DuckDB json_extract_string / json_extract
+    if (path.front() == '$') {
+        if (path.size() > 1 && path[1] != '.' && path[1] != '[') {
+            return Error::make(ErrorCode::InvalidArgument,
+                               "非法 JSONPath 语法（$ 后须接 . 或 [）：" + std::string(path));
+        }
+        std::string fn = as_string ? "json_extract_string" : "json_extract";
+        return fn + "(" + std::string(cur_expr) + ", " + quote_literal(path) + ")";
+    }
+
+    // 嵌套 STRUCT / LIST 路径访问模式：如 user.address.city、items[1].price、[1]
+    bool needs_parens = cur_expr.find('(') != std::string_view::npos;
+    std::string out = needs_parens ? ("(" + std::string(cur_expr) + ")") : std::string(cur_expr);
+
+    size_t i = 0;
+    size_t n = path.size();
+    while (i < n) {
+        if (path[i] == '.') {
+            return Error::make(ErrorCode::InvalidArgument,
+                               "嵌套路径存在无效的点号位置：" + std::string(path));
+        }
+        if (path[i] == '[') {
+            size_t close = path.find(']', i + 1);
+            if (close == std::string_view::npos) {
+                return Error::make(ErrorCode::InvalidArgument,
+                                   "嵌套路径缺少闭合方括号 ]：" + std::string(path));
+            }
+            std::string_view idx_sv = path.substr(i + 1, close - (i + 1));
+            if (idx_sv.empty()) {
+                return Error::make(ErrorCode::InvalidArgument,
+                                   "嵌套路径列表下标不能为空：" + std::string(path));
+            }
+            size_t start_digit = (idx_sv.front() == '-') ? 1 : 0;
+            if (start_digit >= idx_sv.size()) {
+                return Error::make(ErrorCode::InvalidArgument,
+                                   "嵌套路径列表下标必须为整数：" + std::string(idx_sv));
+            }
+            for (size_t k = start_digit; k < idx_sv.size(); ++k) {
+                if (!std::isdigit(static_cast<unsigned char>(idx_sv[k]))) {
+                    return Error::make(ErrorCode::InvalidArgument,
+                                       "嵌套路径列表下标必须为整数：" + std::string(idx_sv));
+                }
+            }
+            out += "[" + std::string(idx_sv) + "]";
+            i = close + 1;
+            if (i < n) {
+                if (path[i] == '.') {
+                    ++i;
+                    if (i >= n) {
+                        return Error::make(ErrorCode::InvalidArgument,
+                                           "嵌套路径不能以点号结尾：" + std::string(path));
+                    }
+                } else if (path[i] != '[') {
+                    return Error::make(ErrorCode::InvalidArgument,
+                                       "嵌套路径方括号后须接 . 或 [：" + std::string(path));
+                }
+            }
+        } else {
+            size_t seg_start = i;
+            while (i < n && path[i] != '.' && path[i] != '[') {
+                unsigned char c = static_cast<unsigned char>(path[i]);
+                if (c == ';' || c == '\'' || c == '"' || c == '(' || c == ')' ||
+                    c == ']' || std::isspace(c)) {
+                    return Error::make(ErrorCode::InvalidArgument,
+                                       "嵌套路径字段名包含非法字符：" + std::string(path));
+                }
+                ++i;
+            }
+            std::string_view field = path.substr(seg_start, i - seg_start);
+            if (field.empty()) {
+                return Error::make(ErrorCode::InvalidArgument,
+                                   "嵌套路径字段名不能为空：" + std::string(path));
+            }
+            out += "." + quote_ident(field);
+            if (i < n && path[i] == '.') {
+                ++i;
+                if (i >= n) {
+                    return Error::make(ErrorCode::InvalidArgument,
+                                       "嵌套路径不能以点号结尾：" + std::string(path));
+                }
+            }
+        }
+    }
+    return out;
+}
+
 [[nodiscard]] Result<std::string> compile_filter_node_impl(const FilterNode& node, int depth) {
     if (depth > kMaxFilterCompileDepth) {
         return Error::make(ErrorCode::InvalidArgument, "筛选条件树嵌套层级过深");
@@ -457,7 +578,41 @@ Result<CompiledStepBlocks> compile_column_ops(const ColumnOpsSpec& spec,
             continue;
         }
 
-        // 值转换类操作（Cast / FillNull / Trim / RegexReplace / Upper / Lower）：可对同列内联嵌套组合
+        // JsonExtract / DateTrunc / FillFromColumn 若指定了新的 output_column（非空且不等于 column），追加为新列
+        if ((act.op == ColumnActionKind::JsonExtract ||
+             act.op == ColumnActionKind::DateTrunc ||
+             act.op == ColumnActionKind::FillFromColumn) &&
+            !act.output_column.empty() && act.output_column != act.column) {
+            flush_renames();
+            flush_replaces();
+
+            std::string src_expr = quote_ident(act.column);
+            std::string derived_expr;
+            if (act.op == ColumnActionKind::JsonExtract) {
+                AURRY_TRY(jx, compile_json_or_nested_extract(src_expr, act.json_path,
+                                                             act.json_extract_as_string));
+                derived_expr = std::move(jx);
+            } else if (act.op == ColumnActionKind::DateTrunc) {
+                AURRY_TRY(unit, validate_date_trunc_unit(act.date_trunc_unit));
+                derived_expr = "DATE_TRUNC(" + quote_literal(unit) + ", " + src_expr + ")";
+            } else {
+                if (act.fallback_column.empty()) {
+                    return Error::make(ErrorCode::InvalidArgument,
+                                       "从其他列补空 (FillFromColumn) 缺少后备列名");
+                }
+                derived_expr = "COALESCE(" + src_expr + ", " + quote_ident(act.fallback_column) + ")";
+            }
+            std::string out_col = act.output_column;
+            stage_builders.push_back(
+                [derived_expr = std::move(derived_expr),
+                 out_col = std::move(out_col)](std::string_view in_cte) {
+                    return "SELECT\n    *,\n    " + derived_expr + " AS " +
+                           quote_ident(out_col) + "\nFROM " + std::string(in_cte);
+                });
+            continue;
+        }
+
+        // 值转换类操作（Cast / FillNull / Trim / RegexReplace / Upper / Lower / JsonExtract / DateTrunc / NullIfBlank / FillFromColumn）：可对同列内联嵌套组合
         flush_renames();
         std::string cur_expr;
         auto it = pending_replace_idx.find(act.column);
@@ -477,9 +632,11 @@ Result<CompiledStepBlocks> compile_column_ops(const ColumnOpsSpec& spec,
                                 quote_literal(act.parse_format) + ") AS " + dtype + ")";
                 } else if (act.clean_numeric && is_numeric_duckdb_type(dtype)) {
                     std::string fn = act.safe_try_cast ? "TRY_CAST" : "CAST";
-                    std::string cleaned =
+                    std::string stripped =
                         "REGEXP_REPLACE(TRIM(CAST(" + cur_expr +
-                        " AS VARCHAR)), '[¥￥$,，\\s\\x{3000}]', '', 'g')";
+                        " AS VARCHAR)), '[€£%¥￥$,，\\s\\x{3000}]', '', 'g')";
+                    std::string cleaned =
+                        "REGEXP_REPLACE(" + stripped + ", '^\\(([^()]+)\\)$', '-\\1')";
                     next_expr = fn + "(" + cleaned + " AS " + dtype + ")";
                 } else {
                     std::string fn = act.safe_try_cast ? "TRY_CAST" : "CAST";
@@ -516,6 +673,37 @@ Result<CompiledStepBlocks> compile_column_ops(const ColumnOpsSpec& spec,
             case ColumnActionKind::Lower:
                 next_expr = "LOWER(" + cur_expr + ")";
                 break;
+            case ColumnActionKind::JsonExtract: {
+                AURRY_TRY(jx, compile_json_or_nested_extract(cur_expr, act.json_path,
+                                                             act.json_extract_as_string));
+                next_expr = std::move(jx);
+                break;
+            }
+            case ColumnActionKind::DateTrunc: {
+                AURRY_TRY(unit, validate_date_trunc_unit(act.date_trunc_unit));
+                next_expr = "DATE_TRUNC(" + quote_literal(unit) + ", " + cur_expr + ")";
+                break;
+            }
+            case ColumnActionKind::NullIfBlank: {
+                next_expr = "CASE WHEN TRIM(CAST(" + cur_expr +
+                            " AS VARCHAR)) = '' THEN NULL ELSE " + cur_expr + " END";
+                break;
+            }
+            case ColumnActionKind::FillFromColumn: {
+                if (act.fallback_column.empty()) {
+                    return Error::make(ErrorCode::InvalidArgument,
+                                       "从其他列补空 (FillFromColumn) 缺少后备列名");
+                }
+                std::string fb_expr;
+                auto fb_it = pending_replace_idx.find(act.fallback_column);
+                if (fb_it != pending_replace_idx.end()) {
+                    fb_expr = pending_replaces[fb_it->second].second;
+                } else {
+                    fb_expr = quote_ident(act.fallback_column);
+                }
+                next_expr = "COALESCE(" + cur_expr + ", " + fb_expr + ")";
+                break;
+            }
             case ColumnActionKind::Rename:
             case ColumnActionKind::Split:
                 break;
@@ -624,6 +812,51 @@ Result<std::string> compile_window_expr(const ComputeItem& item) {
                ") AS DOUBLE), 0)";
     }
 
+    // cumulative_pct 特化：累计求和 / 分区总和（NULLIF 防除零）
+    if (item.window_func == WindowFunc::CumulativePct) {
+        AURRY_TRY(col, require_target());
+        std::string part_only;
+        if (!item.partition_by.empty()) {
+            part_only = "PARTITION BY " + join_quoted_idents(item.partition_by);
+        }
+        std::string run_over = part_only;
+        if (!item.order_by.empty()) {
+            AURRY_TRY(ord, compile_sort_specs(item.order_by, false));
+            if (!run_over.empty()) run_over += " ";
+            run_over += "ORDER BY " + ord;
+        }
+        if (!run_over.empty()) run_over += " ";
+        run_over += "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW";
+        return "CAST(SUM(" + col + ") OVER (" + run_over +
+               ") AS DOUBLE) / NULLIF(CAST(SUM(" + col + ") OVER (" + part_only +
+               ") AS DOUBLE), 0)";
+    }
+
+    // pct_change 特化：(col - LAG(col, offset)) / NULLIF(LAG(col, offset), 0)
+    if (item.window_func == WindowFunc::PctChange) {
+        AURRY_TRY(col, require_target());
+        if (item.offset < 1) {
+            return Error::make(ErrorCode::InvalidArgument, "环比变化率 (PctChange) 偏移量必须 >= 1");
+        }
+        std::string over_parts;
+        if (!item.partition_by.empty()) {
+            over_parts += "PARTITION BY " + join_quoted_idents(item.partition_by);
+        }
+        if (!item.order_by.empty()) {
+            AURRY_TRY(ord, compile_sort_specs(item.order_by, false));
+            if (!over_parts.empty()) over_parts += " ";
+            over_parts += "ORDER BY " + ord;
+        }
+        std::string lag_expr = "LAG(" + col + ", " + std::to_string(item.offset);
+        auto def = trim_sv(item.default_expr);
+        if (!def.empty()) {
+            lag_expr += ", " + std::string(def);
+        }
+        lag_expr += ") OVER (" + over_parts + ")";
+        return "(CAST(" + col + " AS DOUBLE) - CAST(" + lag_expr +
+               " AS DOUBLE)) / NULLIF(CAST(" + lag_expr + " AS DOUBLE), 0)";
+    }
+
     bool supports_frame =
         item.window_func == WindowFunc::Sum ||
         item.window_func == WindowFunc::Avg ||
@@ -674,6 +907,38 @@ Result<std::string> compile_window_expr(const ComputeItem& item) {
             }
 
             frame_sql = "ROWS BETWEEN " + start_bound + " AND " + end_bound;
+        } else if (item.frame == WindowFrameMode::RangeInterval) {
+            if (item.order_by.size() != 1) {
+                return Error::make(ErrorCode::InvalidArgument,
+                                   "RANGE INTERVAL 窗口帧必须且仅能指定 1 个排序列 (ORDER BY)");
+            }
+            if (item.range_preceding_value < -1 || item.range_following_value < -1) {
+                return Error::make(ErrorCode::InvalidArgument,
+                                   "RANGE INTERVAL 窗口范围值不能小于 -1（-1 表示 UNBOUNDED）");
+            }
+            AURRY_TRY(unit, validate_range_interval_unit(item.range_unit));
+
+            std::string start_bound;
+            if (item.range_preceding_value < 0) {
+                start_bound = "UNBOUNDED PRECEDING";
+            } else if (item.range_preceding_value == 0) {
+                start_bound = "CURRENT ROW";
+            } else {
+                start_bound = "INTERVAL " + std::to_string(item.range_preceding_value) + " " +
+                              unit + " PRECEDING";
+            }
+
+            std::string end_bound;
+            if (item.range_following_value < 0) {
+                end_bound = "UNBOUNDED FOLLOWING";
+            } else if (item.range_following_value == 0) {
+                end_bound = "CURRENT ROW";
+            } else {
+                end_bound = "INTERVAL " + std::to_string(item.range_following_value) + " " +
+                            unit + " FOLLOWING";
+            }
+
+            frame_sql = "RANGE BETWEEN " + start_bound + " AND " + end_bound;
         } else {
             // Auto 策略：RunningSum 默认累计到当前行；LastValue 有序时默认覆盖至分区末尾
             if (item.window_func == WindowFunc::RunningSum) {
@@ -760,6 +1025,8 @@ Result<std::string> compile_window_expr(const ComputeItem& item) {
             break;
         }
         case WindowFunc::PctOfGroup:
+        case WindowFunc::CumulativePct:
+        case WindowFunc::PctChange:
             break;
     }
 
@@ -969,10 +1236,25 @@ Result<CompiledStepBlocks> compile_aggregate_pivot(const AggregatePivotSpec& spe
             return Error::make(ErrorCode::InvalidArgument, "透视操作缺少列维度字段（pivot_column）");
         }
         AURRY_TRY_VOID(validate_non_empty_columns(pv.row_keys, "透视行维度列"));
-        AggSpec agg;
-        agg.func = pv.agg_func;
-        agg.column = pv.value_column;
-        AURRY_TRY(agg_expr, compile_agg_expr(agg));
+
+        std::string using_clause;
+        if (!pv.aggregations.empty()) {
+            for (size_t i = 0; i < pv.aggregations.size(); ++i) {
+                if (i > 0) using_clause += ", ";
+                const auto& a = pv.aggregations[i];
+                AURRY_TRY(expr, compile_agg_expr(a));
+                using_clause += expr;
+                if (!a.alias.empty()) {
+                    using_clause += " AS " + quote_ident(a.alias);
+                }
+            }
+        } else {
+            AggSpec agg;
+            agg.func = pv.agg_func;
+            agg.column = pv.value_column;
+            AURRY_TRY(agg_expr, compile_agg_expr(agg));
+            using_clause = std::move(agg_expr);
+        }
 
         std::string body = "PIVOT " + std::string(prev_cte) + "\nON " + quote_ident(pv.pivot_column);
         if (!pv.in_values.empty()) {
@@ -983,7 +1265,7 @@ Result<CompiledStepBlocks> compile_aggregate_pivot(const AggregatePivotSpec& spe
             }
             body += ")";
         }
-        body += "\nUSING " + agg_expr;
+        body += "\nUSING " + using_clause;
         if (!pv.row_keys.empty()) {
             body += "\nGROUP BY " + join_quoted_idents(pv.row_keys);
         }
@@ -1325,6 +1607,7 @@ Result<CompiledStepBlocks> compile_sort_slice(const SortSliceSpec& spec,
     if (spec.limit < 0 || spec.offset < 0) {
         return Error::make(ErrorCode::InvalidArgument, "切片数量 limit 与偏移量 offset 不能为负数");
     }
+    AURRY_TRY_VOID(validate_non_empty_columns(spec.partition_by, "排序分组列"));
 
     std::vector<SortSpec> effective_sort;
     if (spec.slice_mode == SliceMode::TopN || spec.slice_mode == SliceMode::BottomN) {
@@ -1347,14 +1630,35 @@ Result<CompiledStepBlocks> compile_sort_slice(const SortSliceSpec& spec,
     }
 
     std::string body = "SELECT *\nFROM " + std::string(prev_cte);
-    if (!effective_sort.empty()) {
-        AURRY_TRY(ord, compile_sort_specs(effective_sort, false));
-        body += "\nORDER BY " + ord;
-    }
-    if (spec.slice_mode != SliceMode::None) {
-        body += "\nLIMIT " + std::to_string(spec.limit);
+    if (!spec.partition_by.empty() && spec.slice_mode != SliceMode::None) {
+        std::string part_sql = join_quoted_idents(spec.partition_by);
+        std::string over_sql = "PARTITION BY " + part_sql;
+        std::string ord_sql;
+        if (!effective_sort.empty()) {
+            AURRY_TRY(ord, compile_sort_specs(effective_sort, false));
+            ord_sql = std::move(ord);
+            over_sql += " ORDER BY " + ord_sql;
+        }
+        std::string rn_expr = "ROW_NUMBER() OVER (" + over_sql + ")";
         if (spec.offset > 0) {
-            body += " OFFSET " + std::to_string(spec.offset);
+            body += "\nQUALIFY " + rn_expr + " > " + std::to_string(spec.offset) + " AND " +
+                    rn_expr + " <= " + std::to_string(spec.offset + spec.limit);
+        } else {
+            body += "\nQUALIFY " + rn_expr + " <= " + std::to_string(spec.limit);
+        }
+        if (!ord_sql.empty()) {
+            body += "\nORDER BY " + part_sql + ", " + ord_sql;
+        }
+    } else {
+        if (!effective_sort.empty()) {
+            AURRY_TRY(ord, compile_sort_specs(effective_sort, false));
+            body += "\nORDER BY " + ord;
+        }
+        if (spec.slice_mode != SliceMode::None) {
+            body += "\nLIMIT " + std::to_string(spec.limit);
+            if (spec.offset > 0) {
+                body += " OFFSET " + std::to_string(spec.offset);
+            }
         }
     }
 
@@ -1528,58 +1832,100 @@ Result<std::string> compile_agg_expr(const AggSpec& agg) {
         }
         return quote_ident(agg.column);
     };
+    auto require_order_col = [&](std::string_view fn_name) -> Result<std::string> {
+        if (agg.order_column.empty()) {
+            return Error::make(ErrorCode::InvalidArgument,
+                               "聚合函数 " + std::string(fn_name) + " 缺少排序依据列 (order_column)");
+        }
+        return quote_ident(agg.order_column);
+    };
 
+    std::string expr;
     switch (agg.func) {
         case AggFunc::CountAll:
-            return std::string("COUNT(*)");
+            expr = "COUNT(*)";
+            break;
         case AggFunc::Count:
-            if (agg.column.empty()) return std::string("COUNT(*)");
-            return "COUNT(" + quote_ident(agg.column) + ")";
+            if (agg.column.empty()) expr = "COUNT(*)";
+            else expr = "COUNT(" + quote_ident(agg.column) + ")";
+            break;
         case AggFunc::CountDistinct: {
             AURRY_TRY(c, require_col("COUNT(DISTINCT)"));
-            return "COUNT(DISTINCT " + c + ")";
+            expr = "COUNT(DISTINCT " + c + ")";
+            break;
         }
         case AggFunc::Sum: {
             AURRY_TRY(c, require_col("SUM"));
-            return "SUM(" + c + ")";
+            expr = "SUM(" + c + ")";
+            break;
         }
         case AggFunc::Avg: {
             AURRY_TRY(c, require_col("AVG"));
-            return "AVG(" + c + ")";
+            expr = "AVG(" + c + ")";
+            break;
         }
         case AggFunc::Median: {
             AURRY_TRY(c, require_col("MEDIAN"));
-            return "MEDIAN(" + c + ")";
+            expr = "MEDIAN(" + c + ")";
+            break;
         }
         case AggFunc::Min: {
             AURRY_TRY(c, require_col("MIN"));
-            return "MIN(" + c + ")";
+            expr = "MIN(" + c + ")";
+            break;
         }
         case AggFunc::Max: {
             AURRY_TRY(c, require_col("MAX"));
-            return "MAX(" + c + ")";
+            expr = "MAX(" + c + ")";
+            break;
         }
         case AggFunc::Stddev: {
             AURRY_TRY(c, require_col("STDDEV"));
-            return "STDDEV_SAMP(" + c + ")";
+            expr = "STDDEV_SAMP(" + c + ")";
+            break;
         }
         case AggFunc::Quantile: {
             AURRY_TRY(c, require_col("QUANTILE"));
             if (!std::isfinite(agg.quantile) || agg.quantile < 0.0 || agg.quantile > 1.0) {
                 return Error::make(ErrorCode::InvalidArgument, "分位数必须在 [0, 1] 之间");
             }
-            return "QUANTILE_CONT(" + c + ", " + format_double_clean(agg.quantile) + ")";
+            expr = "QUANTILE_CONT(" + c + ", " + format_double_clean(agg.quantile) + ")";
+            break;
         }
         case AggFunc::StringAgg: {
             AURRY_TRY(c, require_col("STRING_AGG"));
             std::string arg = "CAST(" + c + " AS VARCHAR)";
             if (agg.distinct) {
-                return "STRING_AGG(DISTINCT " + arg + ", " + quote_literal(agg.separator) + ")";
+                expr = "STRING_AGG(DISTINCT " + arg + ", " + quote_literal(agg.separator) + ")";
+            } else {
+                expr = "STRING_AGG(" + arg + ", " + quote_literal(agg.separator) + ")";
             }
-            return "STRING_AGG(" + arg + ", " + quote_literal(agg.separator) + ")";
+            break;
+        }
+        case AggFunc::ArgMax: {
+            AURRY_TRY(c, require_col("ARG_MAX"));
+            AURRY_TRY(oc, require_order_col("ARG_MAX"));
+            expr = "ARG_MAX(" + c + ", " + oc + ")";
+            break;
+        }
+        case AggFunc::ArgMin: {
+            AURRY_TRY(c, require_col("ARG_MIN"));
+            AURRY_TRY(oc, require_order_col("ARG_MIN"));
+            expr = "ARG_MIN(" + c + ", " + oc + ")";
+            break;
         }
     }
-    return Error::make(ErrorCode::InvalidArgument, "不支持的聚合函数");
+    if (expr.empty()) {
+        return Error::make(ErrorCode::InvalidArgument, "不支持的聚合函数");
+    }
+
+    if (agg.filter.has_value()) {
+        AURRY_TRY(filter_sql, compile_filter_node(*agg.filter));
+        if (!filter_sql.empty() && filter_sql != "TRUE") {
+            expr += " FILTER (WHERE " + filter_sql + ")";
+        }
+    }
+    return expr;
 }
 
 std::string default_agg_alias(const AggSpec& agg) {
@@ -1596,6 +1942,8 @@ std::string default_agg_alias(const AggSpec& agg) {
         case AggFunc::Quantile:
             return agg.column + "_P" + std::to_string(static_cast<int>(std::llround(agg.quantile * 100.0)));
         case AggFunc::StringAgg: return agg.column + "_拼接";
+        case AggFunc::ArgMax: return agg.column + "_最大对应";
+        case AggFunc::ArgMin: return agg.column + "_最小对应";
     }
     return "聚合值";
 }

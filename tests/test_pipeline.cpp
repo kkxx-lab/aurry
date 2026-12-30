@@ -1514,12 +1514,12 @@ void test_v4_sliding_window_smart_cast_non_equi_and_roundtrip() {
         AURRY_EXPECT_TRUE(res.has_value());
         AURRY_EXPECT_TRUE(contains(
             res->sql,
-            "TRY_CAST(REGEXP_REPLACE(TRIM(CAST(\"金额文本\" AS VARCHAR)), "
-            "'[¥￥$,，\\s\\x{3000}]', '', 'g') AS DECIMAL(18,2)) AS \"金额文本\""));
+            "TRY_CAST(REGEXP_REPLACE(REGEXP_REPLACE(TRIM(CAST(\"金额文本\" AS VARCHAR)), "
+            "'[€£%¥￥$,，\\s\\x{3000}]', '', 'g'), '^\\(([^()]+)\\)$', '-\\1') AS DECIMAL(18,2)) AS \"金额文本\""));
         AURRY_EXPECT_TRUE(contains(
             res->sql,
-            "CAST(REGEXP_REPLACE(TRIM(CAST(\"数量文本\" AS VARCHAR)), "
-            "'[¥￥$,，\\s\\x{3000}]', '', 'g') AS BIGINT) AS \"数量文本\""));
+            "CAST(REGEXP_REPLACE(REGEXP_REPLACE(TRIM(CAST(\"数量文本\" AS VARCHAR)), "
+            "'[€£%¥￥$,，\\s\\x{3000}]', '', 'g'), '^\\(([^()]+)\\)$', '-\\1') AS BIGINT) AS \"数量文本\""));
         AURRY_EXPECT_TRUE(contains(
             res->sql,
             "CAST(TRY_STRPTIME(TRIM(CAST(\"日期文本\" AS VARCHAR)), '%Y年%m月%d日') AS DATE) AS \"日期文本\""));
@@ -2067,6 +2067,474 @@ void test_diff_compiler_unified_predicates_occurrence_and_tolerance() {
     }
 }
 
+void test_v6_duckdb_analytics_extensions_and_codec() {
+    auto compiler = create_pipeline_compiler();
+
+    // 1. SortSlice with partition_by (QUALIFY ROW_NUMBER()) vs global LIMIT
+    {
+        PipelineDef p;
+        p.source_relation = "orders";
+        SortSliceSpec ss;
+        ss.partition_by = {"region"};
+        ss.sort_keys = {SortSpec{"amount", false, false}};
+        ss.slice_mode = SliceMode::TopN;
+        ss.rank_column = "amount";
+        ss.limit = 3;
+        p.steps.push_back(PipelineStep{"s1", StepKind::SortSlice, "分组Top3", true, ss});
+
+        auto compiled = compiler->compile(p);
+        AURRY_EXPECT_TRUE(compiled.has_value());
+        AURRY_EXPECT_TRUE(contains(
+            compiled->sql,
+            "QUALIFY ROW_NUMBER() OVER (PARTITION BY \"region\" ORDER BY \"amount\" DESC NULLS LAST) <= 3"));
+        AURRY_EXPECT_FALSE(contains(compiled->sql, "LIMIT 3"));
+
+        // BottomN partitioned
+        ss.slice_mode = SliceMode::BottomN;
+        ss.limit = 2;
+        p.steps[0].spec = ss;
+        auto bot = compiler->compile(p);
+        AURRY_EXPECT_TRUE(bot.has_value());
+        AURRY_EXPECT_TRUE(contains(
+            bot->sql,
+            "QUALIFY ROW_NUMBER() OVER (PARTITION BY \"region\" ORDER BY \"amount\" ASC NULLS LAST) <= 2"));
+
+        // LimitOffset partitioned with offset > 0
+        ss.slice_mode = SliceMode::LimitOffset;
+        ss.limit = 5;
+        ss.offset = 2;
+        p.steps[0].spec = ss;
+        auto lo = compiler->compile(p);
+        AURRY_EXPECT_TRUE(lo.has_value());
+        AURRY_EXPECT_TRUE(contains(
+            lo->sql,
+            "QUALIFY ROW_NUMBER() OVER (PARTITION BY \"region\" ORDER BY \"amount\" DESC NULLS LAST) > 2 "
+            "AND ROW_NUMBER() OVER (PARTITION BY \"region\" ORDER BY \"amount\" DESC NULLS LAST) <= 7"));
+
+        // Global (empty partition_by) preserves ORDER BY ... LIMIT
+        ss.partition_by.clear();
+        p.steps[0].spec = ss;
+        auto glob = compiler->compile(p);
+        AURRY_EXPECT_TRUE(glob.has_value());
+        AURRY_EXPECT_TRUE(contains(glob->sql, "LIMIT 5 OFFSET 2"));
+        AURRY_EXPECT_FALSE(contains(glob->sql, "QUALIFY"));
+    }
+
+    // 2. ComputeWindow RangeInterval, CumulativePct, PctChange + validation
+    {
+        PipelineDef p;
+        p.source_relation = "daily_sales";
+        ComputeWindowSpec cw;
+
+        ComputeItem rng;
+        rng.output_column = "rolling_7d";
+        rng.mode = ComputeMode::Window;
+        rng.window_func = WindowFunc::Sum;
+        rng.target_column = "amount";
+        rng.partition_by = {"region"};
+        rng.order_by = {SortSpec{"dt", true, false}};
+        rng.frame = WindowFrameMode::RangeInterval;
+        rng.range_preceding_value = 7;
+        rng.range_following_value = 0;
+        rng.range_unit = "DAY";
+        cw.items.push_back(rng);
+
+        ComputeItem rng_both = rng;
+        rng_both.output_column = "rolling_pm";
+        rng_both.range_preceding_value = 2;
+        rng_both.range_following_value = 3;
+        rng_both.range_unit = "MONTH";
+        cw.items.push_back(rng_both);
+
+        ComputeItem cpct;
+        cpct.output_column = "cum_pct";
+        cpct.mode = ComputeMode::Window;
+        cpct.window_func = WindowFunc::CumulativePct;
+        cpct.target_column = "amount";
+        cpct.partition_by = {"region"};
+        cpct.order_by = {SortSpec{"dt", true, false}};
+        cw.items.push_back(cpct);
+
+        ComputeItem pdelta;
+        pdelta.output_column = "pct_chg";
+        pdelta.mode = ComputeMode::Window;
+        pdelta.window_func = WindowFunc::PctChange;
+        pdelta.target_column = "amount";
+        pdelta.partition_by = {"region"};
+        pdelta.order_by = {SortSpec{"dt", true, false}};
+        pdelta.offset = 1;
+        cw.items.push_back(pdelta);
+
+        p.steps.push_back(PipelineStep{"s1", StepKind::ComputeWindow, "窗口分析", true, cw});
+        auto compiled = compiler->compile(p);
+        AURRY_EXPECT_TRUE(compiled.has_value());
+        AURRY_EXPECT_TRUE(contains(compiled->sql, "RANGE BETWEEN INTERVAL 7 DAY PRECEDING AND CURRENT ROW"));
+        AURRY_EXPECT_TRUE(contains(compiled->sql, "RANGE BETWEEN INTERVAL 2 MONTH PRECEDING AND INTERVAL 3 MONTH FOLLOWING"));
+        AURRY_EXPECT_TRUE(contains(compiled->sql, "NULLIF(CAST(SUM(\"amount\") OVER (PARTITION BY \"region\") AS DOUBLE), 0)"));
+        AURRY_EXPECT_TRUE(contains(compiled->sql, "LAG(\"amount\", 1) OVER (PARTITION BY \"region\" ORDER BY \"dt\" ASC NULLS LAST)"));
+        AURRY_EXPECT_TRUE(contains(compiled->sql, "NULLIF(CAST(LAG(\"amount\", 1)"));
+
+        // RangeInterval validation: order_by.size() != 1
+        PipelineDef bad;
+        bad.source_relation = "daily_sales";
+        ComputeWindowSpec bad_cw;
+        ComputeItem bad_rng = rng;
+        bad_rng.order_by.clear();
+        bad_cw.items.push_back(bad_rng);
+        bad.steps.push_back(PipelineStep{"b1", StepKind::ComputeWindow, "err", true, bad_cw});
+        auto err0 = compiler->compile(bad);
+        AURRY_EXPECT_FALSE(err0.has_value());
+        AURRY_EXPECT_TRUE(err0.error().code == ErrorCode::InvalidArgument);
+
+        bad_rng.order_by = {SortSpec{"dt", true, false}, SortSpec{"id", true, false}};
+        bad_cw.items[0] = bad_rng;
+        bad.steps[0].spec = bad_cw;
+        auto err2 = compiler->compile(bad);
+        AURRY_EXPECT_FALSE(err2.has_value());
+        AURRY_EXPECT_TRUE(err2.error().code == ErrorCode::InvalidArgument);
+
+        // Invalid range_unit (SQL injection attempt)
+        bad_rng.order_by = {SortSpec{"dt", true, false}};
+        bad_rng.range_unit = "DAY; DROP TABLE x";
+        bad_cw.items[0] = bad_rng;
+        bad.steps[0].spec = bad_cw;
+        auto err_unit = compiler->compile(bad);
+        AURRY_EXPECT_FALSE(err_unit.has_value());
+        AURRY_EXPECT_TRUE(err_unit.error().code == ErrorCode::InvalidArgument);
+
+        // range_preceding_value < -1 (-1 means UNBOUNDED)
+        bad_rng.range_unit = "DAY";
+        bad_rng.range_preceding_value = -2;
+        bad_cw.items[0] = bad_rng;
+        bad.steps[0].spec = bad_cw;
+        AURRY_EXPECT_FALSE(compiler->compile(bad).has_value());
+
+        // PctChange offset < 1
+        ComputeItem bad_pct = pdelta;
+        bad_pct.offset = 0;
+        bad_cw.items[0] = bad_pct;
+        bad.steps[0].spec = bad_cw;
+        AURRY_EXPECT_FALSE(compiler->compile(bad).has_value());
+    }
+
+    // 3. AggregatePivot: ArgMax, ArgMin, AggSpec::filter, and multi-metric PivotSpec
+    {
+        PipelineDef p;
+        p.source_relation = "orders";
+        AggregatePivotSpec agg;
+        agg.mode = AggregateMode::GroupBy;
+        agg.group_by = {"region"};
+
+        AggSpec paid_sum;
+        paid_sum.func = AggFunc::Sum;
+        paid_sum.column = "amount";
+        paid_sum.alias = "paid_total";
+        paid_sum.filter = FilterNode::make_condition("status", FilterOp::Eq, "paid", "text");
+        agg.aggregations.push_back(paid_sum);
+
+        AggSpec latest;
+        latest.func = AggFunc::ArgMax;
+        latest.column = "status";
+        latest.order_column = "order_date";
+        latest.alias = "latest_status";
+        agg.aggregations.push_back(latest);
+
+        AggSpec earliest;
+        earliest.func = AggFunc::ArgMin;
+        earliest.column = "amount";
+        earliest.order_column = "order_date";
+        earliest.alias = "first_amount";
+        earliest.filter = FilterNode::make_condition("amount", FilterOp::Gt, "0", "number");
+        agg.aggregations.push_back(earliest);
+
+        p.steps.push_back(PipelineStep{"s1", StepKind::AggregatePivot, "条件聚合", true, agg});
+        auto compiled = compiler->compile(p);
+        AURRY_EXPECT_TRUE(compiled.has_value());
+        AURRY_EXPECT_TRUE(contains(compiled->sql, "SUM(\"amount\") FILTER (WHERE (\"status\" = 'paid')) AS \"paid_total\""));
+        AURRY_EXPECT_TRUE(contains(compiled->sql, "ARG_MAX(\"status\", \"order_date\") AS \"latest_status\""));
+        AURRY_EXPECT_TRUE(contains(compiled->sql, "ARG_MIN(\"amount\", \"order_date\") FILTER (WHERE (\"amount\" > 0)) AS \"first_amount\""));
+
+        // ArgMax missing order_column -> InvalidArgument
+        AggregatePivotSpec bad_agg = agg;
+        bad_agg.aggregations = {AggSpec{}};
+        bad_agg.aggregations[0].func = AggFunc::ArgMax;
+        bad_agg.aggregations[0].column = "status";
+        bad_agg.aggregations[0].order_column = "";
+        PipelineDef bad_p;
+        bad_p.source_relation = "orders";
+        bad_p.steps.push_back(PipelineStep{"b1", StepKind::AggregatePivot, "err", true, bad_agg});
+        auto err_arg = compiler->compile(bad_p);
+        AURRY_EXPECT_FALSE(err_arg.has_value());
+        AURRY_EXPECT_TRUE(err_arg.error().code == ErrorCode::InvalidArgument);
+
+        // Multi-metric PivotSpec
+        AggregatePivotSpec mpiv;
+        mpiv.mode = AggregateMode::Pivot;
+        mpiv.pivot.row_keys = {"region"};
+        mpiv.pivot.pivot_column = "quarter";
+        mpiv.pivot.in_values = {"Q1", "Q2"};
+        AggSpec pa1;
+        pa1.func = AggFunc::Sum;
+        pa1.column = "amount";
+        pa1.alias = "rev";
+        AggSpec pa2;
+        pa2.func = AggFunc::CountAll;
+        pa2.alias = "paid_cnt";
+        pa2.filter = FilterNode::make_condition("status", FilterOp::Eq, "paid", "text");
+        mpiv.pivot.aggregations = {pa1, pa2};
+
+        PipelineDef piv_p;
+        piv_p.source_relation = "orders";
+        piv_p.steps.push_back(PipelineStep{"p1", StepKind::AggregatePivot, "多指标透视", true, mpiv});
+        auto piv_sql = compiler->compile(piv_p);
+        AURRY_EXPECT_TRUE(piv_sql.has_value());
+        AURRY_EXPECT_TRUE(contains(
+            piv_sql->sql,
+            "USING SUM(\"amount\") AS \"rev\", COUNT(*) FILTER (WHERE (\"status\" = 'paid')) AS \"paid_cnt\""));
+    }
+
+    // 4. ColumnOps: JsonExtract, DateTrunc, NullIfBlank, FillFromColumn, clean_numeric
+    {
+        PipelineDef p;
+        p.source_relation = "raw_events";
+        ColumnOpsSpec co;
+
+        ColumnAction je1;
+        je1.op = ColumnActionKind::JsonExtract;
+        je1.column = "payload";
+        je1.json_path = "$.user.city";
+        je1.json_extract_as_string = true;
+        je1.output_column = "user_city";
+        co.actions.push_back(je1);
+
+        ColumnAction je2;
+        je2.op = ColumnActionKind::JsonExtract;
+        je2.column = "payload";
+        je2.json_path = "$.score";
+        je2.json_extract_as_string = false;
+        je2.output_column = "score_json";
+        co.actions.push_back(je2);
+
+        ColumnAction je3;
+        je3.op = ColumnActionKind::JsonExtract;
+        je3.column = "meta_struct";
+        je3.json_path = "items[1].sku";
+        je3.output_column = "first_sku";
+        co.actions.push_back(je3);
+
+        ColumnAction dt;
+        dt.op = ColumnActionKind::DateTrunc;
+        dt.column = "created_at";
+        dt.date_trunc_unit = "month";
+        dt.output_column = "created_month";
+        co.actions.push_back(dt);
+
+        ColumnAction nib;
+        nib.op = ColumnActionKind::NullIfBlank;
+        nib.column = "note";
+        co.actions.push_back(nib);
+
+        ColumnAction ffc;
+        ffc.op = ColumnActionKind::FillFromColumn;
+        ffc.column = "phone";
+        ffc.fallback_column = "backup_phone";
+        ffc.output_column = "contact_phone";
+        co.actions.push_back(ffc);
+
+        ColumnAction cn;
+        cn.op = ColumnActionKind::Cast;
+        cn.column = "raw_amt";
+        cn.target_type = "DOUBLE";
+        cn.safe_try_cast = true;
+        cn.clean_numeric = true;
+        co.actions.push_back(cn);
+
+        p.steps.push_back(PipelineStep{"c1", StepKind::ColumnOps, "清洗与提取", true, co});
+        auto compiled = compiler->compile(p);
+        AURRY_EXPECT_TRUE(compiled.has_value());
+        AURRY_EXPECT_TRUE(contains(compiled->sql, "json_extract_string(\"payload\", '$.user.city') AS \"user_city\""));
+        AURRY_EXPECT_TRUE(contains(compiled->sql, "json_extract(\"payload\", '$.score') AS \"score_json\""));
+        AURRY_EXPECT_TRUE(contains(compiled->sql, "\"meta_struct\".\"items\"[1].\"sku\" AS \"first_sku\""));
+        AURRY_EXPECT_TRUE(contains(compiled->sql, "DATE_TRUNC('month', \"created_at\") AS \"created_month\""));
+        AURRY_EXPECT_TRUE(contains(compiled->sql, "CASE WHEN TRIM(CAST(\"note\" AS VARCHAR)) = '' THEN NULL ELSE \"note\" END AS \"note\""));
+        AURRY_EXPECT_TRUE(contains(compiled->sql, "COALESCE(\"phone\", \"backup_phone\") AS \"contact_phone\""));
+        AURRY_EXPECT_TRUE(contains(compiled->sql, "'^\\(([^()]+)\\)$', '-\\1'"));
+        AURRY_EXPECT_TRUE(contains(compiled->sql, "€£%¥￥$,，"));
+
+        // Validation: invalid date_trunc_unit, empty json_path, unsafe nested path, empty fallback_column
+        auto expect_invalid_action = [&](const ColumnAction& bad_act) {
+            PipelineDef bp;
+            bp.source_relation = "raw_events";
+            ColumnOpsSpec bco;
+            bco.actions.push_back(bad_act);
+            bp.steps.push_back(PipelineStep{"b", StepKind::ColumnOps, "err", true, bco});
+            auto r = compiler->compile(bp);
+            AURRY_EXPECT_FALSE(r.has_value());
+            AURRY_EXPECT_TRUE(r.error().code == ErrorCode::InvalidArgument);
+        };
+        ColumnAction bad_dt = dt;
+        bad_dt.date_trunc_unit = "month'; DROP TABLE x;--";
+        expect_invalid_action(bad_dt);
+
+        ColumnAction bad_jp = je1;
+        bad_jp.json_path = "";
+        expect_invalid_action(bad_jp);
+
+        ColumnAction bad_nested = je3;
+        bad_nested.json_path = "items[1]; DROP TABLE x";
+        expect_invalid_action(bad_nested);
+
+        ColumnAction bad_ffc = ffc;
+        bad_ffc.fallback_column = "";
+        expect_invalid_action(bad_ffc);
+    }
+
+    // 5. PipelineCodec full JSON round-trip + legacy v1 JSON backward compatibility
+    {
+        PipelineDef full;
+        full.version = 1;
+        full.source_relation = "t_src";
+
+        ColumnOpsSpec co;
+        ColumnAction a1;
+        a1.op = ColumnActionKind::JsonExtract;
+        a1.column = "j";
+        a1.json_path = "$.a.b";
+        a1.json_extract_as_string = false;
+        a1.output_column = "ab";
+        ColumnAction a2;
+        a2.op = ColumnActionKind::DateTrunc;
+        a2.column = "ts";
+        a2.date_trunc_unit = "quarter";
+        a2.output_column = "qtr";
+        ColumnAction a3;
+        a3.op = ColumnActionKind::NullIfBlank;
+        a3.column = "txt";
+        ColumnAction a4;
+        a4.op = ColumnActionKind::FillFromColumn;
+        a4.column = "c1";
+        a4.fallback_column = "c2";
+        co.actions = {a1, a2, a3, a4};
+        full.steps.push_back(PipelineStep{"s1", StepKind::ColumnOps, "colops", true, co});
+
+        ComputeWindowSpec cw;
+        ComputeItem w1;
+        w1.output_column = "r7";
+        w1.mode = ComputeMode::Window;
+        w1.window_func = WindowFunc::Sum;
+        w1.target_column = "v";
+        w1.order_by = {SortSpec{"dt", true, false}};
+        w1.frame = WindowFrameMode::RangeInterval;
+        w1.range_preceding_value = 14;
+        w1.range_following_value = 1;
+        w1.range_unit = "DAY";
+        ComputeItem w2;
+        w2.output_column = "cp";
+        w2.mode = ComputeMode::Window;
+        w2.window_func = WindowFunc::CumulativePct;
+        w2.target_column = "v";
+        w2.order_by = {SortSpec{"dt", true, false}};
+        ComputeItem w3;
+        w3.output_column = "pc";
+        w3.mode = ComputeMode::Window;
+        w3.window_func = WindowFunc::PctChange;
+        w3.target_column = "v";
+        w3.order_by = {SortSpec{"dt", true, false}};
+        w3.offset = 2;
+        cw.items = {w1, w2, w3};
+        full.steps.push_back(PipelineStep{"s2", StepKind::ComputeWindow, "win", true, cw});
+
+        AggregatePivotSpec ap;
+        ap.mode = AggregateMode::Pivot;
+        ap.pivot.row_keys = {"grp"};
+        ap.pivot.pivot_column = "cat";
+        AggSpec pa;
+        pa.func = AggFunc::ArgMax;
+        pa.column = "v";
+        pa.order_column = "dt";
+        pa.alias = "latest_v";
+        pa.filter = FilterNode::make_condition("v", FilterOp::Gt, "0", "number");
+        ap.pivot.aggregations = {pa};
+        full.steps.push_back(PipelineStep{"s3", StepKind::AggregatePivot, "piv", true, ap});
+
+        SortSliceSpec ss;
+        ss.partition_by = {"grp"};
+        ss.sort_keys = {SortSpec{"latest_v", false, true}};
+        ss.slice_mode = SliceMode::TopN;
+        ss.rank_column = "latest_v";
+        ss.limit = 5;
+        full.steps.push_back(PipelineStep{"s4", StepKind::SortSlice, "top5", true, ss});
+
+        auto sql_before = compiler->compile(full);
+        AURRY_EXPECT_TRUE(sql_before.has_value());
+
+        Json serialized = compiler->pipeline_to_json(full);
+        auto restored = compiler->pipeline_from_json(serialized);
+        AURRY_EXPECT_TRUE(restored.has_value());
+        auto sql_after = compiler->compile(*restored);
+        AURRY_EXPECT_TRUE(sql_after.has_value());
+        AURRY_EXPECT_EQ(sql_before->sql, sql_after->sql);
+
+        // Legacy v1 JSON without any new keys
+        const std::string legacy_v1 = R"JSON({
+            "version": 1,
+            "source_relation": "legacy_tbl",
+            "steps": [
+                {
+                    "id": "st1",
+                    "kind": "column_ops",
+                    "label": "cast",
+                    "enabled": true,
+                    "spec": {
+                        "selected_columns": [],
+                        "hidden_columns": [],
+                        "actions": [{"op": "trim", "column": "name", "trim_mode": "both"}]
+                    }
+                },
+                {
+                    "id": "st2",
+                    "kind": "aggregate_pivot",
+                    "label": "piv",
+                    "enabled": true,
+                    "spec": {
+                        "mode": "pivot",
+                        "group_by": [],
+                        "aggregations": [],
+                        "pivot": {
+                            "row_keys": ["region"],
+                            "pivot_column": "qtr",
+                            "value_column": "amt",
+                            "agg_func": "sum",
+                            "in_values": ["Q1", "Q2"]
+                        }
+                    }
+                },
+                {
+                    "id": "st3",
+                    "kind": "sort_slice",
+                    "label": "top",
+                    "enabled": true,
+                    "spec": {
+                        "sort_keys": [{"column": "region", "ascending": true, "nulls_first": false}],
+                        "slice_mode": "limit_offset",
+                        "limit": 10,
+                        "offset": 0
+                    }
+                }
+            ]
+        })JSON";
+        auto legacy_json = Json::parse(legacy_v1);
+        AURRY_EXPECT_TRUE(legacy_json.has_value());
+        auto legacy_pipe = compiler->pipeline_from_json(*legacy_json);
+        AURRY_EXPECT_TRUE(legacy_pipe.has_value());
+        auto legacy_sql = compiler->compile(*legacy_pipe);
+        AURRY_EXPECT_TRUE(legacy_sql.has_value());
+        AURRY_EXPECT_TRUE(contains(legacy_sql->sql, "USING SUM(\"amt\")"));
+        AURRY_EXPECT_TRUE(contains(legacy_sql->sql, "LIMIT 10"));
+        AURRY_EXPECT_FALSE(contains(legacy_sql->sql, "QUALIFY"));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2085,5 +2553,6 @@ int main() {
     test_v4_sliding_window_smart_cast_non_equi_and_roundtrip();
     test_v5_duckdb_superpowers();
     test_diff_compiler_unified_predicates_occurrence_and_tolerance();
+    test_v6_duckdb_analytics_extensions_and_codec();
     return aurry_test_summary("test_pipeline");
 }

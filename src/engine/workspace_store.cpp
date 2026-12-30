@@ -106,6 +106,10 @@ std::string col_action_to_str(ColumnActionKind k) {
         case ColumnActionKind::Split: return "split";
         case ColumnActionKind::Upper: return "upper";
         case ColumnActionKind::Lower: return "lower";
+        case ColumnActionKind::JsonExtract: return "json_extract";
+        case ColumnActionKind::DateTrunc: return "date_trunc";
+        case ColumnActionKind::NullIfBlank: return "null_if_blank";
+        case ColumnActionKind::FillFromColumn: return "fill_from_column";
     }
     return "rename";
 }
@@ -118,6 +122,10 @@ ColumnActionKind col_action_from_str(std::string_view s) {
     if (s == "split") return ColumnActionKind::Split;
     if (s == "upper") return ColumnActionKind::Upper;
     if (s == "lower") return ColumnActionKind::Lower;
+    if (s == "json_extract") return ColumnActionKind::JsonExtract;
+    if (s == "date_trunc") return ColumnActionKind::DateTrunc;
+    if (s == "null_if_blank") return ColumnActionKind::NullIfBlank;
+    if (s == "fill_from_column") return ColumnActionKind::FillFromColumn;
     return ColumnActionKind::Rename;
 }
 
@@ -153,6 +161,8 @@ std::string window_func_to_str(WindowFunc f) {
         case WindowFunc::Lead: return "lead";
         case WindowFunc::FirstValue: return "first_value";
         case WindowFunc::LastValue: return "last_value";
+        case WindowFunc::CumulativePct: return "cumulative_pct";
+        case WindowFunc::PctChange: return "pct_change";
     }
     return "row_number";
 }
@@ -172,6 +182,8 @@ WindowFunc window_func_from_str(std::string_view s) {
     if (s == "lead") return WindowFunc::Lead;
     if (s == "first_value") return WindowFunc::FirstValue;
     if (s == "last_value") return WindowFunc::LastValue;
+    if (s == "cumulative_pct") return WindowFunc::CumulativePct;
+    if (s == "pct_change") return WindowFunc::PctChange;
     return WindowFunc::RowNumber;
 }
 
@@ -184,6 +196,8 @@ std::string window_frame_to_str(WindowFrameMode f) {
             return "unbounded_preceding_to_unbounded_following";
         case WindowFrameMode::SlidingRows:
             return "sliding_rows";
+        case WindowFrameMode::RangeInterval:
+            return "range_interval";
     }
     return "auto";
 }
@@ -197,6 +211,9 @@ WindowFrameMode window_frame_from_str(std::string_view s) {
     }
     if (s == "sliding_rows") {
         return WindowFrameMode::SlidingRows;
+    }
+    if (s == "range_interval") {
+        return WindowFrameMode::RangeInterval;
     }
     return WindowFrameMode::Auto;
 }
@@ -229,6 +246,8 @@ std::string agg_func_to_str(AggFunc f) {
         case AggFunc::Stddev: return "stddev";
         case AggFunc::Quantile: return "quantile";
         case AggFunc::StringAgg: return "string_agg";
+        case AggFunc::ArgMax: return "arg_max";
+        case AggFunc::ArgMin: return "arg_min";
     }
     return "count_all";
 }
@@ -244,6 +263,8 @@ AggFunc agg_func_from_str(std::string_view s) {
     if (s == "stddev") return AggFunc::Stddev;
     if (s == "quantile") return AggFunc::Quantile;
     if (s == "string_agg") return AggFunc::StringAgg;
+    if (s == "arg_max") return AggFunc::ArgMax;
+    if (s == "arg_min") return AggFunc::ArgMin;
     return AggFunc::CountAll;
 }
 
@@ -486,6 +507,11 @@ Json pipeline_to_json_internal(const PipelineDef& p) {
                     parts.push_back(std::move(po));
                 }
                 ao.set("parts", std::move(parts));
+                ao.set("json_path", a.json_path);
+                ao.set("json_extract_as_string", a.json_extract_as_string);
+                ao.set("output_column", a.output_column);
+                ao.set("date_trunc_unit", a.date_trunc_unit);
+                ao.set("fallback_column", a.fallback_column);
                 acts.push_back(std::move(ao));
             }
             spec.set("actions", std::move(acts));
@@ -518,6 +544,9 @@ Json pipeline_to_json_internal(const PipelineDef& p) {
                 io.set("frame", window_frame_to_str(it.frame));
                 io.set("frame_preceding", it.frame_preceding);
                 io.set("frame_following", it.frame_following);
+                io.set("range_preceding_value", it.range_preceding_value);
+                io.set("range_following_value", it.range_following_value);
+                io.set("range_unit", it.range_unit);
                 items.push_back(std::move(io));
             }
             spec.set("items", std::move(items));
@@ -535,8 +564,7 @@ Json pipeline_to_json_internal(const PipelineDef& p) {
                 gsets.push_back(str_vec_to_json(gs));
             }
             spec.set("grouping_sets", std::move(gsets));
-            Json aggs = Json::array();
-            for (const auto& ag : ap->aggregations) {
+            auto serialize_agg = [](const AggSpec& ag) {
                 Json ao = Json::object();
                 ao.set("func", agg_func_to_str(ag.func));
                 ao.set("column", ag.column);
@@ -544,7 +572,15 @@ Json pipeline_to_json_internal(const PipelineDef& p) {
                 ao.set("quantile", ag.quantile);
                 ao.set("separator", ag.separator);
                 ao.set("distinct", ag.distinct);
-                aggs.push_back(std::move(ao));
+                ao.set("order_column", ag.order_column);
+                if (ag.filter.has_value()) {
+                    ao.set("filter", filter_node_to_json(*ag.filter));
+                }
+                return ao;
+            };
+            Json aggs = Json::array();
+            for (const auto& ag : ap->aggregations) {
+                aggs.push_back(serialize_agg(ag));
             }
             spec.set("aggregations", std::move(aggs));
             if (ap->having.has_value()) {
@@ -558,6 +594,11 @@ Json pipeline_to_json_internal(const PipelineDef& p) {
             piv.set("value_column", ap->pivot.value_column);
             piv.set("agg_func", agg_func_to_str(ap->pivot.agg_func));
             piv.set("in_values", str_vec_to_json(ap->pivot.in_values));
+            Json piv_aggs = Json::array();
+            for (const auto& ag : ap->pivot.aggregations) {
+                piv_aggs.push_back(serialize_agg(ag));
+            }
+            piv.set("aggregations", std::move(piv_aggs));
             spec.set("pivot", std::move(piv));
 
             Json unp = Json::object();
@@ -614,6 +655,7 @@ Json pipeline_to_json_internal(const PipelineDef& p) {
             spec.set("limit", ss->limit);
             spec.set("offset", ss->offset);
             spec.set("rank_column", ss->rank_column);
+            spec.set("partition_by", str_vec_to_json(ss->partition_by));
         } else if (const auto* rs = std::get_if<RawSqlSpec>(&st.spec)) {
             spec.set("sql", rs->sql);
         }
@@ -675,6 +717,11 @@ PipelineDef pipeline_from_json_internal(const Json& j) {
                                 a.parts.push_back(std::move(ps));
                             }
                         }
+                        a.json_path = ao.at_or_null("json_path").as_string();
+                        a.json_extract_as_string = ao.at_or_null("json_extract_as_string").as_bool(true);
+                        a.output_column = ao.at_or_null("output_column").as_string();
+                        a.date_trunc_unit = ao.at_or_null("date_trunc_unit").as_string("day");
+                        a.fallback_column = ao.at_or_null("fallback_column").as_string();
                         co.actions.push_back(std::move(a));
                     }
                 }
@@ -718,6 +765,11 @@ PipelineDef pipeline_from_json_internal(const Json& j) {
                         it.frame = window_frame_from_str(io.at_or_null("frame").as_string("auto"));
                         it.frame_preceding = static_cast<int32_t>(io.at_or_null("frame_preceding").as_int(6));
                         it.frame_following = static_cast<int32_t>(io.at_or_null("frame_following").as_int(0));
+                        it.range_preceding_value =
+                            static_cast<int32_t>(io.at_or_null("range_preceding_value").as_int(7));
+                        it.range_following_value =
+                            static_cast<int32_t>(io.at_or_null("range_following_value").as_int(0));
+                        it.range_unit = io.at_or_null("range_unit").as_string("DAY");
                         cw.items.push_back(std::move(it));
                     }
                 }
@@ -744,17 +796,25 @@ PipelineDef pipeline_from_json_internal(const Json& j) {
                         ap.grouping_sets.push_back(str_vec_from_json(gs));
                     }
                 }
+                auto parse_agg = [](const Json& ao) {
+                    AggSpec ag;
+                    ag.func = agg_func_from_str(ao.at_or_null("func").as_string("count_all"));
+                    ag.column = ao.at_or_null("column").as_string();
+                    ag.alias = ao.at_or_null("alias").as_string();
+                    ag.quantile = ao.at_or_null("quantile").as_double(0.95);
+                    ag.separator = ao.at_or_null("separator").as_string(",");
+                    ag.distinct = ao.at_or_null("distinct").as_bool(false);
+                    ag.order_column = ao.at_or_null("order_column").as_string();
+                    const auto& flt = ao.at_or_null("filter");
+                    if (flt.is_object()) {
+                        ag.filter = filter_node_from_json(flt);
+                    }
+                    return ag;
+                };
                 const auto& aggs = sp.at_or_null("aggregations");
                 if (aggs.is_array()) {
                     for (const auto& ao : aggs.as_array()) {
-                        AggSpec ag;
-                        ag.func = agg_func_from_str(ao.at_or_null("func").as_string("count_all"));
-                        ag.column = ao.at_or_null("column").as_string();
-                        ag.alias = ao.at_or_null("alias").as_string();
-                        ag.quantile = ao.at_or_null("quantile").as_double(0.95);
-                        ag.separator = ao.at_or_null("separator").as_string(",");
-                        ag.distinct = ao.at_or_null("distinct").as_bool(false);
-                        ap.aggregations.push_back(std::move(ag));
+                        ap.aggregations.push_back(parse_agg(ao));
                     }
                 }
                 const auto& hav = sp.at_or_null("having");
@@ -768,6 +828,12 @@ PipelineDef pipeline_from_json_internal(const Json& j) {
                     ap.pivot.value_column = piv.at_or_null("value_column").as_string();
                     ap.pivot.agg_func = agg_func_from_str(piv.at_or_null("agg_func").as_string("sum"));
                     ap.pivot.in_values = str_vec_from_json(piv.at_or_null("in_values"));
+                    const auto& paggs = piv.at_or_null("aggregations");
+                    if (paggs.is_array()) {
+                        for (const auto& ao : paggs.as_array()) {
+                            ap.pivot.aggregations.push_back(parse_agg(ao));
+                        }
+                    }
                 }
                 const auto& unp = sp.at_or_null("unpivot");
                 if (unp.is_object()) {
@@ -843,6 +909,7 @@ PipelineDef pipeline_from_json_internal(const Json& j) {
                 ss.limit = sp.at_or_null("limit").as_int(100);
                 ss.offset = sp.at_or_null("offset").as_int(0);
                 ss.rank_column = sp.at_or_null("rank_column").as_string();
+                ss.partition_by = str_vec_from_json(sp.at_or_null("partition_by"));
                 st.spec = std::move(ss);
                 break;
             }

@@ -4446,7 +4446,10 @@ MainWindow::MainWindow(IQueryEngine* engine,
                     AggregatePivotSpec spec;
                     spec.mode = AggregateMode::GroupBy;
                     spec.group_by.push_back(colStd);
-                    spec.aggregations.push_back(AggSpec{AggFunc::CountAll, "", "记录数", 0.95, ",", false});
+                    AggSpec cnt;
+                    cnt.func = AggFunc::CountAll;
+                    cnt.alias = "记录数";
+                    spec.aggregations.push_back(std::move(cnt));
                     PipelineStep st{generate_id("stp"), StepKind::AggregatePivot,
                                     studio::toStd(QStringLiteral("按 %1 分组计数").arg(column)),
                                     true, spec};

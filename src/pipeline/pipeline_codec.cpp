@@ -189,6 +189,10 @@ std::string_view column_action_to_str(ColumnActionKind k) {
         case ColumnActionKind::Split: return "split";
         case ColumnActionKind::Upper: return "upper";
         case ColumnActionKind::Lower: return "lower";
+        case ColumnActionKind::JsonExtract: return "json_extract";
+        case ColumnActionKind::DateTrunc: return "date_trunc";
+        case ColumnActionKind::NullIfBlank: return "null_if_blank";
+        case ColumnActionKind::FillFromColumn: return "fill_from_column";
     }
     return "rename";
 }
@@ -202,6 +206,10 @@ Result<ColumnActionKind> column_action_from_str(std::string_view s) {
     if (s == "split") return ColumnActionKind::Split;
     if (s == "upper") return ColumnActionKind::Upper;
     if (s == "lower") return ColumnActionKind::Lower;
+    if (s == "json_extract") return ColumnActionKind::JsonExtract;
+    if (s == "date_trunc") return ColumnActionKind::DateTrunc;
+    if (s == "null_if_blank") return ColumnActionKind::NullIfBlank;
+    if (s == "fill_from_column") return ColumnActionKind::FillFromColumn;
     return Error::make(ErrorCode::ParseError, "不支持的列操作类型：" + std::string(s));
 }
 
@@ -238,6 +246,8 @@ std::string_view window_func_to_str(WindowFunc f) {
         case WindowFunc::Lead: return "lead";
         case WindowFunc::FirstValue: return "first_value";
         case WindowFunc::LastValue: return "last_value";
+        case WindowFunc::CumulativePct: return "cumulative_pct";
+        case WindowFunc::PctChange: return "pct_change";
     }
     return "row_number";
 }
@@ -258,6 +268,8 @@ Result<WindowFunc> window_func_from_str(std::string_view s) {
     if (s == "lead") return WindowFunc::Lead;
     if (s == "first_value") return WindowFunc::FirstValue;
     if (s == "last_value") return WindowFunc::LastValue;
+    if (s == "cumulative_pct") return WindowFunc::CumulativePct;
+    if (s == "pct_change") return WindowFunc::PctChange;
     return Error::make(ErrorCode::ParseError, "不支持的窗口函数：" + std::string(s));
 }
 
@@ -268,6 +280,7 @@ std::string_view window_frame_to_str(WindowFrameMode f) {
         case WindowFrameMode::UnboundedPrecedingToUnboundedFollowing:
             return "unbounded_preceding_to_unbounded_following";
         case WindowFrameMode::SlidingRows: return "sliding_rows";
+        case WindowFrameMode::RangeInterval: return "range_interval";
     }
     return "auto";
 }
@@ -279,6 +292,7 @@ Result<WindowFrameMode> window_frame_from_str(std::string_view s) {
         return WindowFrameMode::UnboundedPrecedingToUnboundedFollowing;
     }
     if (s == "sliding_rows") return WindowFrameMode::SlidingRows;
+    if (s == "range_interval") return WindowFrameMode::RangeInterval;
     return Error::make(ErrorCode::ParseError, "不支持的窗口帧模式：" + std::string(s));
 }
 
@@ -311,6 +325,8 @@ std::string_view agg_func_to_str(AggFunc f) {
         case AggFunc::Stddev: return "stddev";
         case AggFunc::Quantile: return "quantile";
         case AggFunc::StringAgg: return "string_agg";
+        case AggFunc::ArgMax: return "arg_max";
+        case AggFunc::ArgMin: return "arg_min";
     }
     return "count_all";
 }
@@ -327,6 +343,8 @@ Result<AggFunc> agg_func_from_str(std::string_view s) {
     if (s == "stddev") return AggFunc::Stddev;
     if (s == "quantile") return AggFunc::Quantile;
     if (s == "string_agg") return AggFunc::StringAgg;
+    if (s == "arg_max") return AggFunc::ArgMax;
+    if (s == "arg_min") return AggFunc::ArgMin;
     return Error::make(ErrorCode::ParseError, "不支持的聚合函数：" + std::string(s));
 }
 
@@ -586,6 +604,23 @@ Json column_ops_to_json(const ColumnOpsSpec& spec) {
             }
             case ColumnActionKind::Upper:
             case ColumnActionKind::Lower:
+            case ColumnActionKind::NullIfBlank:
+                break;
+            case ColumnActionKind::JsonExtract:
+                a.set("json_path", act.json_path);
+                a.set("json_extract_as_string", act.json_extract_as_string);
+                if (!act.output_column.empty()) {
+                    a.set("output_column", act.output_column);
+                }
+                break;
+            case ColumnActionKind::DateTrunc:
+                a.set("date_trunc_unit", act.date_trunc_unit);
+                if (!act.output_column.empty()) {
+                    a.set("output_column", act.output_column);
+                }
+                break;
+            case ColumnActionKind::FillFromColumn:
+                a.set("fallback_column", act.fallback_column);
                 break;
         }
         actions.push_back(std::move(a));
@@ -635,6 +670,11 @@ Result<ColumnOpsSpec> column_ops_from_json(const Json& j) {
                 rg = g;
             }
             AURRY_TRY(delim, get_string(item, "delimiter", false));
+            AURRY_TRY(jpath, get_string(item, "json_path", false));
+            AURRY_TRY(jas, get_bool(item, "json_extract_as_string", true));
+            AURRY_TRY(ocol, get_string(item, "output_column", false));
+            AURRY_TRY(dtu, get_string(item, "date_trunc_unit", false, "day"));
+            AURRY_TRY(fbcol, get_string(item, "fallback_column", false));
 
             if (act.op == ColumnActionKind::Trim &&
                 tm != "both" && tm != "left" && tm != "right") {
@@ -653,6 +693,11 @@ Result<ColumnOpsSpec> column_ops_from_json(const Json& j) {
             act.replacement = std::move(rep);
             act.regex_global = rg;
             act.delimiter = std::move(delim);
+            act.json_path = std::move(jpath);
+            act.json_extract_as_string = jas;
+            act.output_column = std::move(ocol);
+            act.date_trunc_unit = std::move(dtu);
+            act.fallback_column = std::move(fbcol);
 
             const Json* parts = item.find("parts");
             if (parts && !parts->is_null()) {
@@ -727,6 +772,11 @@ Json compute_window_to_json(const ComputeWindowSpec& spec) {
             j.set("frame", window_frame_to_str(it.frame));
             j.set("frame_preceding", static_cast<int64_t>(it.frame_preceding));
             j.set("frame_following", static_cast<int64_t>(it.frame_following));
+            if (it.frame == WindowFrameMode::RangeInterval) {
+                j.set("range_preceding_value", static_cast<int64_t>(it.range_preceding_value));
+                j.set("range_following_value", static_cast<int64_t>(it.range_following_value));
+                j.set("range_unit", it.range_unit);
+            }
         }
         items.push_back(std::move(j));
     }
@@ -790,6 +840,13 @@ Result<ComputeWindowSpec> compute_window_from_json(const Json& j) {
                     return Error::make(ErrorCode::ParseError,
                                        "滚动窗口行数 frame_preceding/frame_following 不能小于 -1");
                 }
+                AURRY_TRY(rpv, get_int32(ij, "range_preceding_value", 7));
+                AURRY_TRY(rfv, get_int32(ij, "range_following_value", 0));
+                if (rpv < -1 || rfv < -1) {
+                    return Error::make(ErrorCode::ParseError,
+                                       "RANGE 窗口间隔值 range_preceding_value/range_following_value 不能小于 -1");
+                }
+                AURRY_TRY(ru, get_string(ij, "range_unit", false, "DAY"));
                 it.window_func = wf;
                 it.target_column = std::move(tc);
                 it.partition_by = std::move(pb);
@@ -800,11 +857,63 @@ Result<ComputeWindowSpec> compute_window_from_json(const Json& j) {
                 it.frame = fr;
                 it.frame_preceding = fp;
                 it.frame_following = ff;
+                it.range_preceding_value = rpv;
+                it.range_following_value = rfv;
+                it.range_unit = std::move(ru);
             }
             spec.items.push_back(std::move(it));
         }
     }
     return spec;
+}
+
+Json agg_spec_to_json(const AggSpec& a) {
+    Json aj = Json::object();
+    aj.set("func", agg_func_to_str(a.func));
+    aj.set("column", a.column);
+    aj.set("alias", a.alias);
+    if (a.func == AggFunc::Quantile) {
+        aj.set("quantile", a.quantile);
+    }
+    if (a.func == AggFunc::StringAgg) {
+        aj.set("separator", a.separator);
+        aj.set("distinct", a.distinct);
+    }
+    if (a.func == AggFunc::ArgMax || a.func == AggFunc::ArgMin || !a.order_column.empty()) {
+        aj.set("order_column", a.order_column);
+    }
+    if (a.filter.has_value()) {
+        aj.set("filter", PipelineCodec::filter_node_to_json(*a.filter));
+    }
+    return aj;
+}
+
+Result<AggSpec> agg_spec_from_json(const Json& aj) {
+    AURRY_TRY_VOID(require_object(aj, "聚合指标项"));
+    AggSpec a;
+    AURRY_TRY(f_str, get_string(aj, "func", true));
+    AURRY_TRY(f, agg_func_from_str(f_str));
+    AURRY_TRY(col, get_string(aj, "column", false));
+    AURRY_TRY(alias, get_string(aj, "alias", false));
+    AURRY_TRY(q, get_double(aj, "quantile", 0.95));
+    AURRY_TRY(sep, get_string(aj, "separator", false, ","));
+    AURRY_TRY(dist, get_bool(aj, "distinct", false));
+    AURRY_TRY(ord_col, get_string(aj, "order_column", false));
+    if (f == AggFunc::Quantile && (q < 0.0 || q > 1.0)) {
+        return Error::make(ErrorCode::ParseError, "分位数 quantile 必须在 [0, 1] 之间");
+    }
+    if (const Json* flt = aj.find("filter"); flt && !flt->is_null()) {
+        AURRY_TRY(fn, PipelineCodec::filter_node_from_json(*flt));
+        a.filter = std::move(fn);
+    }
+    a.func = f;
+    a.column = std::move(col);
+    a.alias = std::move(alias);
+    a.quantile = q;
+    a.separator = std::move(sep);
+    a.distinct = dist;
+    a.order_column = std::move(ord_col);
+    return a;
 }
 
 Json aggregate_pivot_to_json(const AggregatePivotSpec& spec) {
@@ -829,18 +938,7 @@ Json aggregate_pivot_to_json(const AggregatePivotSpec& spec) {
 
     Json aggs = Json::array();
     for (const auto& a : spec.aggregations) {
-        Json aj = Json::object();
-        aj.set("func", agg_func_to_str(a.func));
-        aj.set("column", a.column);
-        aj.set("alias", a.alias);
-        if (a.func == AggFunc::Quantile) {
-            aj.set("quantile", a.quantile);
-        }
-        if (a.func == AggFunc::StringAgg) {
-            aj.set("separator", a.separator);
-            aj.set("distinct", a.distinct);
-        }
-        aggs.push_back(std::move(aj));
+        aggs.push_back(agg_spec_to_json(a));
     }
     o.set("aggregations", std::move(aggs));
     o.set("having", spec.having.has_value()
@@ -853,6 +951,13 @@ Json aggregate_pivot_to_json(const AggregatePivotSpec& spec) {
     pv.set("value_column", spec.pivot.value_column);
     pv.set("agg_func", agg_func_to_str(spec.pivot.agg_func));
     pv.set("in_values", to_string_array(spec.pivot.in_values));
+    if (!spec.pivot.aggregations.empty()) {
+        Json pv_aggs = Json::array();
+        for (const auto& a : spec.pivot.aggregations) {
+            pv_aggs.push_back(agg_spec_to_json(a));
+        }
+        pv.set("aggregations", std::move(pv_aggs));
+    }
     o.set("pivot", std::move(pv));
 
     Json upv = Json::object();
@@ -912,24 +1017,7 @@ Result<AggregatePivotSpec> aggregate_pivot_from_json(const Json& j) {
             return Error::make(ErrorCode::ParseError, "聚合指标 aggregations 必须为数组");
         }
         for (const auto& aj : aggs->as_array()) {
-            AURRY_TRY_VOID(require_object(aj, "聚合指标项"));
-            AggSpec a;
-            AURRY_TRY(f_str, get_string(aj, "func", true));
-            AURRY_TRY(f, agg_func_from_str(f_str));
-            AURRY_TRY(col, get_string(aj, "column", false));
-            AURRY_TRY(alias, get_string(aj, "alias", false));
-            AURRY_TRY(q, get_double(aj, "quantile", 0.95));
-            AURRY_TRY(sep, get_string(aj, "separator", false, ","));
-            AURRY_TRY(dist, get_bool(aj, "distinct", false));
-            if (f == AggFunc::Quantile && (q < 0.0 || q > 1.0)) {
-                return Error::make(ErrorCode::ParseError, "分位数 quantile 必须在 [0, 1] 之间");
-            }
-            a.func = f;
-            a.column = std::move(col);
-            a.alias = std::move(alias);
-            a.quantile = q;
-            a.separator = std::move(sep);
-            a.distinct = dist;
+            AURRY_TRY(a, agg_spec_from_json(aj));
             spec.aggregations.push_back(std::move(a));
         }
     }
@@ -953,6 +1041,15 @@ Result<AggregatePivotSpec> aggregate_pivot_from_json(const Json& j) {
         spec.pivot.value_column = std::move(vc);
         spec.pivot.agg_func = af;
         spec.pivot.in_values = std::move(inv);
+        if (const Json* pv_aggs = pv->find("aggregations"); pv_aggs && !pv_aggs->is_null()) {
+            if (!pv_aggs->is_array()) {
+                return Error::make(ErrorCode::ParseError, "透视聚合指标 pivot.aggregations 必须为数组");
+            }
+            for (const auto& aj : pv_aggs->as_array()) {
+                AURRY_TRY(a, agg_spec_from_json(aj));
+                spec.pivot.aggregations.push_back(std::move(a));
+            }
+        }
     }
 
     if (const Json* upv = j.find("unpivot"); upv && !upv->is_null()) {
@@ -1124,6 +1221,9 @@ Json sort_slice_to_json(const SortSliceSpec& spec) {
     o.set("limit", spec.limit);
     o.set("offset", spec.offset);
     o.set("rank_column", spec.rank_column);
+    if (!spec.partition_by.empty()) {
+        o.set("partition_by", to_string_array(spec.partition_by));
+    }
     return o;
 }
 
@@ -1136,6 +1236,7 @@ Result<SortSliceSpec> sort_slice_from_json(const Json& j) {
     AURRY_TRY(lim, get_int64(j, "limit", 100));
     AURRY_TRY(off, get_int64(j, "offset", 0));
     AURRY_TRY(rc, get_string(j, "rank_column", false));
+    AURRY_TRY(pb, get_string_array(j, "partition_by"));
     if (lim < 0 || off < 0) {
         return Error::make(ErrorCode::ParseError, "切片 limit 与 offset 不能为负数");
     }
@@ -1144,6 +1245,7 @@ Result<SortSliceSpec> sort_slice_from_json(const Json& j) {
     spec.limit = lim;
     spec.offset = off;
     spec.rank_column = std::move(rc);
+    spec.partition_by = std::move(pb);
     return spec;
 }
 
