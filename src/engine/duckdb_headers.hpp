@@ -22,6 +22,7 @@
 #include "duckdb/main/appender.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/query_result_stream.hpp"
+#include "duckdb/parser/statement/explain_statement.hpp"
 
 #if defined(__clang__)
 #pragma clang diagnostic pop
