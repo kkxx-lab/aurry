@@ -53,7 +53,8 @@ struct ThemePalette {
     QColor border_control;              // 1px input / secondary button contour
     QColor grid_line;                   // Whisper horizontal-only Data Grid hairline
     QColor specular_top;                // Matte machined top chamfer catch
-    QColor text_faint;                  // Disabled / row index / micro-glyph ink
+    QColor text_faint;                  // Subdued / micro-glyph ink (WCAG AA compliant)
+    QColor text_disabled;               // Dedicated disabled control & QPalette::Disabled ink
     QColor primary_bg;                  // v5 Achromatic Obsidian (Light) / Ceramic Chalk (Dark) CTA
     QColor primary_hover;
     QColor primary_fg;
