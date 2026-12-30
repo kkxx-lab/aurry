@@ -430,9 +430,6 @@ void testHiDpiAndMotionAndIconCache() {
     toggle.setChecked(true, false);
     AURRY_EXPECT_FALSE(toggle.grab().isNull());
 
-    AurryDimScrim scrim;
-    AURRY_EXPECT_EQ(scrim.scrimColor().rgba(), pal.scrim_overlay.rgba());
-
     // Stylesheet must contain zero legacy v5 hex values
     const QString qss = tm.buildStylesheet().toUpper();
     AURRY_EXPECT_FALSE(qss.contains(QStringLiteral("#F4F5F7")));

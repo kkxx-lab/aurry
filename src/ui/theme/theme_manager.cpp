@@ -759,7 +759,7 @@ QString ThemeManager::buildStylesheet() const {
 
     qss += QStringLiteral(R"(
 /* ==================== Aurry v5 Design System (Alabaster-Zinc & Obsidian Ink + Cobalt-Iris) ==================== */
-QMainWindow, QDialog {
+QMainWindow {
     background-color: %BG_CANVAS%;
     color: %TEXT_PRIMARY%;
 }

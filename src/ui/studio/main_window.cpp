@@ -87,7 +87,6 @@ constexpr int kRoleCount = Qt::UserRole + 4;
 
 constexpr int kCatalogDefaultWidth = 232;
 constexpr int kInspectorDefaultWidth = 304;
-constexpr int kDrawerMinWindowWidth = 960;
 constexpr int kDrawerAutoTuckCatalogThreshold = 1520; // D6: 1440x900 展开抽屉自动收起左目录，归还 +284px 实时预览网格宽
 
 // 工程切换胶囊按钮（D1：未保存状态圆点内嵌于胶囊右侧菜单箭头前，零漂浮外部圆点）
@@ -217,7 +216,7 @@ class StepEditorDrawerHost final : public QWidget {
 public:
     explicit StepEditorDrawerHost(QWidget* parent = nullptr) : QWidget(parent) {
         setObjectName(QStringLiteral("stepEditorDrawerHost"));
-        setMinimumWidth(400);
+        setMinimumWidth(320);
         setMaximumWidth(640);
 
         auto* lay = new QVBoxLayout(this);
@@ -240,15 +239,7 @@ public:
         livePreviewTag_->setAlignment(Qt::AlignCenter);
         livePreviewTag_->setVisible(false);
 
-        detachBtn_ = new QPushButton(headerTrail);
-        detachBtn_->setObjectName(QStringLiteral("iconOnlyBtn"));
-        detachBtn_->setFixedSize(28, 28);
-        detachBtn_->setIconSize(QSize(13, 13));
-        detachBtn_->setFocusPolicy(Qt::NoFocus); // #149：初始焦点永不落在头按钮，稳落主配置控件
-        detachBtn_->setCursor(Qt::PointingHandCursor);
-        detachBtn_->setToolTip(QStringLiteral("分离为独立浮层窗口"));
         trailLay->addWidget(livePreviewTag_);
-        trailLay->addWidget(detachBtn_);
         header_->setTrailingWidget(headerTrail);
         lay->addWidget(header_);
 
@@ -265,9 +256,6 @@ public:
         connect(header_, &AurrySheetHeader::closeRequested, this, [this]() {
             if (onCancel_) onCancel_();
         });
-        connect(detachBtn_, &QPushButton::clicked, this, [this]() {
-            if (onDetach_) onDetach_();
-        });
         connect(footer_, &AurrySheetFooter::acceptRequested, this, [this]() {
             if (onApply_) onApply_();
         });
@@ -279,11 +267,9 @@ public:
     }
 
     void setCallbacks(std::function<void()> onApply,
-                      std::function<void()> onCancel,
-                      std::function<void()> onDetach) {
+                      std::function<void()> onCancel) {
         onApply_ = std::move(onApply);
         onCancel_ = std::move(onCancel);
-        onDetach_ = std::move(onDetach);
     }
 
     void setEditor(std::unique_ptr<StepEditorWidget> editor) {
@@ -390,9 +376,6 @@ private:
 
     void applyTheme() {
         const auto& p = ThemeManager::instance().palette();
-        if (detachBtn_) {
-            detachBtn_->setIcon(renderIcon(IconId::Maximize, p.text_secondary, 13, 1.55));
-        }
         if (bodyScroll_) {
             bodyScroll_->setStyleSheet(
                 QStringLiteral(
@@ -416,7 +399,6 @@ private:
 
     AurrySheetHeader* header_ = nullptr;
     QLabel* livePreviewTag_ = nullptr;
-    QPushButton* detachBtn_ = nullptr;
     QScrollArea* bodyScroll_ = nullptr;
     QPointer<QLabel> subtitleLabel_;
     AurrySheetFooter* footer_ = nullptr;
@@ -424,7 +406,6 @@ private:
     QString fullStatusText_;
     std::function<void()> onApply_;
     std::function<void()> onCancel_;
-    std::function<void()> onDetach_;
 };
 
 // 108px 现代精工水平拖放区（D4：静默态 1px 实线柔底，仅悬停/拖拽态显形虚线与柔焦，零笨重虚线框）
@@ -983,19 +964,25 @@ struct MainWindow::Impl {
     // Tier 1 非阻塞 Toast 宿主
     AurryToastHost* toastHost = nullptr;
 
-    // 统一右侧槽位：[0] PipelinePanel (304px) / [1] StepEditorDrawerHost (480px) / [2] LongTextDrawer (340px)
+    // 统一右侧槽位：[0] PipelinePanel (304px) / [1] StepEditorDrawerHost / [2] LongTextDrawer / [3] HierarchyEditorPanel
     QStackedWidget* rightPaneStack = nullptr;
     StepEditorDrawerHost* stepDrawerHost = nullptr;
     LongTextDrawer* longTextDrawer = nullptr;
+    HierarchyEditorPanel* hierarchyEditorPanel = nullptr;
     bool drawerOpen = false;
     bool longTextOpen = false;
+    bool hierarchyEditorOpen = false;
     int drawerEditStepIndex = -1; // -1 = 新增步骤, >=0 = 编辑步骤下标
     StepKind drawerStepKind = StepKind::Filter;
     std::string drawerTargetSheetId;
     bool wasInspectorOpenBeforeDrawer = false;
     bool wasInspectorOpenBeforeLongText = false;
+    bool wasInspectorOpenBeforeHierarchy = false;
     bool wasCatalogOpenBeforeDrawer = false;
     bool catalogAutoTuckedForDrawer = false;
+
+    // 窗口内锚定非模态命令面板
+    CommandPalette* commandPalette = nullptr;
 
     // 空间人体工学状态：
     // - 按模式记忆 Catalog 显隐（Analysis=true, SQL=true, TableDiff=false；Welcome 页 0 工作表时自动隐藏且不破坏 Analysis 偏好！）
@@ -1030,12 +1017,17 @@ struct MainWindow::Impl {
     QPushButton* collapseCatBtn = nullptr;
     QPushButton* statusCatalogToggleBtn = nullptr;
 
-    // 3. 中央主视图栈 (0=数据分析, 1=SQL 工作台, 2=表对比) — 全 4 模式（含欢迎页）10px 浮动 Folio
+    // 3. 中央主视图栈 (0=数据分析, 1=SQL 工作台, 2=表对比, 3=导入向导, 4=导出向导)
     QStackedWidget* mainStack = nullptr;
     FolioSlot welcomeFolio;
     FolioSlot analysisFolio;
     FolioSlot sqlFolio;
     FolioSlot diffFolio;
+    FolioSlot importFolio;
+    FolioSlot exportFolio;
+    ImportWizard* importPage = nullptr;
+    ExportDialog* exportPage = nullptr;
+    int returnViewModeBeforeUtility = 0;
 
     // 3a. 数据分析内部栈 (0=10px 浮动欢迎画布, 1=活跃工作表页)
     QStackedWidget* analysisStack = nullptr;
@@ -1195,15 +1187,26 @@ struct MainWindow::Impl {
 
     void applyActiveModeStatus() {
         if (!statusMetricsLabel || !statusLiveDot) return;
-        const int mode = mainStack ? std::clamp(mainStack->currentIndex(), 0, 2) : 0;
-        const bool onWelcome = isOnWelcomeView();
+        const int rawMode = mainStack ? mainStack->currentIndex() : 0;
+        const int mode = std::clamp(rawMode, 0, 2);
+        const bool onWelcome = (rawMode == 0) && isOnWelcomeView();
 
         StatusTone tone = StatusTone::Ready;
         QString leftText;
         QString rightCtx;
         bool running = false;
 
-        if (onWelcome) {
+        if (rawMode == 3) {
+            tone = StatusTone::Ready;
+            leftText = QStringLiteral("导入数据向导 · 100% 本地离线引擎");
+            rightCtx = currentWorkspaceDisplayName();
+            running = false;
+        } else if (rawMode == 4) {
+            tone = StatusTone::Ready;
+            leftText = QStringLiteral("导出结果向导 · 本地流式写出");
+            rightCtx = currentWorkspaceDisplayName();
+            running = false;
+        } else if (onWelcome) {
             tone = StatusTone::Ready;
             leftText = QStringLiteral("DuckDB 2.0 本地引擎 · %1 张数据表 · 100% 离线就绪")
                            .arg(relations.size());
@@ -1418,8 +1421,8 @@ struct MainWindow::Impl {
         const bool catVis = catalogPanel && !catalogPanel->isHidden();
         // D4 无缝壳层：目录展开时左侧贴 6px ChromeGutter 边距 0；目录隐藏时左右对称 8px；顶/底 4px 锁死 Datum H1=91px
         const int leftM = catVis ? 0 : 8;
-        for (auto* lay :
-             {welcomeFolio.outerLay, analysisFolio.outerLay, sqlFolio.outerLay, diffFolio.outerLay}) {
+        for (auto* lay : {welcomeFolio.outerLay, analysisFolio.outerLay, sqlFolio.outerLay,
+                          diffFolio.outerLay, importFolio.outerLay, exportFolio.outerLay}) {
             if (lay) {
                 lay->setContentsMargins(leftM, 4, 8, 4);
             }
@@ -1427,8 +1430,9 @@ struct MainWindow::Impl {
     }
 
     void syncInspectorRibbonState() {
-        const bool open = inspectorOpen && !drawerOpen && !longTextOpen && rightPaneStack &&
-                          !rightPaneStack->isHidden() && rightPaneStack->currentIndex() == 0;
+        const bool open = inspectorOpen && !drawerOpen && !longTextOpen && !hierarchyEditorOpen &&
+                          rightPaneStack && !rightPaneStack->isHidden() &&
+                          rightPaneStack->currentIndex() == 0;
         if (pipelineRibbon) {
             pipelineRibbon->setInspectorChecked(open);
             pipelineRibbon->setSqlChecked(open && pipelinePanel &&
@@ -1442,7 +1446,12 @@ struct MainWindow::Impl {
         auto doOpen = [this, colName, rowIndex, rawText, isNull]() {
             if (!rightPaneStack || !longTextDrawer) return;
             if (!longTextOpen) {
-                wasInspectorOpenBeforeLongText = inspectorOpen;
+                if (hierarchyEditorOpen) {
+                    wasInspectorOpenBeforeLongText = wasInspectorOpenBeforeHierarchy;
+                    hierarchyEditorOpen = false;
+                } else {
+                    wasInspectorOpenBeforeLongText = inspectorOpen;
+                }
             }
             longTextOpen = true;
             longTextDrawer->setCellContent(colName, rowIndex, rawText, isNull);
@@ -1485,6 +1494,68 @@ struct MainWindow::Impl {
             }
         }
         syncInspectorRibbonState();
+    }
+
+    void closeHierarchyEditorImmediate(bool restoreInspector = true) {
+        if (!hierarchyEditorOpen) return;
+        hierarchyEditorOpen = false;
+        if (!restoreInspector) return;
+        if (wasInspectorOpenBeforeHierarchy) {
+            inspectorOpen = true;
+            if (rightPaneStack) {
+                rightPaneStack->setCurrentIndex(0);
+                rightPaneStack->setVisible(true);
+            }
+            if (sheetSplitter) {
+                const int totalW = std::max(800, sheetSplitter->width());
+                sheetSplitter->setSizes(
+                    {std::max(480, totalW - kInspectorDefaultWidth), kInspectorDefaultWidth});
+            }
+        } else {
+            inspectorOpen = false;
+            if (rightPaneStack) {
+                rightPaneStack->setCurrentIndex(0);
+                rightPaneStack->setVisible(false);
+            }
+        }
+        syncInspectorRibbonState();
+    }
+
+    void cancelUtilityWorkers() {
+        if (importPage && importPage->isRunning()) {
+            importPage->cancelAndWait();
+        }
+        if (exportPage && exportPage->isRunning()) {
+            exportPage->cancelAndWait();
+        }
+    }
+
+    void closeUtilityPageAndRestore() {
+        cancelUtilityWorkers();
+        if (!mainStack || mainStack->currentIndex() < 3) return;
+        const int target = std::clamp(returnViewModeBeforeUtility, 0, 2);
+        q->switchViewMode(target);
+    }
+
+    void openExportPage(const QString& sql, const QString& defaultName) {
+        if (sql.trimmed().isEmpty()) {
+            if (toastHost) {
+                toastHost->info(QStringLiteral("当前没有可导出的数据结果。"));
+            }
+            return;
+        }
+        if (!exportPage || !mainStack) return;
+        if (commandPalette && commandPalette->isOpen()) {
+            commandPalette->closePalette();
+        }
+        if (mainStack->currentIndex() < 3) {
+            returnViewModeBeforeUtility = mainStack->currentIndex();
+        }
+        cancelUtilityWorkers();
+        exportPage->configureExport(sql, defaultName);
+        mainStack->setCurrentIndex(4);
+        applyCatalogVisibilityForMode(4);
+        syncChromeForContext();
     }
 
     void syncGridSortIndicator(const SheetDef* sheet, int compileCutoff) {
@@ -1817,42 +1888,6 @@ struct MainWindow::Impl {
         }
     }
 
-    void detachActiveDrawerToModal() {
-        if (!drawerOpen || !stepDrawerHost || !stepDrawerHost->editor()) return;
-        auto* s = activeSheet();
-        if (!s || s->id != drawerTargetSheetId) {
-            closeDrawerImmediate();
-            return;
-        }
-        const StepKind kind = drawerStepKind;
-        const int editIdx = drawerEditStepIndex;
-        PipelineStep draft = stepDrawerHost->editor()->buildStep();
-        closeDrawerImmediate();
-
-        const int prevIdx =
-            (editIdx >= 0) ? (editIdx - 1) : (static_cast<int>(s->pipeline.steps.size()) - 1);
-        auto ctx = makeStepEditorContext(prevIdx);
-        if (auto updated = editStepDialog(kind, &draft, ctx, q)) {
-            if (editIdx >= 0 && static_cast<size_t>(editIdx) < s->pipeline.steps.size()) {
-                auto& existing = s->pipeline.steps[static_cast<size_t>(editIdx)];
-                const QString lbl = existing.label.empty()
-                                        ? studio::toQ(step_kind_label_zh(existing.kind))
-                                        : studio::toQ(existing.label);
-                pushUndoSnapshot(QStringLiteral("编辑步骤「%1」").arg(lbl));
-                updated->enabled = existing.enabled;
-                existing = std::move(*updated);
-                inDrillThrough = false;
-                activeDrillThroughSql.clear();
-                drillBar->setDrillThroughBanner(false);
-                markDirty();
-                rebuildCatalogTree();
-                executeActiveSheet();
-            } else {
-                q->appendStepToActiveSheet(*updated);
-            }
-        }
-    }
-
     void openStepEditor(StepKind kind, int editIdx, const PipelineStep* prefill = nullptr) {
         auto* s = activeSheet();
         if (!s) return;
@@ -1873,31 +1908,6 @@ struct MainWindow::Impl {
                 existingPtr = &(*prefillCopy);
             }
 
-            // 窄视口 (<960px) 自动降级为 Tier 5 独立浮层 AurryDialogSheet
-            if (q->width() < kDrawerMinWindowWidth) {
-                if (auto res = editStepDialog(kind, existingPtr, ctx, q)) {
-                    if (editIdx >= 0 &&
-                        static_cast<size_t>(editIdx) < curSheet->pipeline.steps.size()) {
-                        auto& ex = curSheet->pipeline.steps[static_cast<size_t>(editIdx)];
-                        const QString lbl = ex.label.empty()
-                                                ? studio::toQ(step_kind_label_zh(ex.kind))
-                                                : studio::toQ(ex.label);
-                        pushUndoSnapshot(QStringLiteral("编辑步骤「%1」").arg(lbl));
-                        res->enabled = ex.enabled;
-                        ex = std::move(*res);
-                        inDrillThrough = false;
-                        activeDrillThroughSql.clear();
-                        drillBar->setDrillThroughBanner(false);
-                        markDirty();
-                        rebuildCatalogTree();
-                        executeActiveSheet();
-                    } else {
-                        q->appendStepToActiveSheet(*res);
-                    }
-                }
-                return;
-            }
-
             auto editor = createStepEditorWidget(kind, existingPtr, ctx,
                                                  EditorLayoutMode::SideDrawer, stepDrawerHost);
             if (!editor) return;
@@ -1907,6 +1917,9 @@ struct MainWindow::Impl {
                 if (longTextOpen) {
                     wasInspectorOpenBeforeDrawer = wasInspectorOpenBeforeLongText;
                     longTextOpen = false;
+                } else if (hierarchyEditorOpen) {
+                    wasInspectorOpenBeforeDrawer = wasInspectorOpenBeforeHierarchy;
+                    hierarchyEditorOpen = false;
                 } else {
                     wasInspectorOpenBeforeDrawer = inspectorOpen;
                 }
@@ -1930,9 +1943,11 @@ struct MainWindow::Impl {
             rightPaneStack->setCurrentIndex(1);
             rightPaneStack->setVisible(true);
             if (sheetSplitter) {
-                const int totalW = std::max(860, sheetSplitter->width());
-                const int drawerW = std::min(preferredW, std::max(400, totalW - 420));
-                sheetSplitter->setSizes({std::max(420, totalW - drawerW), drawerW});
+                const int totalW = std::max(640, sheetSplitter->width());
+                const int minGridW = std::min(360, totalW / 2);
+                const int maxDrawerW = std::max(320, totalW - minGridW);
+                const int drawerW = std::clamp(preferredW, 320, maxDrawerW);
+                sheetSplitter->setSizes({std::max(minGridW, totalW - drawerW), drawerW});
             }
             if (pipelineRibbon) {
                 pipelineRibbon->setEditingStepIndex(editIdx);
@@ -1978,11 +1993,17 @@ struct MainWindow::Impl {
     }
 
     void applyCatalogVisibilityForMode(int mode) {
-        const int m = std::clamp(mode, 0, 2);
-        bool wantVisible = catalogPrefPerMode[static_cast<size_t>(m)];
-        if (m == 0 && isOnWelcomeView()) {
-            // Welcome (0 工作表) 自动隐藏左侧目录以展现 860px 瑞士专著，保留 catalogPrefPerMode[0] = true
-            wantVisible = welcomeCatalogManualOpen;
+        bool wantVisible = false;
+        if (mode == 3 || mode == 4) {
+            // 全画布导入/导出向导隐藏左侧目录，释放全部水平编辑空间（不覆盖 catalogPrefPerMode）
+            wantVisible = false;
+        } else {
+            const int m = std::clamp(mode, 0, 2);
+            wantVisible = catalogPrefPerMode[static_cast<size_t>(m)];
+            if (m == 0 && isOnWelcomeView()) {
+                // Welcome (0 工作表) 自动隐藏左侧目录以展现 860px 瑞士专著，保留 catalogPrefPerMode[0] = true
+                wantVisible = welcomeCatalogManualOpen;
+            }
         }
         catalogPanel->setVisible(wantVisible);
         if (statusCatalogToggleBtn) statusCatalogToggleBtn->setChecked(wantVisible);
@@ -2632,22 +2653,64 @@ struct MainWindow::Impl {
     }
 
     void openHierarchyManager() {
+        if (!rightPaneStack || !hierarchyEditorPanel) return;
+        if (mainStack && mainStack->currentIndex() != 0) {
+            q->switchViewMode(0);
+        }
         auto* sheet = activeSheet();
-        QString srcRel = sheet ? studio::toQ(sheet->pipeline.source_relation) : QString();
-        std::vector<ColumnSchema> cols = activeColumns;
-        if (engine && !srcRel.isEmpty()) {
-            if (auto d = engine->describe_sql("SELECT * FROM " + quote_ident(studio::toStd(srcRel)) +
-                                              " LIMIT 0");
-                d.has_value()) {
-                cols = std::move(d.value());
+        if (!sheet) {
+            if (!state.sheets.empty()) {
+                q->activateSheet(studio::toQ(state.sheets.front().id));
+                sheet = activeSheet();
+            } else if (!relations.empty()) {
+                q->createSheetFromRelation(studio::toQ(relations.front().name));
+                sheet = activeSheet();
             }
         }
-        HierarchyEditorDialog dlg(srcRel, cols, state.hierarchies, q);
-        if (dlg.exec() == QDialog::Accepted) {
-            state.hierarchies = dlg.hierarchies();
-            markDirty();
-            rebuildCatalogTree();
-            if (sheet) executeActiveSheet();
+        if (!sheet) {
+            if (toastHost) {
+                toastHost->info(QStringLiteral("请先导入数据表并打开分析工作表后再配置维度层级。"));
+            }
+            return;
+        }
+
+        auto doOpen = [this]() {
+            auto* curSheet = activeSheet();
+            if (!curSheet || !rightPaneStack || !hierarchyEditorPanel) return;
+            QString srcRel = studio::toQ(curSheet->pipeline.source_relation);
+            std::vector<ColumnSchema> cols = activeColumns;
+            if (engine && !srcRel.isEmpty()) {
+                if (auto d = engine->describe_sql(
+                        "SELECT * FROM " + quote_ident(studio::toStd(srcRel)) + " LIMIT 0");
+                    d.has_value()) {
+                    cols = std::move(d.value());
+                }
+            }
+            if (!hierarchyEditorOpen) {
+                if (longTextOpen) {
+                    wasInspectorOpenBeforeHierarchy = wasInspectorOpenBeforeLongText;
+                    longTextOpen = false;
+                } else {
+                    wasInspectorOpenBeforeHierarchy = inspectorOpen;
+                }
+            }
+            hierarchyEditorOpen = true;
+            hierarchyEditorPanel->configure(srcRel, cols, state.hierarchies);
+            rightPaneStack->setCurrentIndex(3);
+            rightPaneStack->setVisible(true);
+            if (sheetSplitter) {
+                const int totalW = std::max(640, sheetSplitter->width());
+                const int minGridW = std::min(380, totalW / 2);
+                const int paneW = std::clamp(420, 340, std::max(340, totalW - minGridW));
+                sheetSplitter->setSizes({std::max(minGridW, totalW - paneW), paneW});
+            }
+            syncInspectorRibbonState();
+        };
+
+        if (drawerOpen) {
+            guardDrawerTransition(nullptr, std::move(doOpen));
+        } else {
+            doOpen();
         }
     }
 
@@ -2980,11 +3043,9 @@ struct MainWindow::Impl {
                 q->switchViewMode(1);
             });
             connect(actExport, &QAction::triggered, q, [this, id]() {
-                ExportDialog dlg(ingest,
-                                 QStringLiteral("SELECT * FROM %1")
-                                     .arg(studio::toQ(quote_ident(studio::toStd(id)))),
-                                 id, q);
-                dlg.exec();
+                openExportPage(QStringLiteral("SELECT * FROM %1")
+                                   .arg(studio::toQ(quote_ident(studio::toStd(id)))),
+                               id);
             });
             connect(actDrop, &QAction::triggered, q, [this, id, kind]() {
                 if (!engine) return;
@@ -3734,7 +3795,7 @@ MainWindow::MainWindow(IQueryEngine* engine,
     d_->gridChartSplitter->setStretchFactor(1, 40);
     cLay->addWidget(d_->gridChartSplitter, 1);
 
-    // 右侧统一槽位：[0] 304px 三标签检查器，[1] 480px 非模态步骤编辑抽屉，[2] 340px 长文本/JSON 查看器
+    // 右侧统一槽位：[0] 304px 三标签检查器，[1] 响应式非模态步骤编辑抽屉，[2] 340px 长文本/JSON 查看器，[3] 维度层级编辑器
     d_->rightPaneStack = new QStackedWidget(d_->sheetSplitter);
     d_->rightPaneStack->setObjectName(QStringLiteral("rightPaneStack"));
 
@@ -3742,16 +3803,18 @@ MainWindow::MainWindow(IQueryEngine* engine,
     d_->stepDrawerHost = new StepEditorDrawerHost(d_->rightPaneStack);
     d_->stepDrawerHost->setCallbacks(
         [this]() { d_->applyActiveDrawerStep(); },
-        [this]() { closeStepEditorDrawer(false); },
-        [this]() { d_->detachActiveDrawerToModal(); });
+        [this]() { closeStepEditorDrawer(false); });
 
     d_->longTextDrawer = new LongTextDrawer(d_->rightPaneStack);
     d_->longTextDrawer->setShowLeftBorder(false);
     d_->longTextDrawer->setCompactHeaderHeight(40); // 锁死 Datum H1 = 90.5px
 
+    d_->hierarchyEditorPanel = new HierarchyEditorPanel(d_->rightPaneStack);
+
     d_->rightPaneStack->addWidget(d_->pipelinePanel);
     d_->rightPaneStack->addWidget(d_->stepDrawerHost);
     d_->rightPaneStack->addWidget(d_->longTextDrawer);
+    d_->rightPaneStack->addWidget(d_->hierarchyEditorPanel);
     d_->rightPaneStack->setCurrentIndex(0);
     d_->rightPaneStack->setVisible(false); // Analysis Focus Mode 默认折叠，归还 +304px 网格宽度！
 
@@ -3775,6 +3838,19 @@ MainWindow::MainWindow(IQueryEngine* engine,
     d_->tableDiffView = new TableDiffView(engine, compiler, ingest);
     d_->diffFolio = wrapInArchitecturalFolio(d_->tableDiffView, d_->mainStack);
     d_->mainStack->addWidget(d_->diffFolio.outer);
+
+    // --- 视图 3: 全画布数据导入向导（统一 6px AurryWorkspaceCard，零模态阻塞） ---
+    d_->importPage = new ImportWizard(ingest, engine);
+    d_->importFolio = wrapInArchitecturalFolio(d_->importPage, d_->mainStack);
+    d_->mainStack->addWidget(d_->importFolio.outer);
+
+    // --- 视图 4: 全画布数据导出向导（统一 6px AurryWorkspaceCard，统一承接全应用 4 个导出入口） ---
+    d_->exportPage = new ExportDialog(ingest);
+    d_->exportFolio = wrapInArchitecturalFolio(d_->exportPage, d_->mainStack);
+    d_->mainStack->addWidget(d_->exportFolio.outer);
+
+    // 窗口内锚定非模态命令面板（锚定右上角 ⌘K 胶囊下方）
+    d_->commandPalette = new CommandPalette(this);
 
     d_->bodySplitter->addWidget(d_->catalogPanel);
     d_->bodySplitter->addWidget(d_->mainStack);
@@ -3873,6 +3949,10 @@ MainWindow::MainWindow(IQueryEngine* engine,
             target = d_->sqlFolio.card;
         } else if (mode == 2) {
             target = d_->diffFolio.card;
+        } else if (mode == 3) {
+            target = d_->importFolio.card;
+        } else if (mode == 4) {
+            target = d_->exportFolio.card;
         }
         if (!target || !target->isVisible() || target->width() <= 0) {
             return rect();
@@ -3888,7 +3968,64 @@ MainWindow::MainWindow(IQueryEngine* engine,
     });
     connect(d_->viewModeSeg, &AurrySegmentedControl::currentIndexChanged, this,
             &MainWindow::switchViewMode);
+    connect(d_->viewModeSeg, &AurrySegmentedControl::segmentClicked, this, [this](int idx) {
+        if (d_->mainStack && d_->mainStack->currentIndex() >= 3) {
+            switchViewMode(idx);
+        }
+    });
     connect(d_->cmdPaletteBtn, &QPushButton::clicked, this, &MainWindow::openCommandPalette);
+
+    // 非模态全画布导入/导出页与右侧维度层级面板信号连接
+    connect(d_->importPage, &ImportWizard::importSucceeded, this, [this](const ImportResult& res) {
+        d_->markDirty();
+        refreshCatalog();
+        switchViewMode(0);
+        const QString primaryRel =
+            !res.relation_name.empty()
+                ? studio::toQ(res.relation_name)
+                : (!res.created_relations.empty() ? studio::toQ(res.created_relations.front())
+                                                  : QString());
+        if (!primaryRel.isEmpty()) {
+            createSheetFromRelation(primaryRel);
+        }
+        if (res.created_relations.size() > 1 && res.rejected_row_count > 0) {
+            d_->showTransientStatus(
+                QStringLiteral("已批量导入 %1 张数据表，%2 行异常数据已写入拒收表 %3")
+                    .arg(res.created_relations.size())
+                    .arg(res.rejected_row_count)
+                    .arg(studio::toQ(res.rejects_table_name)));
+        } else if (res.created_relations.size() > 1) {
+            d_->showTransientStatus(
+                QStringLiteral("已批量导入 %1 张数据表").arg(res.created_relations.size()));
+        } else if (res.rejected_row_count > 0) {
+            d_->showTransientStatus(
+                QStringLiteral("导入完成，已将 %1 行异常数据写入拒收表 %2")
+                    .arg(res.rejected_row_count)
+                    .arg(studio::toQ(res.rejects_table_name)));
+        }
+    });
+    connect(d_->importPage, &ImportWizard::closeRequested, this,
+            [this]() { d_->closeUtilityPageAndRestore(); });
+    connect(d_->exportPage, &ExportDialog::closeRequested, this,
+            [this]() { d_->closeUtilityPageAndRestore(); });
+    connect(d_->sqlWorkbench, &SqlWorkbench::exportRequested, this,
+            [this](const QString& sql, const QString& defaultName) {
+                d_->openExportPage(sql, defaultName);
+            });
+    connect(d_->tableDiffView, &TableDiffView::exportRequested, this,
+            [this](const QString& sql, const QString& defaultName) {
+                d_->openExportPage(sql, defaultName);
+            });
+    connect(d_->hierarchyEditorPanel, &HierarchyEditorPanel::hierarchiesApplied, this,
+            [this](const std::vector<DimensionHierarchy>& hierarchies) {
+                d_->state.hierarchies = hierarchies;
+                d_->markDirty();
+                d_->rebuildCatalogTree();
+                if (d_->activeSheet()) d_->executeActiveSheet();
+                d_->closeHierarchyEditorImmediate(true);
+            });
+    connect(d_->hierarchyEditorPanel, &HierarchyEditorPanel::cancelled, this,
+            [this]() { d_->closeHierarchyEditorImmediate(true); });
     connect(d_->thousandSepSwitch, &AurryToggleSwitch::toggled, this,
             &MainWindow::setThousandSeparatorEnabled);
 
@@ -4748,6 +4885,10 @@ MainWindow::MainWindow(IQueryEngine* engine,
         }
     });
     bindKey(QKeySequence(Qt::Key_Escape), [this]() {
+        if (d_->commandPalette && d_->commandPalette->isOpen()) {
+            d_->commandPalette->closePalette();
+            return;
+        }
         if (d_->drawerOpen && d_->stepDrawerHost) {
             QWidget* fw = QApplication::focusWidget();
             if (fw && (fw == d_->stepDrawerHost || d_->stepDrawerHost->isAncestorOf(fw))) {
@@ -4755,12 +4896,20 @@ MainWindow::MainWindow(IQueryEngine* engine,
                 return;
             }
         }
+        if (d_->hierarchyEditorOpen && d_->hierarchyEditorPanel) {
+            d_->closeHierarchyEditorImmediate(true);
+            return;
+        }
         if (d_->longTextOpen && d_->longTextDrawer) {
             QWidget* fw = QApplication::focusWidget();
             if (fw && (fw == d_->longTextDrawer || d_->longTextDrawer->isAncestorOf(fw))) {
                 d_->closeLongTextImmediate(true);
                 return;
             }
+        }
+        if (d_->mainStack && d_->mainStack->currentIndex() >= 3) {
+            d_->closeUtilityPageAndRestore();
+            return;
         }
         if (d_->cancelQueryBtn->isVisible()) {
             d_->cancelQueryBtn->click();
@@ -4892,19 +5041,29 @@ void MainWindow::refreshCatalog() {
 
 void MainWindow::switchViewMode(int modeIndex) {
     const int clamped = std::clamp(modeIndex, 0, 2);
+    if (d_->commandPalette && d_->commandPalette->isOpen()) {
+        d_->commandPalette->closePalette();
+    }
+    if (d_->mainStack && d_->mainStack->currentIndex() >= 3) {
+        d_->cancelUtilityWorkers();
+    }
     if (clamped != 0 && d_->drawerOpen) {
         if (!d_->stepDrawerHost || !d_->stepDrawerHost->isDirty()) {
             d_->closeDrawerImmediate();
         } else {
             {
                 QSignalBlocker blk(d_->viewModeSeg);
-                d_->viewModeSeg->setCurrentIndex(d_->mainStack->currentIndex(), false);
+                d_->viewModeSeg->setCurrentIndex(std::clamp(d_->mainStack->currentIndex(), 0, 2),
+                                                 false);
             }
             d_->guardDrawerTransition(d_->viewModeSeg, [this, clamped]() {
                 switchViewMode(clamped);
             });
             return;
         }
+    }
+    if (clamped != 0 && d_->hierarchyEditorOpen) {
+        d_->closeHierarchyEditorImmediate(false);
     }
     d_->mainStack->setCurrentIndex(clamped);
     {
@@ -4963,6 +5122,9 @@ void MainWindow::setInspectorVisible(bool visible) {
     if (d_->longTextOpen) {
         d_->closeLongTextImmediate(false);
     }
+    if (d_->hierarchyEditorOpen) {
+        d_->closeHierarchyEditorImmediate(false);
+    }
     const bool wasHidden = !d_->rightPaneStack || d_->rightPaneStack->isHidden() ||
                            d_->rightPaneStack->currentIndex() != 0;
     d_->inspectorOpen = visible;
@@ -4979,8 +5141,9 @@ void MainWindow::setInspectorVisible(bool visible) {
 }
 
 bool MainWindow::isInspectorVisible() const {
-    return d_->inspectorOpen && !d_->drawerOpen && !d_->longTextOpen && d_->rightPaneStack &&
-           !d_->rightPaneStack->isHidden() && d_->rightPaneStack->currentIndex() == 0;
+    return d_->inspectorOpen && !d_->drawerOpen && !d_->longTextOpen && !d_->hierarchyEditorOpen &&
+           d_->rightPaneStack && !d_->rightPaneStack->isHidden() &&
+           d_->rightPaneStack->currentIndex() == 0;
 }
 
 void MainWindow::setInspectorTab(int tabIndex) {
@@ -4997,6 +5160,13 @@ void MainWindow::setInspectorTab(int tabIndex) {
     }
     if (d_->longTextOpen) {
         d_->closeLongTextImmediate(false);
+        if (d_->rightPaneStack) {
+            d_->rightPaneStack->setCurrentIndex(0);
+            d_->rightPaneStack->setVisible(d_->inspectorOpen);
+        }
+    }
+    if (d_->hierarchyEditorOpen) {
+        d_->closeHierarchyEditorImmediate(false);
         if (d_->rightPaneStack) {
             d_->rightPaneStack->setCurrentIndex(0);
             d_->rightPaneStack->setVisible(d_->inspectorOpen);
@@ -5030,6 +5200,31 @@ void MainWindow::closeStepEditorDrawer(bool forceDiscard) {
 bool MainWindow::isStepEditorDrawerOpen() const {
     return d_->drawerOpen && d_->rightPaneStack && !d_->rightPaneStack->isHidden() &&
            d_->rightPaneStack->currentIndex() == 1;
+}
+
+void MainWindow::openHierarchyEditor() {
+    d_->openHierarchyManager();
+}
+
+void MainWindow::closeHierarchyEditor() {
+    d_->closeHierarchyEditorImmediate(true);
+}
+
+bool MainWindow::isHierarchyEditorOpen() const {
+    return d_->hierarchyEditorOpen && d_->rightPaneStack && !d_->rightPaneStack->isHidden() &&
+           d_->rightPaneStack->currentIndex() == 3;
+}
+
+bool MainWindow::isCommandPaletteOpen() const {
+    return d_->commandPalette && d_->commandPalette->isOpen();
+}
+
+bool MainWindow::isImportPageOpen() const {
+    return d_->mainStack && d_->mainStack->currentIndex() == 3;
+}
+
+bool MainWindow::isExportPageOpen() const {
+    return d_->mainStack && d_->mainStack->currentIndex() == 4;
 }
 
 bool MainWindow::undoActiveSheet() {
@@ -5160,64 +5355,37 @@ void MainWindow::setActiveSheetChartSpec(const ChartSpec& spec) {
 }
 
 void MainWindow::openImportWizard(const QString& initialPath) {
-    ImportWizard dlg(d_->ingest, d_->engine, this);
-    if (!initialPath.isEmpty()) {
-        dlg.setInitialPath(initialPath);
+    if (!d_->importPage || !d_->mainStack) return;
+    if (d_->commandPalette && d_->commandPalette->isOpen()) {
+        d_->commandPalette->closePalette();
     }
-    connect(&dlg, &ImportWizard::importSucceeded, this, [this](const ImportResult& res) {
-        d_->markDirty();
-        refreshCatalog();
-        switchViewMode(0);
-        const QString primaryRel =
-            !res.relation_name.empty()
-                ? studio::toQ(res.relation_name)
-                : (!res.created_relations.empty() ? studio::toQ(res.created_relations.front())
-                                                  : QString());
-        if (!primaryRel.isEmpty()) {
-            createSheetFromRelation(primaryRel);
-        }
-        if (res.created_relations.size() > 1 && res.rejected_row_count > 0) {
-            d_->showTransientStatus(
-                QStringLiteral("已批量导入 %1 张数据表，%2 行异常数据已写入拒收表 %3")
-                    .arg(res.created_relations.size())
-                    .arg(res.rejected_row_count)
-                    .arg(studio::toQ(res.rejects_table_name)));
-        } else if (res.created_relations.size() > 1) {
-            d_->showTransientStatus(
-                QStringLiteral("已批量导入 %1 张数据表").arg(res.created_relations.size()));
-        } else if (res.rejected_row_count > 0) {
-            d_->showTransientStatus(
-                QStringLiteral("导入完成，已将 %1 行异常数据写入拒收表 %2")
-                    .arg(res.rejected_row_count)
-                    .arg(studio::toQ(res.rejects_table_name)));
-        }
-    });
-    dlg.exec();
+    if (d_->mainStack->currentIndex() < 3) {
+        d_->returnViewModeBeforeUtility = d_->mainStack->currentIndex();
+    }
+    d_->cancelUtilityWorkers();
+    if (!initialPath.isEmpty()) {
+        d_->importPage->setInitialPath(initialPath);
+    } else {
+        d_->importPage->openSingleFileMode();
+    }
+    d_->mainStack->setCurrentIndex(3);
+    d_->applyCatalogVisibilityForMode(3);
+    d_->syncChromeForContext();
 }
 
 void MainWindow::openClipboardImportWizard(const QString& initialText) {
-    ImportWizard dlg(d_->ingest, d_->engine, this);
-    dlg.openClipboardMode(initialText);
-    connect(&dlg, &ImportWizard::importSucceeded, this, [this](const ImportResult& res) {
-        d_->markDirty();
-        refreshCatalog();
-        switchViewMode(0);
-        const QString primaryRel =
-            !res.relation_name.empty()
-                ? studio::toQ(res.relation_name)
-                : (!res.created_relations.empty() ? studio::toQ(res.created_relations.front())
-                                                  : QString());
-        if (!primaryRel.isEmpty()) {
-            createSheetFromRelation(primaryRel);
-        }
-        if (res.rejected_row_count > 0) {
-            d_->showTransientStatus(
-                QStringLiteral("导入完成，已将 %1 行异常数据写入拒收表 %2")
-                    .arg(res.rejected_row_count)
-                    .arg(studio::toQ(res.rejects_table_name)));
-        }
-    });
-    dlg.exec();
+    if (!d_->importPage || !d_->mainStack) return;
+    if (d_->commandPalette && d_->commandPalette->isOpen()) {
+        d_->commandPalette->closePalette();
+    }
+    if (d_->mainStack->currentIndex() < 3) {
+        d_->returnViewModeBeforeUtility = d_->mainStack->currentIndex();
+    }
+    d_->cancelUtilityWorkers();
+    d_->importPage->openClipboardMode(initialText);
+    d_->mainStack->setCurrentIndex(3);
+    d_->applyCatalogVisibilityForMode(3);
+    d_->syncChromeForContext();
 }
 
 void MainWindow::openExportDialog() {
@@ -5229,22 +5397,19 @@ void MainWindow::openExportDialog() {
         d_->tableDiffView->exportDiffResult();
         return;
     }
-    if (d_->activeCompiledSql.trimmed().isEmpty()) {
-        if (d_->toastHost) {
-            d_->toastHost->info(QStringLiteral("当前没有可导出的活跃分析结果。"));
-        }
-        return;
-    }
     auto* s = d_->activeSheet();
     QString defName = s ? studio::toQ(s->name) : QStringLiteral("analysis_result");
-    ExportDialog dlg(d_->ingest, d_->activeCompiledSql, defName, this);
-    dlg.exec();
+    d_->openExportPage(d_->activeCompiledSql, defName);
 }
 
 void MainWindow::openCommandPalette() {
-    CommandPalette palette(this);
-    palette.setCommands(d_->buildPaletteCommands());
-    palette.openPalette();
+    if (!d_->commandPalette) return;
+    if (d_->commandPalette->isOpen()) {
+        d_->commandPalette->closePalette();
+        return;
+    }
+    d_->commandPalette->setCommands(d_->buildPaletteCommands());
+    d_->commandPalette->openAnchoredTo(d_->cmdPaletteBtn, this);
 }
 
 void MainWindow::setThousandSeparatorEnabled(bool enabled) {
@@ -5302,7 +5467,18 @@ void MainWindow::dropEvent(QDropEvent* event) {
     }
 }
 
+void MainWindow::resizeEvent(QResizeEvent* event) {
+    QMainWindow::resizeEvent(event);
+    if (d_->commandPalette && d_->commandPalette->isOpen()) {
+        d_->commandPalette->repositionToAnchor();
+    }
+}
+
 void MainWindow::closeEvent(QCloseEvent* event) {
+    if (d_->commandPalette && d_->commandPalette->isOpen()) {
+        d_->commandPalette->closePalette();
+    }
+    d_->cancelUtilityWorkers();
     d_->stopProgressTracking(-1);
     d_->resetLivePreviewSession(false);
     QMainWindow::closeEvent(event);

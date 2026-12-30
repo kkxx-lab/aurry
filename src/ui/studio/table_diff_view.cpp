@@ -4,7 +4,6 @@
 #include "ui/common/fast_format.hpp"
 #include "ui/common/hidpi_paint.hpp"
 #include "ui/grid/data_grid_view.hpp"
-#include "ui/studio/export_dialog.hpp"
 #include "ui/studio/studio_helpers.hpp"
 #include "ui/theme/aurry_controls.hpp"
 #include "ui/theme/aurry_icons.hpp"
@@ -1347,8 +1346,7 @@ void TableDiffView::exportDiffResult() {
         }
         return;
     }
-    ExportDialog dlg(ingest_, lastDiffSql_, QStringLiteral("table_diff_result"), this);
-    dlg.exec();
+    emit exportRequested(lastDiffSql_, QStringLiteral("table_diff_result"));
 }
 
 void TableDiffView::applyTheme() {

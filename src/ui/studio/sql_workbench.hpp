@@ -181,6 +181,7 @@ public:
 signals:
     void catalogChanged();
     void openInAnalysisRequested(const QString& title, const QString& sql);
+    void exportRequested(const QString& sql, const QString& defaultName);
     void selectionStatsChanged(const aurry::SelectionStats& stats);
     void queryStatusChanged(const QString& text, bool running);
     void queryRunningChanged(bool running);

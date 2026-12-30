@@ -899,25 +899,18 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    // 52: Command Palette (current modal state — target for zero-popup redesign!)
+    // 52: Command Palette (anchored non-modal dropdown beneath ⌘K pill)
     {
-        QTimer::singleShot(180, &win, [&]() {
-            if (auto* pal = qobject_cast<CommandPalette*>(QApplication::activeModalWidget())) {
-                cap.captureOverlayCentered(
-                    win, pal, QStringLiteral("52_command_palette_current.png"),
-                    QStringLiteral("Overlay"),
-                    QStringLiteral("命令面板 ⌘K 当前形态（待去弹窗化改造基线）"), 0.14);
-                pal->reject();
-            }
-        });
-        QTimer::singleShot(650, &win, []() {
-            if (auto* d = qobject_cast<QDialog*>(QApplication::activeModalWidget())) d->reject();
-        });
         win.openCommandPalette();
-        pumpEventsMs(100);
+        pumpEventsMs(160);
+        cap.captureWindow(win, QStringLiteral("52_command_palette_inline.png"),
+                          QStringLiteral("Overlay"),
+                          QStringLiteral("命令面板 ⌘K：锚定右上角胶囊的非模态下拉面板"), 80);
+        win.openCommandPalette(); // toggle close
+        pumpEventsMs(80);
     }
 
-    // 53: Import CSV preview (current modal state — target for zero-popup redesign!)
+    // 53 & 54: Full-canvas Import CSV preview & Clipboard mode inside MainWindow
     QTemporaryDir csvTmp;
     const QString demoCsv = csvTmp.filePath(QStringLiteral("customer_transactions_2025.csv"));
     {
@@ -934,47 +927,61 @@ int main(int argc, char* argv[]) {
         }
     }
     {
-        QTimer::singleShot(240, &win, [&]() {
-            if (auto* wiz = qobject_cast<ImportWizard*>(QApplication::activeModalWidget())) {
-                cap.captureOverlayCentered(
-                    win, wiz, QStringLiteral("53_import_csv_preview_current.png"),
-                    QStringLiteral("ImportExport"),
-                    QStringLiteral("导入向导：单文件 CSV 8 列长编码保护预览（待去弹窗化基线）"));
-                // 54: Switch to Clipboard paste mode inside ImportWizard
-                if (auto* modeSeg = wiz->findChild<AurrySegmentedControl*>()) {
-                    modeSeg->setCurrentIndex(2, false);
-                    pumpEventsMs(120);
-                    cap.captureOverlayCentered(
-                        win, wiz, QStringLiteral("54_import_clipboard_mode_current.png"),
-                        QStringLiteral("ImportExport"),
-                        QStringLiteral("导入向导：剪贴板粘贴建表页（待去弹窗化基线）"));
-                }
-                wiz->reject();
-            }
-        });
-        QTimer::singleShot(850, &win, []() {
-            if (auto* d = qobject_cast<QDialog*>(QApplication::activeModalWidget())) d->reject();
-        });
         win.openImportWizard(demoCsv);
+        pumpEventsMs(240);
+        cap.captureWindow(win, QStringLiteral("53_import_csv_preview_full_canvas.png"),
+                          QStringLiteral("ImportExport"),
+                          QStringLiteral("导入向导全画布页：单文件 CSV 8 列长编码保护预览"), 100);
+
+        win.openClipboardImportWizard(
+            QStringLiteral("订单编号\t大区\t金额\nORD-9001\t华东\t18500.50\nORD-9002\t华南\t24300.00\n"));
+        pumpEventsMs(180);
+        cap.captureWindow(win, QStringLiteral("54_import_clipboard_mode_full_canvas.png"),
+                          QStringLiteral("ImportExport"),
+                          QStringLiteral("导入向导全画布页：剪贴板粘贴建表实时解析"), 100);
+
+        win.switchViewMode(0);
+        pumpEventsMs(120);
+    }
+
+    // 55: Full-canvas Export page inside MainWindow
+    {
+        win.openExportDialog();
+        pumpEventsMs(180);
+        cap.captureWindow(win, QStringLiteral("55_export_page_full_canvas.png"),
+                          QStringLiteral("ImportExport"),
+                          QStringLiteral("导出向导全画布页：统一承接全应用导出流程"), 100);
+        win.switchViewMode(0);
+        pumpEventsMs(120);
+    }
+
+    // 56: Non-modal docked HierarchyEditorPanel in rightPaneStack beside live DataGridView
+    {
+        win.openHierarchyEditor();
+        pumpEventsMs(180);
+        cap.captureWindow(win, QStringLiteral("56_hierarchy_editor_docked.png"),
+                          QStringLiteral("Drawer"),
+                          QStringLiteral("维度层级编辑器：右侧停靠非模态面板与实时网格并排"), 100);
+        win.closeHierarchyEditor();
         pumpEventsMs(100);
     }
 
-    // 55: Export dialog current state
+    // 57: Responsive StepEditorDrawerHost at 1024x660 narrow viewport (zero modal fallback)
     {
-        ExportDialog expDlg(ingest.get(),
-                            QStringLiteral("SELECT * FROM \"orders_2025\" WHERE amount >= 2000"),
-                            QStringLiteral("2025 订单分析"), &win);
-        expDlg.show();
-        pumpEventsMs(160);
-        cap.captureOverlayCentered(
-            win, &expDlg, QStringLiteral("55_export_dialog_current.png"),
-            QStringLiteral("ImportExport"),
-            QStringLiteral("导出界面当前形态（待去弹窗化改造基线）"));
-        expDlg.hide();
+        win.resize(1024, 660);
+        pumpEventsMs(140);
+        win.openStepEditorDrawer(StepKind::Filter, -1);
+        pumpEventsMs(200);
+        cap.captureWindow(win, QStringLiteral("57_step_drawer_narrow_1024x660.png"),
+                          QStringLiteral("Drawer"),
+                          QStringLiteral("1024×660 窄视口响应式右侧步骤抽屉（零模态降级）"), 100);
+        win.closeStepEditorDrawer(true);
+        win.resize(1440, 900);
+        pumpEventsMs(120);
     }
 
     cap.writeReports();
     std::fprintf(stdout, "[capture_ui_matrix] Captured %zu screenshots into %s\n",
                  cap.records().size(), outDir.absolutePath().toUtf8().constData());
-    return cap.records().size() >= 50 ? 0 : 2;
+    return cap.records().size() >= 55 ? 0 : 2;
 }

@@ -38,19 +38,22 @@ class AurrySegmentedControl;
 class AurrySheetFooter;
 class AurrySheetHeader;
 
-// 多格式离线导入向导（Tier 5 Focused Modal Sheet · AurryDialogSheet 自适应视口尺寸 · 单文件 / 文件夹 / 剪贴板粘贴）
-class ImportWizard : public AurryDialogSheet {
+// 多格式离线导入工作区页（全画布嵌入式 QWidget · 单文件 / 文件夹 / 剪贴板粘贴）
+class ImportWizard : public QWidget {
     Q_OBJECT
 
 public:
     ImportWizard(IIngestService* ingest, IQueryEngine* engine, QWidget* parent = nullptr);
     ~ImportWizard() override;
 
+    void openSingleFileMode(const QString& initialPath = {});
     void setInitialPath(const QString& path);
     void setTargetName(const QString& name);
     void setImportMode(ImportMode mode);
     void triggerPreview();
     void startImport();
+    void cancelAndWait();
+    [[nodiscard]] bool isRunning() const noexcept { return running_.load(); }
 
     // Lane F 新增：直达第 3 页「剪贴板粘贴建表」（供欢迎页 ⌘V、⌘K 命令面板及测试调用）
     void openClipboardMode(const QString& initialText = {});
@@ -72,13 +75,13 @@ public:
 
 signals:
     void importSucceeded(const aurry::ImportResult& result);
+    void closeRequested();
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
 
 private:
-    void applyAdaptiveSheetSize(int desiredCardHeight = 640);
     void browseSingleFile();
     void browseFolder();
     void runSingleFilePreview();

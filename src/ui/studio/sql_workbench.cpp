@@ -5,7 +5,6 @@
 #include "ui/common/hidpi_paint.hpp"
 #include "ui/common/motion.hpp"
 #include "ui/grid/data_grid_view.hpp"
-#include "ui/studio/export_dialog.hpp"
 #include "ui/studio/studio_helpers.hpp"
 #include "ui/theme/aurry_controls.hpp"
 #include "ui/theme/aurry_icons.hpp"
@@ -3398,8 +3397,7 @@ void SqlWorkbench::exportLastResult() {
         return;
     }
     while (sql.endsWith(QLatin1Char(';'))) sql.chop(1);
-    ExportDialog dlg(ingest_, sql, QStringLiteral("sql_result"), this);
-    dlg.exec();
+    emit exportRequested(sql, QStringLiteral("sql_result"));
 }
 
 void SqlWorkbench::renameTab(int index) {
