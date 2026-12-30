@@ -43,6 +43,10 @@ public:
     // 推断文件/目录的数据源格式（扩展名优先 + 魔数回退）
     [[nodiscard]] static SourceFormat detect_format(std::string_view path);
 
+    // 单元测试诊断：重置与读取 CSV 嗅探调用次数（用于验证 FolderBatch 单次嗅探缓存）
+    static void reset_csv_sniff_count_for_test() noexcept;
+    [[nodiscard]] static int64_t csv_sniff_count_for_test() noexcept;
+
 private:
     IQueryEngine* engine_ = nullptr;
     ExportService export_service_;

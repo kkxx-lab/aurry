@@ -10,6 +10,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstring>
@@ -368,6 +369,8 @@ void append_promote_rejects_ddl(std::string& ddl,
     return call;
 }
 
+std::atomic<int64_t> g_csv_sniff_count{0};
+
 // 通过 DuckDB 2.0.1 sniff_csv 嗅探方言与列模式，并扫描最多 20,480 行样本完成长编码 VARCHAR 保护与 DECIMAL(w,s) 精度保留
 [[nodiscard]] Result<CsvSniffResult> sniff_csv_with_duckdb(
     IQueryEngine* engine,
@@ -376,6 +379,7 @@ void append_promote_rejects_ddl(std::string& ddl,
     int32_t max_sample_rows,
     bool already_utf8 = false,
     FileEncoding known_encoding = FileEncoding::Auto) {
+    g_csv_sniff_count.fetch_add(1, std::memory_order_relaxed);
     if (engine == nullptr) {
         return CsvSniffer::sniff_file(path, opts, max_sample_rows);
     }
@@ -983,7 +987,13 @@ Result<SqliteTableInspection> inspect_sqlite_table(sqlite3* db, std::string_view
             col.category = LogicalCategory::Text;
             col.is_code_like = true;
             res.protected_id_columns.push_back(col.name);
-        } else if (saw_text[uc] || saw_blob[uc]) {
+        } else if (saw_text[uc]) {
+            col.duckdb_type = "VARCHAR";
+            col.category = LogicalCategory::Text;
+        } else if (saw_blob[uc] && !saw_int[uc] && !saw_float[uc]) {
+            col.duckdb_type = "BLOB";
+            col.category = LogicalCategory::Blob;
+        } else if (saw_blob[uc]) {
             col.duckdb_type = "VARCHAR";
             col.category = LogicalCategory::Text;
         } else if (saw_float[uc]) {
@@ -999,7 +1009,10 @@ Result<SqliteTableInspection> inspect_sqlite_table(sqlite3* db, std::string_view
             }
         } else {
             // 空表或全 NULL 列：依据声明类型回退
-            if (decl.find("INT") != std::string::npos) {
+            if (decl.find("BLOB") != std::string::npos) {
+                col.duckdb_type = "BLOB";
+                col.category = LogicalCategory::Blob;
+            } else if (decl.find("INT") != std::string::npos) {
                 col.duckdb_type = "BIGINT";
                 col.category = LogicalCategory::Integer;
             } else if (decl.find("REAL") != std::string::npos ||
@@ -1185,6 +1198,7 @@ struct SqliteStreamStats {
     int64_t row_count = 0;
     int32_t column_count = 0;
     std::vector<std::string> protected_id_columns;
+    std::vector<ImportWarning> warnings;
 };
 
 Result<SqliteStreamStats> stream_sqlite_table_to_duckdb(
@@ -1210,112 +1224,300 @@ Result<SqliteStreamStats> stream_sqlite_table_to_duckdb(
         }
     }
 
-    AURRY_TRY(appender, engine->create_appender(dest_table, insp.columns, replace_if_exists));
-
-    std::string sel_sql = "SELECT * FROM " + quote_ident(src_table);
-    SqliteStmtGuard sg;
-    if (sqlite3_prepare_v2(db, sel_sql.c_str(), -1, &sg.stmt, nullptr) != SQLITE_OK) {
-        appender.reset();
-        (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
-        return Error::make(ErrorCode::SqlError, "准备 SQLite 流式读取语句失败",
-                           sqlite3_errmsg(db));
-    }
-
-    int64_t streamed = 0;
+    std::vector<ImportWarning> warnings;
     const int n_cols = static_cast<int>(insp.columns.size());
-    while (true) {
-        int rc = sqlite3_step(sg.stmt);
-        if (rc == SQLITE_DONE) break;
-        if (rc != SQLITE_ROW) {
+    const std::string sel_sql = "SELECT * FROM " + quote_ident(src_table);
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const bool check_drift = (attempt == 0);
+        AURRY_TRY(appender, engine->create_appender(dest_table, insp.columns,
+                                                    replace_if_exists || attempt > 0));
+
+        SqliteStmtGuard sg;
+        if (sqlite3_prepare_v2(db, sel_sql.c_str(), -1, &sg.stmt, nullptr) != SQLITE_OK) {
             appender.reset();
             (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
-            return Error::make(ErrorCode::SqlError, "流式读取 SQLite 行数据失败",
+            return Error::make(ErrorCode::SqlError, "准备 SQLite 流式读取语句失败",
                                sqlite3_errmsg(db));
         }
 
-        auto br = appender->begin_row();
-        if (!br) {
-            appender.reset();
-            (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
-            return br.error();
-        }
+        int64_t streamed = 0;
+        int64_t row_idx = 0;
+        bool drift_detected = false;
+        std::vector<std::string> widened_types(static_cast<size_t>(n_cols));
+        std::vector<int64_t> drift_rows(static_cast<size_t>(n_cols), -1);
 
-        for (int c = 0; c < n_cols; ++c) {
-            const int stype = sqlite3_column_type(sg.stmt, c);
-            Result<void> ar = Result<void>::ok();
-            if (stype == SQLITE_NULL) {
-                ar = appender->append_null();
-            } else {
-                const auto cat = insp.columns[static_cast<size_t>(c)].category;
-                switch (cat) {
-                    case LogicalCategory::Integer:
-                        ar = appender->append_int64(sqlite3_column_int64(sg.stmt, c));
-                        break;
-                    case LogicalCategory::Float:
-                        ar = appender->append_double(sqlite3_column_double(sg.stmt, c));
-                        break;
-                    case LogicalCategory::Boolean:
-                        ar = appender->append_bool(sqlite3_column_int64(sg.stmt, c) != 0);
-                        break;
-                    default: {
-                        if (stype == SQLITE_BLOB) {
-                            int bytes = sqlite3_column_bytes(sg.stmt, c);
-                            ar = appender->append_varchar("<BLOB " + std::to_string(bytes) + "B>");
-                        } else {
-                            const unsigned char* txt = sqlite3_column_text(sg.stmt, c);
-                            int bytes = sqlite3_column_bytes(sg.stmt, c);
-                            std::string_view sv(
-                                txt ? reinterpret_cast<const char*>(txt) : "",
-                                bytes > 0 ? static_cast<size_t>(bytes) : 0);
-                            ar = appender->append_varchar(sv);
-                        }
-                        break;
+        auto record_sqlite_drift = [&](int c, const char* target_type, int64_t rnum) {
+            const size_t uc = static_cast<size_t>(c);
+            if (widened_types[uc] == "VARCHAR") return;
+            widened_types[uc] = target_type;
+            if (drift_rows[uc] < 0) drift_rows[uc] = rnum;
+            drift_detected = true;
+        };
+
+        auto check_cell_compat = [&](int c, int stype, int64_t rnum) -> bool {
+            if (stype == SQLITE_NULL) return true;
+            const auto cat = insp.columns[static_cast<size_t>(c)].category;
+            switch (cat) {
+                case LogicalCategory::Integer:
+                    if (stype == SQLITE_INTEGER) return true;
+                    if (stype == SQLITE_FLOAT) {
+                        record_sqlite_drift(c, "DOUBLE", rnum);
+                        return false;
+                    }
+                    record_sqlite_drift(c, "VARCHAR", rnum);
+                    return false;
+                case LogicalCategory::Float:
+                    if (stype == SQLITE_INTEGER || stype == SQLITE_FLOAT) return true;
+                    record_sqlite_drift(c, "VARCHAR", rnum);
+                    return false;
+                case LogicalCategory::Boolean:
+                    if (stype == SQLITE_INTEGER) return true;
+                    record_sqlite_drift(c, "VARCHAR", rnum);
+                    return false;
+                default:
+                    return true;
+            }
+        };
+
+        while (true) {
+            int rc = sqlite3_step(sg.stmt);
+            if (rc == SQLITE_DONE) break;
+            if (rc != SQLITE_ROW) {
+                appender.reset();
+                (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
+                return Error::make(ErrorCode::SqlError, "流式读取 SQLite 行数据失败",
+                                   sqlite3_errmsg(db));
+            }
+            ++row_idx;
+
+            if (drift_detected) {
+                for (int c = 0; c < n_cols; ++c) {
+                    (void)check_cell_compat(c, sqlite3_column_type(sg.stmt, c), row_idx);
+                }
+                continue;
+            }
+
+            if (check_drift) {
+                bool row_drifted = false;
+                for (int c = 0; c < n_cols; ++c) {
+                    if (!check_cell_compat(c, sqlite3_column_type(sg.stmt, c), row_idx)) {
+                        row_drifted = true;
                     }
                 }
+                if (row_drifted) {
+                    continue;
+                }
             }
-            if (!ar) {
+
+            auto br = appender->begin_row();
+            if (!br) {
                 appender.reset();
                 (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
-                return ar.error();
+                return br.error();
+            }
+
+            for (int c = 0; c < n_cols; ++c) {
+                const int stype = sqlite3_column_type(sg.stmt, c);
+                Result<void> ar = Result<void>::ok();
+                if (stype == SQLITE_NULL) {
+                    ar = appender->append_null();
+                } else {
+                    const auto cat = insp.columns[static_cast<size_t>(c)].category;
+                    switch (cat) {
+                        case LogicalCategory::Integer:
+                            ar = appender->append_int64(sqlite3_column_int64(sg.stmt, c));
+                            break;
+                        case LogicalCategory::Float:
+                            ar = appender->append_double(sqlite3_column_double(sg.stmt, c));
+                            break;
+                        case LogicalCategory::Boolean:
+                            ar = appender->append_bool(sqlite3_column_int64(sg.stmt, c) != 0);
+                            break;
+                        case LogicalCategory::Blob: {
+                            const void* blob = sqlite3_column_blob(sg.stmt, c);
+                            int bytes = sqlite3_column_bytes(sg.stmt, c);
+                            std::string_view bv(
+                                blob ? reinterpret_cast<const char*>(blob) : "",
+                                bytes > 0 ? static_cast<size_t>(bytes) : 0);
+                            ar = appender->append_blob(bv);
+                            break;
+                        }
+                        default: {
+                            if (stype == SQLITE_BLOB) {
+                                int bytes = sqlite3_column_bytes(sg.stmt, c);
+                                ar = appender->append_varchar("<BLOB " + std::to_string(bytes) + "B>");
+                            } else {
+                                const unsigned char* txt = sqlite3_column_text(sg.stmt, c);
+                                int bytes = sqlite3_column_bytes(sg.stmt, c);
+                                std::string_view sv(
+                                    txt ? reinterpret_cast<const char*>(txt) : "",
+                                    bytes > 0 ? static_cast<size_t>(bytes) : 0);
+                                ar = appender->append_varchar(sv);
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (!ar) {
+                    appender.reset();
+                    (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
+                    return ar.error();
+                }
+            }
+
+            auto er = appender->end_row();
+            if (!er) {
+                appender.reset();
+                (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
+                return er.error();
+            }
+
+            ++streamed;
+            if (on_progress && (streamed % 2048 == 0)) {
+                double p = (total_rows > 0)
+                               ? std::min(0.99, static_cast<double>(streamed) /
+                                                    static_cast<double>(total_rows))
+                               : -1.0;
+                if (!on_progress(p, "正在流式导入 SQLite 数据表...")) {
+                    appender.reset();
+                    (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
+                    return Error::make(ErrorCode::Cancelled, "用户已取消 SQLite 导入");
+                }
             }
         }
 
-        auto er = appender->end_row();
-        if (!er) {
+        if (drift_detected) {
             appender.reset();
             (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
-            return er.error();
-        }
-
-        ++streamed;
-        if (on_progress && (streamed % 2048 == 0)) {
-            double p = (total_rows > 0)
-                           ? std::min(0.99, static_cast<double>(streamed) /
-                                                static_cast<double>(total_rows))
-                           : -1.0;
-            if (!on_progress(p, "正在流式导入 SQLite 数据表...")) {
-                appender.reset();
-                (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
-                return Error::make(ErrorCode::Cancelled, "用户已取消 SQLite 导入");
+            for (int c = 0; c < n_cols; ++c) {
+                const size_t uc = static_cast<size_t>(c);
+                if (widened_types[uc].empty()) continue;
+                const std::string old_type = insp.columns[uc].duckdb_type;
+                insp.columns[uc].duckdb_type = widened_types[uc];
+                insp.columns[uc].category = duckdb_type_to_category(widened_types[uc]);
+                warnings.push_back(ImportWarning{
+                    "COLUMN_WIDENED",
+                    insp.columns[uc].name,
+                    "SQLite 列 \"" + insp.columns[uc].name + "\" 在第 " +
+                        std::to_string(drift_rows[uc]) + " 行检测到样本外类型漂移，已从 " +
+                        old_type + " 拓宽为 " + widened_types[uc],
+                    drift_rows[uc]});
             }
+            continue;
+        }
+
+        auto fin = appender->finish();
+        appender.reset();
+        if (!fin) {
+            (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
+            return fin.error();
+        }
+
+        return SqliteStreamStats{*fin, static_cast<int32_t>(insp.columns.size()),
+                                 std::move(insp.protected_id_columns), std::move(warnings)};
+    }
+
+    return Error::make(ErrorCode::InternalError, "SQLite 流式导入重试超出上限",
+                       std::string(src_table));
+}
+
+Result<int64_t> stream_xlsx_sheet_with_widening(IQueryEngine* engine,
+                                                const XlsxReader& reader,
+                                                const XlsxImportOptions& opts,
+                                                std::vector<ColumnSchema>& columns,
+                                                std::string_view dest_table,
+                                                bool replace_if_exists,
+                                                ProgressCallback on_progress,
+                                                std::vector<ImportWarning>& out_warnings) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        AURRY_TRY(appender, engine->create_appender(dest_table, columns,
+                                                    replace_if_exists || attempt > 0));
+        std::vector<XlsxTypeDrift> drifts;
+        auto stream_res = reader.stream_sheet_to_appender(opts, columns, *appender, on_progress,
+                                                          &drifts);
+        appender.reset();
+        if (!stream_res) {
+            (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
+            return stream_res.error();
+        }
+        if (drifts.empty()) {
+            return *stream_res;
+        }
+
+        (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
+        for (const auto& d : drifts) {
+            if (d.column_index >= columns.size()) continue;
+            std::string target_type = (attempt >= 1) ? std::string("VARCHAR") : d.widened_type;
+            const std::string old_type = columns[d.column_index].duckdb_type;
+            columns[d.column_index].duckdb_type = target_type;
+            columns[d.column_index].category = duckdb_type_to_category(target_type);
+
+            const bool is_dec_widen = (target_type.rfind("DECIMAL(", 0) == 0);
+            out_warnings.push_back(ImportWarning{
+                is_dec_widen ? "DECIMAL_WIDENED" : "COLUMN_WIDENED",
+                d.column_name,
+                "Excel 列 \"" + d.column_name + "\" 在第 " +
+                    std::to_string(d.first_row_number) + " 行检测到样本外类型/精度漂移，已从 " +
+                    old_type + " 拓宽为 " + target_type,
+                d.first_row_number});
+        }
+    }
+    return Error::make(ErrorCode::InternalError, "Excel 流式导入列拓宽重试超出上限");
+}
+
+Result<std::vector<std::string>> scan_folder_matched_files(std::string_view dir_path,
+                                                           const FolderImportOptions& opts) {
+    if (dir_path.empty()) {
+        return Error::make(ErrorCode::InvalidArgument, "目录路径不能为空");
+    }
+    std::error_code ec;
+    fs::path root(dir_path);
+    if (!fs::exists(root, ec) || !fs::is_directory(root, ec) || ec) {
+        return Error::make(ErrorCode::NotFound, "指定的目录不存在或无法访问", std::string(dir_path));
+    }
+
+    std::vector<std::string> matched_files;
+    auto accept_entry = [&](const fs::directory_entry& entry) {
+        std::error_code iec;
+        if (!entry.is_regular_file(iec) || iec) return;
+        std::string fname = entry.path().filename().string();
+        if (fname.empty() || fname[0] == '.' || fname.rfind("~$", 0) == 0) {
+            return; // 跳过隐藏文件与办公软件临时锁文件
+        }
+        if (match_glob_list(opts.glob_pattern, fname)) {
+            matched_files.push_back(entry.path().string());
+        }
+    };
+
+    if (opts.recursive) {
+        for (const auto& entry :
+             fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec)) {
+            accept_entry(entry);
+        }
+    } else {
+        for (const auto& entry :
+             fs::directory_iterator(root, fs::directory_options::skip_permission_denied, ec)) {
+            accept_entry(entry);
         }
     }
 
-    auto fin = appender->finish();
-    appender.reset();
-    if (!fin) {
-        (void)engine->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_table));
-        return fin.error();
-    }
-
-    return SqliteStreamStats{*fin, static_cast<int32_t>(insp.columns.size()),
-                             std::move(insp.protected_id_columns)};
+    std::sort(matched_files.begin(), matched_files.end());
+    return matched_files;
 }
 
 } // namespace
 
 IngestService::IngestService(IQueryEngine* engine)
     : engine_(engine), export_service_(engine) {}
+
+void IngestService::reset_csv_sniff_count_for_test() noexcept {
+    g_csv_sniff_count.store(0, std::memory_order_relaxed);
+}
+
+int64_t IngestService::csv_sniff_count_for_test() noexcept {
+    return g_csv_sniff_count.load(std::memory_order_relaxed);
+}
 
 SourceFormat IngestService::detect_format(std::string_view path) {
     std::error_code ec;
@@ -1555,43 +1757,11 @@ Result<ImportPreview> IngestService::preview_text(
 
 Result<FolderPreview> IngestService::preview_folder(std::string_view dir_path,
                                                     const FolderImportOptions& opts) {
-    if (dir_path.empty()) {
-        return Error::make(ErrorCode::InvalidArgument, "目录路径不能为空");
-    }
-    std::error_code ec;
-    fs::path root(dir_path);
-    if (!fs::exists(root, ec) || !fs::is_directory(root, ec) || ec) {
-        return Error::make(ErrorCode::NotFound, "指定的目录不存在或无法访问", std::string(dir_path));
-    }
+    AURRY_TRY(matched_files, scan_folder_matched_files(dir_path, opts));
 
     FolderPreview out;
     out.directory = std::string(dir_path);
-
-    auto accept_entry = [&](const fs::directory_entry& entry) {
-        std::error_code iec;
-        if (!entry.is_regular_file(iec) || iec) return;
-        std::string fname = entry.path().filename().string();
-        if (fname.empty() || fname[0] == '.' || fname.rfind("~$", 0) == 0) {
-            return; // 跳过隐藏文件与办公软件临时锁文件
-        }
-        if (match_glob_list(opts.glob_pattern, fname)) {
-            out.matched_files.push_back(entry.path().string());
-        }
-    };
-
-    if (opts.recursive) {
-        for (const auto& entry :
-             fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec)) {
-            accept_entry(entry);
-        }
-    } else {
-        for (const auto& entry :
-             fs::directory_iterator(root, fs::directory_options::skip_permission_denied, ec)) {
-            accept_entry(entry);
-        }
-    }
-
-    std::sort(out.matched_files.begin(), out.matched_files.end());
+    out.matched_files = std::move(matched_files);
 
     if (!out.matched_files.empty()) {
         out.detected_format = detect_format(out.matched_files.front());
@@ -1815,6 +1985,7 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                 std::vector<std::string> select_parts;
                 std::vector<std::string> all_protected_ids;
                 std::unordered_set<std::string> seen_protected;
+                std::vector<ImportWarning> all_warnings;
 
                 const size_t total_sheets = target_sheets.size();
                 for (size_t i = 0; i < total_sheets; ++i) {
@@ -1848,8 +2019,6 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                     }
 
                     std::string tmp_tbl = generate_id("_aurry_tmp_sh_" + std::to_string(i));
-                    AURRY_TRY(appender,
-                              engine_->create_appender(tmp_tbl, schema_res.columns, true));
                     temp_tables.emplace_back(engine_, tmp_tbl);
 
                     ProgressCallback sub_cb;
@@ -1862,9 +2031,9 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                         };
                     }
 
-                    auto stream_res = reader.stream_sheet_to_appender(sh_opts, schema_res.columns,
-                                                                      *appender, sub_cb);
-                    appender.reset();
+                    auto stream_res = stream_xlsx_sheet_with_widening(
+                        engine_, reader, sh_opts, schema_res.columns, tmp_tbl, true, sub_cb,
+                        all_warnings);
                     if (!stream_res) {
                         return stream_res.error();
                     }
@@ -1915,7 +2084,10 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                                     static_cast<int32_t>(desc.size()),
                                     elapsed_ms,
                                     std::move(all_protected_ids),
-                                    std::vector<std::string>{target_name}};
+                                    std::vector<std::string>{target_name},
+                                    0,
+                                    {},
+                                    std::move(all_warnings)};
             }
 
             if (req.xlsx.multi_sheet_mode == MultiSheetMode::SeparateTables) {
@@ -1934,6 +2106,7 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                 std::vector<std::string> created_relations;
                 std::vector<std::string> all_protected_ids;
                 std::unordered_set<std::string> seen_protected;
+                std::vector<ImportWarning> all_warnings;
                 int64_t total_rows = 0;
                 int32_t first_col_count = 0;
 
@@ -1969,14 +2142,6 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                         continue;
                     }
 
-                    auto appender_res = engine_->create_appender(dest_name, schema_res->columns,
-                                                                 req.replace_if_exists);
-                    if (!appender_res) {
-                        drop_tables_quietly(engine_, created_relations);
-                        return appender_res.error();
-                    }
-                    auto appender = std::move(*appender_res);
-
                     ProgressCallback sub_cb;
                     if (on_progress) {
                         sub_cb = [&](double p, std::string_view msg) -> bool {
@@ -1987,9 +2152,9 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                         };
                     }
 
-                    auto stream_res = reader.stream_sheet_to_appender(sh_opts, schema_res->columns,
-                                                                      *appender, sub_cb);
-                    appender.reset();
+                    auto stream_res = stream_xlsx_sheet_with_widening(
+                        engine_, reader, sh_opts, schema_res->columns, dest_name,
+                        req.replace_if_exists, sub_cb, all_warnings);
                     if (!stream_res) {
                         (void)engine_->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(dest_name));
                         drop_tables_quietly(engine_, created_relations);
@@ -2023,7 +2188,10 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                                     first_col_count,
                                     elapsed_ms,
                                     std::move(all_protected_ids),
-                                    std::move(created_relations)};
+                                    std::move(created_relations),
+                                    0,
+                                    {},
+                                    std::move(all_warnings)};
             }
 
             // Single 模式（默认，完全向后兼容）
@@ -2036,9 +2204,6 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                 return Error::make(ErrorCode::Cancelled, "用户已取消 Excel 导入");
             }
 
-            AURRY_TRY(appender, engine_->create_appender(target_name, schema_res.columns,
-                                                         req.replace_if_exists));
-
             ProgressCallback sub_cb;
             if (on_progress) {
                 sub_cb = [&](double p, std::string_view msg) -> bool {
@@ -2047,10 +2212,11 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                 };
             }
 
-            auto stream_res =
-                reader.stream_sheet_to_appender(req.xlsx, schema_res.columns, *appender, sub_cb);
+            std::vector<ImportWarning> xlsx_warnings;
+            auto stream_res = stream_xlsx_sheet_with_widening(
+                engine_, reader, req.xlsx, schema_res.columns, target_name, req.replace_if_exists,
+                sub_cb, xlsx_warnings);
             if (!stream_res) {
-                appender.reset();
                 (void)engine_->execute_ddl("DROP TABLE IF EXISTS " + quote_ident(target_name));
                 return stream_res.error();
             }
@@ -2065,7 +2231,10 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                                 static_cast<int32_t>(schema_res.columns.size()),
                                 elapsed_ms,
                                 std::move(schema_res.protected_id_columns),
-                                std::vector<std::string>{target_name}};
+                                std::vector<std::string>{target_name},
+                                0,
+                                {},
+                                std::move(xlsx_warnings)};
         }
 
         case SourceFormat::Parquet: {
@@ -2154,6 +2323,7 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                 std::vector<std::string> created_relations;
                 std::vector<std::string> all_protected_ids;
                 std::unordered_set<std::string> seen_protected;
+                std::vector<ImportWarning> all_warnings;
                 int64_t total_rows = 0;
                 int32_t first_col_count = 0;
 
@@ -2201,6 +2371,9 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                             all_protected_ids.push_back(pid);
                         }
                     }
+                    for (auto& w : st->warnings) {
+                        all_warnings.push_back(std::move(w));
+                    }
                 }
 
                 const double elapsed_ms =
@@ -2214,7 +2387,10 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                                     first_col_count,
                                     elapsed_ms,
                                     std::move(all_protected_ids),
-                                    std::move(created_relations)};
+                                    std::move(created_relations),
+                                    0,
+                                    {},
+                                    std::move(all_warnings)};
             }
 
             std::string src_table = req.sub_table_name.empty() ? tables.front() : req.sub_table_name;
@@ -2237,7 +2413,10 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                                 st.column_count,
                                 elapsed_ms,
                                 std::move(st.protected_id_columns),
-                                std::vector<std::string>{target_name}};
+                                std::vector<std::string>{target_name},
+                                0,
+                                {},
+                                std::move(st.warnings)};
         }
 
         case SourceFormat::DuckDb: {
@@ -2378,20 +2557,20 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
         }
 
         case SourceFormat::FolderBatch: {
-            AURRY_TRY(fprev, preview_folder(req.path, req.folder));
-            if (fprev.matched_files.empty()) {
+            AURRY_TRY(matched_files, scan_folder_matched_files(req.path, req.folder));
+            if (matched_files.empty()) {
                 return Error::make(ErrorCode::NotFound, "目录下未匹配到符合条件的数据文件",
                                    req.folder.glob_pattern);
             }
 
             const bool is_view = (req.mode == ImportMode::ExternalView);
-            const size_t total_files = fprev.matched_files.size();
+            const size_t total_files = matched_files.size();
 
             // 检测是否全部匹配文件属于同一 DuckDB 原生多文件列表格式（Parquet / JSON / UTF-8 CSV）
-            const SourceFormat first_fmt = detect_format(fprev.matched_files.front());
+            const SourceFormat first_fmt = detect_format(matched_files.front());
             bool all_same_format = true;
             for (size_t i = 1; i < total_files; ++i) {
-                if (detect_format(fprev.matched_files[i]) != first_fmt) {
+                if (detect_format(matched_files[i]) != first_fmt) {
                     all_same_format = false;
                     break;
                 }
@@ -2408,7 +2587,7 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                     return Error::make(ErrorCode::Cancelled, "用户已取消文件夹批量导入");
                 }
                 std::string reader =
-                    "read_parquet(" + build_duckdb_path_list_literal(fprev.matched_files);
+                    "read_parquet(" + build_duckdb_path_list_literal(matched_files);
                 if (req.folder.union_by_name) {
                     reader += ", union_by_name = true";
                 }
@@ -2434,7 +2613,7 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
 
                 AURRY_TRY(desc, engine_->describe_sql("SELECT * FROM " + quote_ident(target_name)));
                 int64_t row_cnt = -1;
-                if (auto meta_cnt = query_parquet_metadata_row_count(engine_, fprev.matched_files)) {
+                if (auto meta_cnt = query_parquet_metadata_row_count(engine_, matched_files)) {
                     row_cnt = *meta_cnt;
                 } else if (!is_view) {
                     if (auto r = engine_->count_rows("SELECT * FROM " + quote_ident(target_name))) {
@@ -2464,7 +2643,7 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                     return Error::make(ErrorCode::Cancelled, "用户已取消文件夹批量导入");
                 }
                 std::string reader =
-                    "read_json_auto(" + build_duckdb_path_list_literal(fprev.matched_files);
+                    "read_json_auto(" + build_duckdb_path_list_literal(matched_files);
                 if (req.folder.union_by_name) {
                     reader += ", union_by_name = true";
                 }
@@ -2513,6 +2692,48 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                     "外部零拷贝视图不支持异常行拒收表（store_rejects），请使用托管入库模式");
             }
 
+            // 跨原生多文件探测与通用回退路径共享 CSV 嗅探与转码结果，保证每个 CSV 文件最多嗅探与转码一次
+            struct CachedCsvEntry {
+                CsvSniffResult sniff;
+                std::string read_path;
+            };
+            std::vector<TempFileGuard> temp_files;
+            std::unordered_map<std::string, CachedCsvEntry> csv_cache;
+
+            auto get_or_prepare_csv = [&](const std::string& fpath) -> Result<const CachedCsvEntry*> {
+                if (auto it = csv_cache.find(fpath); it != csv_cache.end()) {
+                    return &it->second;
+                }
+                const std::string fname = fs::path(fpath).filename().string();
+                FileEncoding enc = req.folder.csv_options.encoding;
+                if (enc == FileEncoding::Auto) {
+                    AURRY_TRY(det, EncodingDetector::detect_from_file(fpath));
+                    enc = det.encoding;
+                }
+                const bool is_utf8 = (enc == FileEncoding::Utf8 || enc == FileEncoding::Utf8Bom);
+                std::string read_path = fpath;
+                if (!is_utf8) {
+                    if (is_view) {
+                        return Error::make(
+                            ErrorCode::InvalidArgument,
+                            "目录中包含非 UTF-8 编码文件（GBK/GB18030/UTF-16），批量视图不支持转码，请使用托管入库模式",
+                            fname);
+                    }
+                    auto tmp_dir = resolve_temp_dir(engine_);
+                    TempFileGuard tg(tmp_dir / (generate_id("aurry_batch_utf8") + ".csv"));
+                    AURRY_TRY(wb, EncodingDetector::transcode_file_to_utf8(
+                                      fpath, tg.path.string(), enc));
+                    (void)wb;
+                    read_path = tg.path.string();
+                    temp_files.push_back(std::move(tg));
+                }
+                AURRY_TRY(sniff, sniff_csv_with_duckdb(engine_, read_path, req.folder.csv_options,
+                                                       0, /*already_utf8=*/true, enc));
+                auto [it, _] = csv_cache.emplace(
+                    fpath, CachedCsvEntry{std::move(sniff), std::move(read_path)});
+                return &it->second;
+            };
+
             // ------------------------------------------------------------------
             // DuckDB 2.0.1 原生多文件并行快速路径 3：同质纯 UTF-8 CSV 文件夹
             // （统一分隔符/引号/转义/注释/表头/跳过行且全员 UTF-8 时，合并全员长编码 VARCHAR 与 DECIMAL(w,s)
@@ -2522,8 +2743,7 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
             const bool allow_native_multi_csv_rejects =
                 !(req.folder.csv_options.store_rejects && req.folder.union_by_name);
             if (all_same_format && first_fmt == SourceFormat::Csv && allow_native_multi_csv_rejects) {
-                std::vector<CsvSniffResult> sniffs;
-                sniffs.reserve(total_files);
+                const CsvSniffResult* base_sniff = nullptr;
                 bool can_use_native_multi_csv = true;
                 std::vector<std::string> union_protected_ids;
                 std::unordered_set<std::string> seen_union_protected;
@@ -2532,7 +2752,7 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                 bool any_has_source_file_col = false;
 
                 for (size_t i = 0; i < total_files; ++i) {
-                    const std::string& fpath = fprev.matched_files[i];
+                    const std::string& fpath = matched_files[i];
                     if (on_progress) {
                         double p = 0.05 + 0.35 * (static_cast<double>(i) /
                                                   static_cast<double>(std::max<size_t>(1, total_files)));
@@ -2540,8 +2760,8 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                             return Error::make(ErrorCode::Cancelled, "用户已取消文件夹批量导入");
                         }
                     }
-                    AURRY_TRY(sniff,
-                              sniff_csv_with_duckdb(engine_, fpath, req.folder.csv_options, 0));
+                    AURRY_TRY(entry, get_or_prepare_csv(fpath));
+                    const CsvSniffResult& sniff = entry->sniff;
                     const bool is_utf8 = (sniff.detected_encoding == FileEncoding::Utf8 ||
                                           sniff.detected_encoding == FileEncoding::Utf8Bom);
                     for (const auto& col : sniff.columns) {
@@ -2580,23 +2800,23 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                     }
                     if (!is_utf8 || !sniff.has_header) {
                         can_use_native_multi_csv = false;
-                    } else if (!sniffs.empty()) {
-                        const auto& base = sniffs.front();
-                        if (sniff.delimiter != base.delimiter ||
-                            sniff.quote_char != base.quote_char ||
-                            sniff.escape_char != base.escape_char ||
-                            sniff.comment_char != base.comment_char ||
-                            sniff.skip_rows != base.skip_rows) {
+                    } else if (base_sniff != nullptr) {
+                        if (sniff.delimiter != base_sniff->delimiter ||
+                            sniff.quote_char != base_sniff->quote_char ||
+                            sniff.escape_char != base_sniff->escape_char ||
+                            sniff.comment_char != base_sniff->comment_char ||
+                            sniff.skip_rows != base_sniff->skip_rows) {
                             can_use_native_multi_csv = false;
                         }
+                    } else {
+                        base_sniff = &sniff;
                     }
-                    sniffs.push_back(std::move(sniff));
                     if (!can_use_native_multi_csv) {
-                        break; // 尽早退出探测并回退至混合编码/异构逐文件安全路径
+                        break; // 尽早退出并复用已缓存的嗅探/转码结果进入回退路径
                     }
                 }
 
-                if (can_use_native_multi_csv && !sniffs.empty()) {
+                if (can_use_native_multi_csv && base_sniff != nullptr) {
                     if (on_progress &&
                         !on_progress(0.55, "正在通过 DuckDB 原生多文件 CSV 读取器并行合并...")) {
                         return Error::make(ErrorCode::Cancelled, "用户已取消文件夹批量导入");
@@ -2609,7 +2829,7 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                         tmp_rejects_table = generate_id("_aurry_tmp_rej");
                     }
                     std::string reader = build_duckdb_multi_csv_expr(
-                        fprev.matched_files, sniffs.front(), req.folder.csv_options,
+                        matched_files, *base_sniff, req.folder.csv_options,
                         union_protected_ids, merged_decimal_types, req.folder.union_by_name,
                         req.folder.add_source_file_column, tmp_rejects_table);
                     std::string select_sql = build_native_folder_select_sql(
@@ -2651,15 +2871,17 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
 
             // ------------------------------------------------------------------
             // 通用安全回退路径：混合编码（含 GBK/GB18030/UTF-16）、混合格式或 XLSX 文件夹
+            // 阶段 1：复用缓存嗅探全部 CSV 并计算跨文件 protect_long_ids 并集
+            // 阶段 2：按统一的长编码 VARCHAR 保护集合构造逐文件读取表达式并合并入库
             // ------------------------------------------------------------------
             const std::string union_op =
                 req.folder.union_by_name ? "\nUNION ALL BY NAME\n" : "\nUNION ALL\n";
 
-            std::vector<TempFileGuard> temp_files;
             std::vector<TempTableGuard> temp_tables;
             std::vector<std::string> select_parts;
             std::vector<std::string> all_protected_ids;
             std::unordered_set<std::string> seen_protected;
+            std::vector<ImportWarning> folder_warnings;
 
             std::string fallback_rejects_table;
             std::string fallback_tmp_rejects_table;
@@ -2669,13 +2891,55 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                 fallback_tmp_rejects_table = generate_id("_aurry_tmp_rej");
             }
 
+            // 阶段 1：确保所有 CSV 文件均已嗅探（命中缓存则零重复 I/O）并汇总跨文件长编码保护列
+            std::vector<SourceFormat> item_formats(total_files);
             for (size_t i = 0; i < total_files; ++i) {
-                const std::string& fpath = fprev.matched_files[i];
+                const std::string& fpath = matched_files[i];
                 const std::string fname = fs::path(fpath).filename().string();
-                const SourceFormat item_fmt = detect_format(fpath);
+                item_formats[i] = detect_format(fpath);
+                if (item_formats[i] == SourceFormat::Csv) {
+                    if (on_progress) {
+                        double p = 0.05 + 0.35 * (static_cast<double>(i) /
+                                                  static_cast<double>(std::max<size_t>(1, total_files)));
+                        if (!on_progress(p, "正在准备批量合并 CSV 文件: " + fname)) {
+                            return Error::make(ErrorCode::Cancelled, "用户已取消文件夹批量导入");
+                        }
+                    }
+                    AURRY_TRY(entry, get_or_prepare_csv(fpath));
+                    for (const auto& col : entry->sniff.columns) {
+                        if (col.is_code_like && seen_protected.insert(col.name).second) {
+                            all_protected_ids.push_back(col.name);
+                        }
+                    }
+                    for (const auto& pid : entry->sniff.protected_id_columns) {
+                        if (seen_protected.insert(pid).second) {
+                            all_protected_ids.push_back(pid);
+                        }
+                    }
+                }
+            }
+
+            // 将跨文件长编码/前导零保护列并集注入统一 CSV 选项，确保回退路径下全部文件保持一致 VARCHAR 保护
+            CsvImportOptions unified_csv_opts = req.folder.csv_options;
+            if (unified_csv_opts.protect_long_ids) {
+                std::unordered_set<std::string> forced_set(
+                    unified_csv_opts.force_varchar_columns.begin(),
+                    unified_csv_opts.force_varchar_columns.end());
+                for (const auto& pid : all_protected_ids) {
+                    if (forced_set.insert(pid).second) {
+                        unified_csv_opts.force_varchar_columns.push_back(pid);
+                    }
+                }
+            }
+
+            // 阶段 2：按统一配置构造每个文件的 SELECT 子句
+            for (size_t i = 0; i < total_files; ++i) {
+                const std::string& fpath = matched_files[i];
+                const std::string fname = fs::path(fpath).filename().string();
+                const SourceFormat item_fmt = item_formats[i];
 
                 if (on_progress) {
-                    double p = 0.05 + 0.70 * (static_cast<double>(i) /
+                    double p = 0.40 + 0.35 * (static_cast<double>(i) /
                                               static_cast<double>(std::max<size_t>(1, total_files)));
                     if (!on_progress(p, "正在准备批量合并文件: " + fname)) {
                         return Error::make(ErrorCode::Cancelled, "用户已取消文件夹批量导入");
@@ -2684,38 +2948,9 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
 
                 std::string source_expr;
                 if (item_fmt == SourceFormat::Csv) {
-                    FileEncoding enc = req.folder.csv_options.encoding;
-                    if (enc == FileEncoding::Auto) {
-                        AURRY_TRY(det, EncodingDetector::detect_from_file(fpath));
-                        enc = det.encoding;
-                    }
-                    const bool is_utf8 = (enc == FileEncoding::Utf8 || enc == FileEncoding::Utf8Bom);
-                    std::string read_path = fpath;
-                    if (!is_utf8) {
-                        if (is_view) {
-                            return Error::make(
-                                ErrorCode::InvalidArgument,
-                                "目录中包含非 UTF-8 编码文件（GBK/GB18030/UTF-16），批量视图不支持转码，请使用托管入库模式",
-                                fname);
-                        }
-                        auto tmp_dir = resolve_temp_dir(engine_);
-                        TempFileGuard tg(tmp_dir / (generate_id("aurry_batch_utf8") + ".csv"));
-                        AURRY_TRY(wb, EncodingDetector::transcode_file_to_utf8(
-                                          fpath, tg.path.string(), enc));
-                        (void)wb;
-                        read_path = tg.path.string();
-                        temp_files.push_back(std::move(tg));
-                    }
-                    AURRY_TRY(sniff,
-                              sniff_csv_with_duckdb(engine_, read_path, req.folder.csv_options, 0,
-                                                    true, enc));
-                    for (const auto& pid : sniff.protected_id_columns) {
-                        if (seen_protected.insert(pid).second) {
-                            all_protected_ids.push_back(pid);
-                        }
-                    }
-                    source_expr = build_duckdb_read_csv_expr(read_path, sniff,
-                                                             req.folder.csv_options,
+                    const auto& cached = csv_cache.at(fpath);
+                    source_expr = build_duckdb_read_csv_expr(cached.read_path, cached.sniff,
+                                                             unified_csv_opts,
                                                              fallback_tmp_rejects_table);
                 } else if (item_fmt == SourceFormat::Parquet) {
                     source_expr = "read_parquet(" + quote_literal(fpath) + ")";
@@ -2735,10 +2970,10 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                         }
                     }
                     std::string tmp_tbl = generate_id("_aurry_tmp_batch");
-                    AURRY_TRY(appender, engine_->create_appender(tmp_tbl, schema_res.columns, true));
                     temp_tables.emplace_back(engine_, tmp_tbl);
-                    AURRY_TRY(wr, reader.stream_sheet_to_appender(req.xlsx, schema_res.columns,
-                                                                  *appender));
+                    AURRY_TRY(wr, stream_xlsx_sheet_with_widening(
+                                      engine_, reader, req.xlsx, schema_res.columns, tmp_tbl, true,
+                                      nullptr, folder_warnings));
                     (void)wr;
                     source_expr = quote_ident(tmp_tbl);
                 } else {
@@ -2795,7 +3030,8 @@ Result<ImportResult> IngestService::import_data(const ImportRequest& req,
                                 std::move(all_protected_ids),
                                 std::vector<std::string>{target_name},
                                 fallback_rejected_cnt,
-                                std::move(fallback_rejects_table)};
+                                std::move(fallback_rejects_table),
+                                std::move(folder_warnings)};
         }
 
         case SourceFormat::ClipboardText:

@@ -2697,6 +2697,61 @@ void test_locale_chunk_formatting_range_join_and_explain_sanitize() {
 }
 
 
+// ============================================================================
+// 13. IRowAppender::append_blob 二进制保真测试（含空字节与非 UTF-8 字节）
+// ============================================================================
+void test_row_appender_blob() {
+    auto engine = create_duckdb_engine();
+    AURRY_EXPECT_TRUE(engine->open_scratch().has_value());
+
+    std::vector<ColumnSchema> cols = {
+        {"id", "BIGINT", LogicalCategory::Integer, false, true},
+        {"payload", "BLOB", LogicalCategory::Blob, true, false},
+    };
+
+    auto app_res = engine->create_appender("blob_stream_tbl", cols, true);
+    AURRY_EXPECT_TRUE(app_res.has_value());
+    if (!app_res.has_value()) return;
+
+    const std::string raw_bin("\x00\x01\x7F\x80\xFE\xFF\x00\x42", 8);
+    auto& app = *app_res.value();
+
+    AURRY_EXPECT_TRUE(app.begin_row().has_value());
+    AURRY_EXPECT_TRUE(app.append_int64(1).has_value());
+    AURRY_EXPECT_TRUE(app.append_blob(raw_bin).has_value());
+    AURRY_EXPECT_TRUE(app.end_row().has_value());
+
+    AURRY_EXPECT_TRUE(app.begin_row().has_value());
+    AURRY_EXPECT_TRUE(app.append_int64(2).has_value());
+    AURRY_EXPECT_TRUE(app.append_null().has_value());
+    AURRY_EXPECT_TRUE(app.end_row().has_value());
+
+    AURRY_EXPECT_TRUE(app.begin_row().has_value());
+    AURRY_EXPECT_TRUE(app.append_int64(3).has_value());
+    AURRY_EXPECT_TRUE(app.append_blob(std::string_view{}).has_value());
+    AURRY_EXPECT_TRUE(app.end_row().has_value());
+
+    auto fin = app.finish();
+    AURRY_EXPECT_TRUE(fin.has_value());
+    if (fin.has_value()) {
+        AURRY_EXPECT_EQ(*fin, int64_t{3});
+    }
+
+    auto q = engine->execute_sync(
+        "SELECT id, octet_length(payload), hex(payload) FROM blob_stream_tbl ORDER BY id");
+    AURRY_EXPECT_TRUE(q.has_value());
+    if (q.has_value()) {
+        AURRY_EXPECT_EQ(q->rows.size(), static_cast<size_t>(3));
+        AURRY_EXPECT_EQ(q->rows[0][1].text, std::string("8"));
+        AURRY_EXPECT_EQ(q->rows[0][2].text, std::string("00017F80FEFF0042"));
+        AURRY_EXPECT_TRUE(q->rows[1][1].is_null);
+        AURRY_EXPECT_TRUE(q->rows[1][2].is_null);
+        AURRY_EXPECT_EQ(q->rows[2][1].text, std::string("0"));
+        AURRY_EXPECT_EQ(q->rows[2][2].text, std::string(""));
+    }
+}
+
+
 } // namespace
 
 int main() {
@@ -2720,6 +2775,7 @@ int main() {
     test_time_types_histograms();
     test_sparse_histogram_map_mapping();
     test_locale_chunk_formatting_range_join_and_explain_sanitize();
+    test_row_appender_blob();
 
     std::error_code ec;
     fs::remove_all(tmp_dir, ec);

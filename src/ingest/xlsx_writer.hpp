@@ -41,6 +41,9 @@ public:
     // 放弃并清理未完成的目标文件
     void abort();
 
+    // 强制启用 ZIP64 扩展头与 ZIP64 EOCD（默认在超过 4 GiB / 65535 条目时自动启用）
+    void set_force_zip64(bool enabled) noexcept;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

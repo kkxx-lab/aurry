@@ -130,6 +130,13 @@ struct FolderPreview {
     std::vector<ColumnSchema> unified_columns;
 };
 
+struct ImportWarning {
+    std::string code;        // e.g. "COLUMN_WIDENED", "DECIMAL_WIDENED"
+    std::string column_name; // affected column name
+    std::string message;     // human-readable description
+    int64_t row_number = -1; // 1-based row number where first detected (if known)
+};
+
 struct ImportResult {
     std::string relation_name;
     ImportMode mode = ImportMode::ManagedTable;
@@ -140,6 +147,7 @@ struct ImportResult {
     std::vector<std::string> created_relations = {};
     int64_t rejected_row_count = 0;
     std::string rejects_table_name = {};
+    std::vector<ImportWarning> warnings = {};
 };
 
 enum class ExportFormat : uint8_t {
