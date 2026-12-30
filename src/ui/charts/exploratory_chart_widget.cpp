@@ -110,14 +110,7 @@ QPen makeDashedPen(const QColor& color, qreal width, const QList<qreal>& pattern
     return pen;
 }
 
-QColor lerpColorRgb(const QColor& a, const QColor& b, double t) {
-    const double k = std::clamp(t, 0.0, 1.0);
-    return QColor(static_cast<int>(std::lround(a.red() + (b.red() - a.red()) * k)),
-                  static_cast<int>(std::lround(a.green() + (b.green() - a.green()) * k)),
-                  static_cast<int>(std::lround(a.blue() + (b.blue() - a.blue()) * k)));
-}
-
-// D7 Continuous Cobalt-Iris Bar Color Modulation (eliminates sudden navy-to-dead-gray mean cliff!)
+// Discrete O3 rank ramp bar color (zero runtime RGB interpolation)
 QColor computeCobaltBarColor(int idx, int rank1Idx, int n, double val, double maxPositive,
                              bool isHover, bool anyHovered,
                              const ThemePalette& p) {
@@ -127,11 +120,14 @@ QColor computeCobaltBarColor(int idx, int rank1Idx, int n, double val, double ma
     } else if (isHover) {
         col = p.accent_hover;
     } else if (idx == rank1Idx && n > 1) {
-        col = QColor("#2452C5");
+        col = p.chart_ramp[0];
     } else {
         const double t = (maxPositive > 1e-12) ? std::clamp(val / maxPositive, 0.0, 1.0) : 1.0;
-        const double eased = std::pow(t, 0.72);
-        col = lerpColorRgb(QColor("#9CB6F2"), QColor("#2E60DA"), eased);
+        const size_t maxStep = p.chart_ramp.size() - 1;
+        const size_t step = std::min(
+            maxStep,
+            static_cast<size_t>(std::floor((1.0 - t) * static_cast<double>(p.chart_ramp.size()))));
+        col = p.chart_ramp[step];
     }
     if (anyHovered && !isHover) {
         col.setAlphaF(0.24);
@@ -2051,12 +2047,7 @@ struct ExploratoryChartWidget::Impl {
         const QFont proseFont = tm.uiFont(14, QFont::Medium);
 
         if (headerBar) {
-            const QString borderAcc =
-                QStringLiteral("rgba(%1, %2, %3, %4)")
-                    .arg(p.border_accent.red())
-                    .arg(p.border_accent.green())
-                    .arg(p.border_accent.blue())
-                    .arg(QString::number(p.border_accent.alphaF(), 'f', 2));
+            const QString borderAcc = ThemeManager::formatQssColor(p.border_accent);
             headerBar->setStyleSheet(
                 QStringLiteral(
                     "QFrame#chartEditorialHeader { background-color: %1; border: none; }"

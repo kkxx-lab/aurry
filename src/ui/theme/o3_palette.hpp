@@ -49,11 +49,18 @@ inline constexpr QRgb kMandarin40  = qRgb(0x9E, 0x47, 0x00); // #9E4700 (WCAG AA
 inline constexpr QRgb kVelvet      = qRgb(0x59, 0x33, 0x80); // #593380
 
 // Alpha / translucent structural tokens derived from O3 Core bases
-inline constexpr QRgb kTransparent       = qRgba(0x00, 0x00, 0x00, 0x00);
-inline constexpr QRgb kSpecularTop       = qRgba(0xFF, 0xFF, 0xFF, 190);
-inline constexpr QRgb kTealFocusRing     = qRgba(0x0D, 0x76, 0x80, 71);
-inline constexpr QRgb kScrollHandle      = qRgba(0x33, 0x30, 0x2E, 41); // Black-80 @ 16%
-inline constexpr QRgb kScrollHandleHover = qRgba(0x33, 0x30, 0x2E, 77); // Black-80 @ 30%
+inline constexpr QRgb kTransparent         = qRgba(0x00, 0x00, 0x00, 0x00);
+inline constexpr QRgb kSpecularTop         = qRgba(0xFF, 0xFF, 0xFF, 190);
+inline constexpr QRgb kTealFocusRing       = qRgba(0x0D, 0x76, 0x80, 71);
+inline constexpr QRgb kScrollHandle        = qRgba(0x33, 0x30, 0x2E, 41); // Black-80 @ 16%
+inline constexpr QRgb kScrollHandleHover   = qRgba(0x33, 0x30, 0x2E, 77); // Black-80 @ 30%
+inline constexpr QRgb kBrandChamfer        = qRgba(0xFF, 0xFF, 0xFF, 34); // White @ 13%
+inline constexpr QRgb kSegmentHoverWash    = qRgba(0x1A, 0x18, 0x17, 10); // Black-90 @ 4%
+inline constexpr QRgb kScrimOverlay        = qRgba(0x1A, 0x18, 0x17, 56); // Black-90 @ 22%
+inline constexpr QRgb kFrozenShadowStart   = qRgba(0x1A, 0x18, 0x17, 24); // Black-90 @ 9%
+inline constexpr QRgb kSplitButtonDivider  = qRgba(0xFF, 0xFF, 0xFF, 48); // White @ 19%
+inline constexpr QRgb kSearchMatchActive   = qRgba(0xFF, 0x88, 0x33, 140); // Mandarin @ 55%
+inline constexpr QRgb kSearchMatchInactive = qRgba(0xFF, 0x88, 0x33, 72);  // Mandarin @ 28%
 
 // Canonical uppercase sRGB hex strings
 inline constexpr std::string_view kPaperHex       = "#FFF1E5";
@@ -105,6 +112,15 @@ inline constexpr std::string_view kVelvetHex      = "#593380";
            0.0722 * srgbChannelToLinear(static_cast<uint8_t>(qBlue(rgb)));
 }
 
+[[nodiscard]] inline QRgb blendOver(QRgb fg, QRgb bg) noexcept {
+    const double a = static_cast<double>(qAlpha(fg)) / 255.0;
+    const double invA = 1.0 - a;
+    const int r = static_cast<int>(std::lround(qRed(fg) * a + qRed(bg) * invA));
+    const int g = static_cast<int>(std::lround(qGreen(fg) * a + qGreen(bg) * invA));
+    const int b = static_cast<int>(std::lround(qBlue(fg) * a + qBlue(bg) * invA));
+    return qRgb(r, g, b);
+}
+
 [[nodiscard]] inline double contrastRatio(QRgb fg, QRgb bg) noexcept {
     const double l1 = relativeLuminance(fg);
     const double l2 = relativeLuminance(bg);
@@ -119,5 +135,7 @@ static_assert(qRed(kBlack80) == 0x33 && qGreen(kBlack80) == 0x30 && qBlue(kBlack
 static_assert(qRed(kTeal) == 0x0D && qGreen(kTeal) == 0x76 && qBlue(kTeal) == 0x80);
 static_assert(qRed(kSlate) == 0x26 && qGreen(kSlate) == 0x2A && qBlue(kSlate) == 0x33);
 static_assert(qAlpha(kTransparent) == 0);
+static_assert(qAlpha(kScrimOverlay) == 56 && qAlpha(kFrozenShadowStart) == 24);
+static_assert(qAlpha(kSearchMatchActive) == 140 && qAlpha(kSearchMatchInactive) == 72);
 
 } // namespace aurry::ui::o3

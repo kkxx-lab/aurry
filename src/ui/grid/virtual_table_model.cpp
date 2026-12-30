@@ -1644,8 +1644,8 @@ void GridCellDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     // Search match highlight
     if (snap.isSearchMatch) {
         const QColor matchColor = snap.isCurrentSearchMatch
-                                      ? QColor(230, 162, 60, 150)
-                                      : QColor(245, 200, 100, 115);
+                                      ? p.search_match_active
+                                      : p.search_match_inactive;
         painter->fillRect(rect, matchColor);
     }
 

@@ -72,8 +72,38 @@ struct ThemePalette {
     std::array<QColor, 5> chart_ramp;   // Cobalt-Iris -> Cool-Zinc rank ramp
 
     // v5 additive OKLCH modern craft tokens
-    QColor data_bar_neutral;            // Neutral 2.5px bottom baseline numeric micro-bar (#D5D9E2 / #323742)
-    QColor sql_function;                // Crisp Iris-Violet SQL function syntax ink (#6755A5 / #B2A4F1)
+    QColor data_bar_neutral;            // Neutral 2.5px bottom baseline numeric micro-bar
+    QColor sql_function;                // Crisp Velvet SQL function syntax ink
+
+    // O3 Core semantic danger, scrollbar, and control indicator tokens
+    QColor danger_hover;
+    QColor danger_primary_bg;
+    QColor danger_primary_hover;
+    QColor danger_primary_border;
+    QColor danger_primary_fg;
+    QColor scrollbar_thumb;
+    QColor scrollbar_thumb_hover;
+    QColor indicator_mark;
+    QColor toggle_thumb;
+
+    // O3 Core brand mark tokens
+    QColor brand_bg_top;
+    QColor brand_bg_bottom;
+    QColor brand_border;
+    QColor brand_chamfer;
+    QColor brand_glyph;
+    QColor brand_accent;
+
+    // O3 Core stepped profile header ramp & structural overlays
+    std::array<QColor, 4> profile_bar_steps;
+    QColor search_match_active;
+    QColor search_match_inactive;
+    QColor frozen_shadow_start;
+    QColor frozen_shadow_end;
+    QColor scrim_overlay;
+    QColor chamfer_highlight;
+    QColor segment_hover_wash;
+    QColor split_button_divider;
 };
 
 // Cross-platform zero-disk-intrusion QProxyStyle over Qt Fusion.
@@ -109,6 +139,7 @@ public:
 
     [[nodiscard]] const ThemePalette& palette() const noexcept;
     [[nodiscard]] QString buildStylesheet() const;
+    [[nodiscard]] static QString formatQssColor(const QColor& color);
 
     [[nodiscard]] QFont uiFont(int pixelSize = 13, bool bold = false) const;
     [[nodiscard]] QFont uiFont(int pixelSize, QFont::Weight weight) const;

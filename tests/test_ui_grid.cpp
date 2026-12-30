@@ -2043,10 +2043,11 @@ int main(int argc, char* argv[]) {
             QCoreApplication::processEvents();
             AURRY_EXPECT_TRUE(priorInput->hasFocus());
 
-            // Verify neutral ink veil color in Light mode (Aurry v5 Direction 2A)
+            // Verify neutral O3 ink veil color (Black-90 @ 22%)
             {
                 AurryDimScrim probeScrim;
-                AURRY_EXPECT_TRUE(probeScrim.scrimColor() == QColor(15, 18, 22, 56));
+                AURRY_EXPECT_TRUE(probeScrim.scrimColor() ==
+                                  ThemeManager::instance().palette().scrim_overlay);
             }
 
             // Tier 4 Spotlight (dismissOnOutsideClick = true, topOffsetRatio = 0.14)

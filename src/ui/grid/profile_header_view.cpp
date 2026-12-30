@@ -648,10 +648,8 @@ void ProfileHeaderView::paintSection(QPainter* painter, const QRect& rect,
                     QRectF(track.right() - nullW, track.top(), nullW, track.height()), 1.5, 1.5);
             }
         } else if (vMode == VisualMode::StackedBar && !prof->bins.empty()) {
-            // 5.5px sleek strip in 4-step cool-zinc tonal harmony (Direction 2A)
-            static const std::array<QColor, 4> kLightSteps = {
-                QColor("#4B505A"), QColor("#747A86"), QColor("#A3A9B5"), QColor("#D2D6DF")};
-            const auto& ramp = kLightSteps;
+            // 5.5px sleek strip in 4-step O3 neutral tonal harmony
+            const auto& ramp = p.profile_bar_steps;
 
             const auto segs =
                 computeStackedSegments(prof->bins, visualRect.left(), visualRect.width(), 5);
@@ -946,8 +944,10 @@ void ProfileHeaderView::mouseMoveEvent(QMouseEvent* event) {
                                formatIntGroupedQ(prof->distinct_count),
                                formatIntGroupedQ(prof->null_count),
                                QString::number(nullPct, 'f', 1));
+                const QString mutedColor = ThemeManager::instance().palette().text_muted.name();
                 if (prof->is_approximate) {
-                    tip += QStringLiteral(" <span style='color:gray;'>（自适应草图估算）</span>");
+                    tip += QStringLiteral(" <span style='color:%1;'>（自适应草图估算）</span>")
+                               .arg(mutedColor);
                 }
                 if (hit.binIndex >= 0 && hit.binIndex < static_cast<int>(prof->bins.size())) {
                     const auto& bin = prof->bins[static_cast<size_t>(hit.binIndex)];
@@ -966,9 +966,11 @@ void ProfileHeaderView::mouseMoveEvent(QMouseEvent* event) {
                                     formatIntGroupedQ(bin.count),
                                     QString::number(binPct, 'f', 1));
                     tip += QStringLiteral(
-                        "<br/><span style='color:gray;'>点击分箱快速筛选 · 点击底栏查看画像</span>");
+                               "<br/><span style='color:%1;'>点击分箱快速筛选 · 点击底栏查看画像</span>")
+                               .arg(mutedColor);
                 } else {
-                    tip += QStringLiteral("<br/><span style='color:gray;'>点击查看完整列画像</span>");
+                    tip += QStringLiteral("<br/><span style='color:%1;'>点击查看完整列画像</span>")
+                               .arg(mutedColor);
                 }
                 QToolTip::showText(event->globalPosition().toPoint(), tip, this);
             }
