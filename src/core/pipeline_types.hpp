@@ -270,8 +270,8 @@ struct AggSpec {
     double quantile = 0.95;        // AggFunc::Quantile
     std::string separator = ",";   // AggFunc::StringAgg
     bool distinct = false;         // AggFunc::StringAgg
-    std::string order_column;      // AggFunc::ArgMax / AggFunc::ArgMin 排序依据列
-    std::optional<FilterNode> filter; // 可选聚合条件筛选 FILTER (WHERE ...)
+    std::string order_column = {};                  // AggFunc::ArgMax / AggFunc::ArgMin 排序依据列
+    std::optional<FilterNode> filter = std::nullopt; // 可选聚合条件筛选 FILTER (WHERE ...)
 };
 
 struct PivotSpec {
@@ -279,8 +279,8 @@ struct PivotSpec {
     std::string pivot_column;
     std::string value_column;
     AggFunc agg_func = AggFunc::Sum;
-    std::vector<std::string> in_values; // 可选固定列值列表
-    std::vector<AggSpec> aggregations;  // 多指标透视 USING 列表（非空时优先于单指标 agg_func/value_column）
+    std::vector<std::string> in_values = {}; // 可选固定列值列表
+    std::vector<AggSpec> aggregations = {};  // 多指标透视 USING 列表（非空时优先于单指标 agg_func/value_column）
 };
 
 struct UnpivotSpec {
