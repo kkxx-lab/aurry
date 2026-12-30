@@ -107,7 +107,7 @@ public:
     void applyToApplication(QApplication* app = nullptr);
     [[nodiscard]] bool isCraftStyleInstalled() const noexcept { return !craftStyle_.isNull(); }
 
-    [[nodiscard]] const ThemePalette& palette() const noexcept { return palette_; }
+    [[nodiscard]] const ThemePalette& palette() const noexcept;
     [[nodiscard]] QString buildStylesheet() const;
 
     [[nodiscard]] QFont uiFont(int pixelSize = 13, bool bold = false) const;
@@ -119,11 +119,9 @@ public:
 
 private:
     explicit ThemeManager(QObject* parent = nullptr);
-    void rebuildPalette();
     void ensureCraftStyleInstalled(QApplication* app);
     void ensureFontFamiliesInitialized() const;
 
-    ThemePalette palette_;
     QPointer<AurryCraftStyle> craftStyle_;
     const QApplication* styledApp_ = nullptr;
 

@@ -8,6 +8,7 @@
 #include "ui/grid/virtual_table_model.hpp"
 #include "ui/theme/aurry_controls.hpp"
 #include "ui/theme/aurry_icons.hpp"
+#include "ui/theme/o3_palette.hpp"
 #include "ui/theme/theme_manager.hpp"
 
 #include <QApplication>
@@ -303,11 +304,73 @@ void testHiDpiAndMotionAndIconCache() {
     AURRY_EXPECT_EQ(bmL1.cacheKey(), bmL2.cacheKey());
     AURRY_EXPECT_TRUE(bmL1.cacheKey() != bm32.cacheKey());
 
-    // 4. ThemeManager Direction 2A OKLCH color preservation + O(1) QFont cache
+    // 4. ThemeManager Origami O3 Core color contract + WCAG AA contrast (>= 4.5:1) + O(1) QFont cache
+    static_assert(o3::kPaper == qRgb(0xFF, 0xF1, 0xE5));
+    static_assert(o3::kWhite == qRgb(0xFF, 0xFF, 0xFF));
+    static_assert(o3::kBlack80 == qRgb(0x33, 0x30, 0x2E));
+    static_assert(o3::kTeal == qRgb(0x0D, 0x76, 0x80));
+    static_assert(o3::kSlate == qRgb(0x26, 0x2A, 0x33));
+    static_assert(o3::kPaperHex == "#FFF1E5");
+
     auto& tm = ThemeManager::instance();
-    AURRY_EXPECT_EQ(tm.palette().bg_chrome.name().toUpper().toStdString(), std::string("#F4F5F7"));
-    AURRY_EXPECT_EQ(tm.palette().primary_bg.name().toUpper().toStdString(), std::string("#13161B"));
-    AURRY_EXPECT_EQ(tm.palette().accent.name().toUpper().toStdString(), std::string("#2E60DA"));
+    const auto& pal = tm.palette();
+    AURRY_EXPECT_TRUE(&pal == &ThemeManager::instance().palette());
+
+    // Exact Origami O3 Core hex mappings
+    AURRY_EXPECT_EQ(pal.bg_canvas.name().toUpper().toStdString(), std::string("#FFF1E5"));
+    AURRY_EXPECT_EQ(pal.bg_chrome.name().toUpper().toStdString(), std::string("#FFF1E5"));
+    AURRY_EXPECT_EQ(pal.bg_surface.name().toUpper().toStdString(), std::string("#FFFFFF"));
+    AURRY_EXPECT_EQ(pal.bg_recessed.name().toUpper().toStdString(), std::string("#F2DFCE"));
+    AURRY_EXPECT_EQ(pal.bg_hover.name().toUpper().toStdString(), std::string("#F2E5DA"));
+    AURRY_EXPECT_EQ(pal.bg_pressed.name().toUpper().toStdString(), std::string("#E6D9CE"));
+    AURRY_EXPECT_EQ(pal.bg_selection.name().toUpper().toStdString(), std::string("#CCE6FF"));
+    AURRY_EXPECT_EQ(pal.text_primary.name().toUpper().toStdString(), std::string("#33302E"));
+    AURRY_EXPECT_EQ(pal.text_secondary.name().toUpper().toStdString(), std::string("#4D4845"));
+    AURRY_EXPECT_EQ(pal.text_muted.name().toUpper().toStdString(), std::string("#66605C"));
+    AURRY_EXPECT_EQ(pal.text_faint.name().toUpper().toStdString(), std::string("#66605C"));
+    AURRY_EXPECT_EQ(pal.accent.name().toUpper().toStdString(), std::string("#0D7680"));
+    AURRY_EXPECT_EQ(pal.accent_hover.name().toUpper().toStdString(), std::string("#0A5E66"));
+    AURRY_EXPECT_EQ(pal.accent_subtle.name().toUpper().toStdString(), std::string("#E7F5F6"));
+    AURRY_EXPECT_EQ(pal.primary_bg.name().toUpper().toStdString(), std::string("#262A33"));
+    AURRY_EXPECT_EQ(pal.primary_fg.name().toUpper().toStdString(), std::string("#FFFFFF"));
+    AURRY_EXPECT_EQ(pal.semantic_added.name().toUpper().toStdString(), std::string("#006633"));
+    AURRY_EXPECT_EQ(pal.semantic_added_bg.name().toUpper().toStdString(), std::string("#E6F5ED"));
+    AURRY_EXPECT_EQ(pal.semantic_changed.name().toUpper().toStdString(), std::string("#9E4700"));
+    AURRY_EXPECT_EQ(pal.semantic_changed_bg.name().toUpper().toStdString(), std::string("#FFF0E5"));
+    AURRY_EXPECT_EQ(pal.semantic_removed.name().toUpper().toStdString(), std::string("#990F3D"));
+    AURRY_EXPECT_EQ(pal.semantic_removed_bg.name().toUpper().toStdString(), std::string("#FCE8EE"));
+    AURRY_EXPECT_EQ(pal.sql_function.name().toUpper().toStdString(), std::string("#593380"));
+
+    // WCAG AA contrast verification (>= 4.5:1) for every text & semantic foreground role
+    // on both Paper (#FFF1E5) and White (#FFFFFF)
+    const QColor textAndSemanticRoles[] = {
+        pal.text_primary,
+        pal.text_secondary,
+        pal.text_muted,
+        pal.text_faint,
+        pal.accent,
+        pal.accent_hover,
+        pal.semantic_added,
+        pal.semantic_changed,
+        pal.semantic_removed,
+        pal.sql_function,
+    };
+    for (const QColor& fg : textAndSemanticRoles) {
+        AURRY_EXPECT_TRUE(o3::contrastRatio(fg.rgb(), o3::kPaper) >= 4.5);
+        AURRY_EXPECT_TRUE(o3::contrastRatio(fg.rgb(), o3::kWhite) >= 4.5);
+    }
+    // Primary CTA contrast (White on Slate) and muted text on Wheat recessed surface
+    AURRY_EXPECT_TRUE(o3::contrastRatio(pal.primary_fg.rgb(), pal.primary_bg.rgb()) >= 4.5);
+    AURRY_EXPECT_TRUE(o3::contrastRatio(pal.text_muted.rgb(), o3::kWheat) >= 4.5);
+
+    // Stylesheet must contain zero legacy v5 hex values
+    const QString qss = tm.buildStylesheet().toUpper();
+    AURRY_EXPECT_FALSE(qss.contains(QStringLiteral("#F4F5F7")));
+    AURRY_EXPECT_FALSE(qss.contains(QStringLiteral("#111318")));
+    AURRY_EXPECT_FALSE(qss.contains(QStringLiteral("#2E60DA")));
+    AURRY_EXPECT_FALSE(qss.contains(QStringLiteral("#13161B")));
+    AURRY_EXPECT_FALSE(qss.contains(QStringLiteral("#0D0E10")));
+
     const QFont f1 = tm.monoFont(13.0, false);
     const QFont f2 = tm.monoFont(13.0, false);
     AURRY_EXPECT_TRUE(f1 == f2);
