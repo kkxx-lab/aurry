@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/pipeline_types.hpp"
 #include "core/result.hpp"
 #include "core/types.hpp"
 #include "engine/duckdb_headers.hpp"
@@ -17,6 +18,7 @@ namespace aurry::engine_internal {
     std::string_view left_sql,
     std::string_view right_relation,
     const std::vector<JoinKeyPair>& keys,
+    JoinType join_type = JoinType::Left,
     const std::shared_ptr<CancelSlot>& cancel_slot = nullptr);
 
 } // namespace aurry::engine_internal

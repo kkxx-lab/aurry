@@ -1170,14 +1170,16 @@ Result<ColumnFullProfile> DuckDbEngine::profile_column_full(
 Result<JoinPreflightReport> DuckDbEngine::analyze_join(
     std::string_view left_sql,
     std::string_view right_relation,
-    const std::vector<JoinKeyPair>& keys) {
+    const std::vector<JoinKeyPair>& keys,
+    JoinType join_type) {
     std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
     if (!db_) {
         return Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区");
     }
     duckdb::Connection conn(*db_);
     engine_internal::configure_session_connection(conn);
-    return engine_internal::analyze_join_on_connection(conn, left_sql, right_relation, keys);
+    return engine_internal::analyze_join_on_connection(
+        conn, left_sql, right_relation, keys, join_type);
 }
 
 Result<ExplainNode> DuckDbEngine::explain_analyze(std::string_view sql) {
@@ -1346,7 +1348,8 @@ QueryHandle DuckDbEngine::submit_analyze_join(
     std::string left_sql,
     std::string right_relation,
     std::vector<JoinKeyPair> keys,
-    std::function<void(Result<JoinPreflightReport>)> on_done) {
+    std::function<void(Result<JoinPreflightReport>)> on_done,
+    JoinType join_type) {
     std::shared_lock<std::shared_mutex> life_lock(db_lifecycle_mutex_);
     if (!executor_) {
         if (on_done) on_done(Error::make(ErrorCode::WorkspaceError, "当前没有打开的工作区"));
@@ -1356,9 +1359,11 @@ QueryHandle DuckDbEngine::submit_analyze_join(
         std::make_shared<std::function<void(Result<JoinPreflightReport>)>>(std::move(on_done));
     return executor_->submit_custom(
         QueryLane::Profile, std::move(group_key), /*replace_same_group=*/true,
-        [left = std::move(left_sql), right = std::move(right_relation), keys = std::move(keys), cb](
+        [left = std::move(left_sql), right = std::move(right_relation), keys = std::move(keys),
+         join_type, cb](
             duckdb::Connection& conn, const std::shared_ptr<CancelSlot>& slot) {
-            auto res = engine_internal::analyze_join_on_connection(conn, left, right, keys, slot);
+            auto res = engine_internal::analyze_join_on_connection(
+                conn, left, right, keys, join_type, slot);
             if (cb && *cb) (*cb)(std::move(res));
         },
         [cb]() {

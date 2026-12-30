@@ -185,7 +185,8 @@ public:
         return ColumnFullProfile{};
     }
     Result<JoinPreflightReport> analyze_join(std::string_view, std::string_view,
-                                             const std::vector<JoinKeyPair>&) override {
+                                             const std::vector<JoinKeyPair>&,
+                                             JoinType = JoinType::Left) override {
         return JoinPreflightReport{};
     }
     Result<ExplainNode> explain_analyze(std::string_view) override { return ExplainNode{}; }

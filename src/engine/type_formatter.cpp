@@ -7,11 +7,7 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
-#include <cstdlib>
 #include <string>
-#if defined(__APPLE__)
-#include <xlocale.h>
-#endif
 
 namespace aurry::engine_internal {
 namespace {
@@ -175,19 +171,24 @@ ColumnSchema make_column_schema(const std::string& name, const duckdb::LogicalTy
 }
 
 std::optional<double> parse_double_c_locale(std::string_view sv) noexcept {
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+        sv.remove_suffix(1);
+    }
     if (sv.empty()) {
         return std::nullopt;
     }
-    // 拷贝到以 NUL 结尾的栈/堆缓冲
-    std::string buf(sv);
-    char* end = nullptr;
-#if defined(__APPLE__)
-    static locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", nullptr);
-    double v = strtod_l(buf.c_str(), &end, c_loc);
-#else
-    double v = std::strtod(buf.c_str(), &end);
-#endif
-    if (end == buf.c_str() || !std::isfinite(v)) {
+    if (sv.front() == '+') {
+        sv.remove_prefix(1);
+        if (sv.empty() || (!std::isdigit(static_cast<unsigned char>(sv.front())) && sv.front() != '.')) {
+            return std::nullopt;
+        }
+    }
+    double v = 0.0;
+    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+    if (ec != std::errc{} || ptr != sv.data() + sv.size() || !std::isfinite(v)) {
         return std::nullopt;
     }
     return v;
@@ -275,6 +276,22 @@ inline std::string int_to_string_fast(IntT val) {
 
 inline std::optional<double> finite_double(double v) noexcept {
     return std::isfinite(v) ? std::optional<double>(v) : std::nullopt;
+}
+
+template <typename FloatT>
+inline std::string float_to_string_fast(FloatT val) {
+    if (std::isnan(val)) {
+        return std::string("nan");
+    }
+    if (std::isinf(val)) {
+        return std::signbit(val) ? std::string("-inf") : std::string("inf");
+    }
+    char buf[64];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), val);
+    if (ec == std::errc{}) {
+        return std::string(buf, static_cast<size_t>(ptr - buf));
+    }
+    return std::to_string(val);
 }
 
 } // namespace
@@ -568,8 +585,7 @@ void append_chunk_rows(const duckdb::DataChunk& chunk,
                         continue;
                     }
                     const float fv = data[idx];
-                    std::string s = duckdb::Value::FLOAT(fv).ToString();
-                    set_cell(r, std::move(s), finite_double(static_cast<double>(fv)));
+                    set_cell(r, float_to_string_fast(fv), finite_double(static_cast<double>(fv)));
                 }
                 break;
             }
@@ -582,8 +598,7 @@ void append_chunk_rows(const duckdb::DataChunk& chunk,
                         continue;
                     }
                     const double dv = data[idx];
-                    std::string s = duckdb::Value::DOUBLE(dv).ToString();
-                    set_cell(r, std::move(s), finite_double(dv));
+                    set_cell(r, float_to_string_fast(dv), finite_double(dv));
                 }
                 break;
             }
@@ -608,6 +623,70 @@ void append_chunk_rows(const duckdb::DataChunk& chunk,
                         continue;
                     }
                     set_cell(r, duckdb::Timestamp::ToString(data[idx]), std::nullopt);
+                }
+                break;
+            }
+            case duckdb::LogicalTypeId::TIMESTAMP_SEC: {
+                const auto* data = vdata.GetData<duckdb::timestamp_sec_t>();
+                for (duckdb::idx_t r = 0; r < rows_to_take; ++r) {
+                    const auto idx = sel->get_index(r);
+                    if (!all_valid && !validity.RowIsValid(idx)) {
+                        write_null(r);
+                        continue;
+                    }
+                    const auto ts =
+                        duckdb::Timestamp::FromEpochSecondsPossiblyInfinite(data[idx].value);
+                    set_cell(r, duckdb::Timestamp::ToString(ts), std::nullopt);
+                }
+                break;
+            }
+            case duckdb::LogicalTypeId::TIMESTAMP_MS: {
+                const auto* data = vdata.GetData<duckdb::timestamp_ms_t>();
+                for (duckdb::idx_t r = 0; r < rows_to_take; ++r) {
+                    const auto idx = sel->get_index(r);
+                    if (!all_valid && !validity.RowIsValid(idx)) {
+                        write_null(r);
+                        continue;
+                    }
+                    const auto ts =
+                        duckdb::Timestamp::FromEpochMsPossiblyInfinite(data[idx].value);
+                    set_cell(r, duckdb::Timestamp::ToString(ts), std::nullopt);
+                }
+                break;
+            }
+            case duckdb::LogicalTypeId::TIMESTAMP_NS: {
+                const auto* data = vdata.GetData<duckdb::timestamp_ns_t>();
+                for (duckdb::idx_t r = 0; r < rows_to_take; ++r) {
+                    const auto idx = sel->get_index(r);
+                    if (!all_valid && !validity.RowIsValid(idx)) {
+                        write_null(r);
+                        continue;
+                    }
+                    set_cell(r, duckdb::ConvertToString::Operation(data[idx]), std::nullopt);
+                }
+                break;
+            }
+            case duckdb::LogicalTypeId::TIMESTAMP_TZ: {
+                const auto* data = vdata.GetData<duckdb::timestamp_tz_t>();
+                for (duckdb::idx_t r = 0; r < rows_to_take; ++r) {
+                    const auto idx = sel->get_index(r);
+                    if (!all_valid && !validity.RowIsValid(idx)) {
+                        write_null(r);
+                        continue;
+                    }
+                    set_cell(r, duckdb::ConvertToString::Operation(data[idx]), std::nullopt);
+                }
+                break;
+            }
+            case duckdb::LogicalTypeId::TIMESTAMP_TZ_NS: {
+                const auto* data = vdata.GetData<duckdb::timestamp_tz_ns_t>();
+                for (duckdb::idx_t r = 0; r < rows_to_take; ++r) {
+                    const auto idx = sel->get_index(r);
+                    if (!all_valid && !validity.RowIsValid(idx)) {
+                        write_null(r);
+                        continue;
+                    }
+                    set_cell(r, duckdb::ConvertToString::Operation(data[idx]), std::nullopt);
                 }
                 break;
             }

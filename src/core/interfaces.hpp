@@ -169,7 +169,8 @@ public:
         std::string_view sql, std::string_view column_name, int32_t top_n = 20) = 0;
     virtual Result<JoinPreflightReport> analyze_join(
         std::string_view left_sql, std::string_view right_relation,
-        const std::vector<JoinKeyPair>& keys) = 0;
+        const std::vector<JoinKeyPair>& keys,
+        JoinType join_type = JoinType::Left) = 0;
     virtual Result<ExplainNode> explain_analyze(std::string_view sql) = 0;
 
     // v5 异步非阻塞反应式提交接口（全部走 4 泳道持久连接 + ConnectionCancelGuard，绝不阻塞 GUI 线程）
@@ -244,9 +245,10 @@ public:
         std::string left_sql,
         std::string right_relation,
         std::vector<JoinKeyPair> keys,
-        std::function<void(Result<JoinPreflightReport>)> on_done) {
+        std::function<void(Result<JoinPreflightReport>)> on_done,
+        JoinType join_type = JoinType::Left) {
         (void)group_key;
-        auto res = analyze_join(left_sql, right_relation, keys);
+        auto res = analyze_join(left_sql, right_relation, keys, join_type);
         if (on_done) on_done(std::move(res));
         return QueryHandle{};
     }

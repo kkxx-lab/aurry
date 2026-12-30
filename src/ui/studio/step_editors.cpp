@@ -4749,10 +4749,7 @@ private:
                 QStringLiteral("ASOF 最近邻关联需配置且仅配置 1 对排序不等式键（≥ / ≤ / > / <）。"));
             return;
         }
-        if (hasNonEqui && !isAsof) {
-            preflightGauge_->setIdleMessage(QStringLiteral("含区间 / 非等值关联条件，跳过等值扇出预检。"));
-            return;
-        }
+        (void)hasNonEqui;
 
         if (!preflightScope_) return;
         const uint64_t gen = preflightScope_->nextGen("analyze");
@@ -4774,7 +4771,8 @@ private:
                         return;
                     }
                     preflightGauge_->setReport(res.value());
-                }));
+                }),
+            jt);
     }
 
     void applyTheme() {

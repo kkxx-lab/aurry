@@ -16,6 +16,7 @@
 
 #include "duckdb.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/operator/convert_to_string.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/types/uhugeint.hpp"

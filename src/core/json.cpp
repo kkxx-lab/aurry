@@ -3,12 +3,6 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
-#include <iomanip>
-#include <sstream>
-#if defined(__APPLE__)
-#include <xlocale.h>
-#endif
 
 namespace aurry {
 namespace {
@@ -205,15 +199,9 @@ private:
                 return Json(iv);
             }
         }
-        std::string buf(token);
-        char* end = nullptr;
-#if defined(__APPLE__)
-        static locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", nullptr);
-        double dv = strtod_l(buf.c_str(), &end, c_loc);
-#else
-        double dv = std::strtod(buf.c_str(), &end);
-#endif
-        if (!end || static_cast<size_t>(end - buf.c_str()) != buf.size()) {
+        double dv = 0.0;
+        auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), dv);
+        if (ec != std::errc{} || ptr != token.data() + token.size() || !std::isfinite(dv)) {
             return Error::make(ErrorCode::ParseError, "JSON 浮点数解析失败");
         }
         return Json(dv);
@@ -334,9 +322,13 @@ void dump_impl(const Json& j, std::string& out, int indent, int level) {
             if (!std::isfinite(d)) {
                 out += "null";
             } else {
-                std::ostringstream oss;
-                oss << std::setprecision(15) << d;
-                out += oss.str();
+                char buf[64];
+                auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), d);
+                if (ec == std::errc{}) {
+                    out.append(buf, static_cast<size_t>(ptr - buf));
+                } else {
+                    out += "null";
+                }
             }
             return;
         }

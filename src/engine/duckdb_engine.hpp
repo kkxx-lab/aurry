@@ -75,7 +75,8 @@ public:
         std::string_view sql, std::string_view column_name, int32_t top_n = 20) override;
     Result<JoinPreflightReport> analyze_join(
         std::string_view left_sql, std::string_view right_relation,
-        const std::vector<JoinKeyPair>& keys) override;
+        const std::vector<JoinKeyPair>& keys,
+        JoinType join_type = JoinType::Left) override;
     Result<ExplainNode> explain_analyze(std::string_view sql) override;
 
     // v5 异步非阻塞反应式提交接口
@@ -115,7 +116,8 @@ public:
         std::string left_sql,
         std::string right_relation,
         std::vector<JoinKeyPair> keys,
-        std::function<void(Result<JoinPreflightReport>)> on_done) override;
+        std::function<void(Result<JoinPreflightReport>)> on_done,
+        JoinType join_type = JoinType::Left) override;
 
     QueryHandle submit_explain_analyze(
         std::string group_key,
