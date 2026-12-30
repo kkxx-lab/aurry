@@ -20,6 +20,8 @@ ConnectionCancelGuard::ConnectionCancelGuard(std::shared_ptr<CancelSlot> slot,
         armed_ = false;
         return;
     }
+    prev_interrupt_fn_ = std::move(slot_->interrupt_fn);
+    prev_progress_fn_ = std::move(slot_->progress_fn);
     slot_->interrupt_fn = [conn]() {
         if (conn) {
             conn->Interrupt();
@@ -40,10 +42,19 @@ ConnectionCancelGuard::ConnectionCancelGuard(std::shared_ptr<CancelSlot> slot,
 }
 
 ConnectionCancelGuard::~ConnectionCancelGuard() {
-    if (slot_) {
+    if (slot_ && armed_) {
         std::lock_guard<std::mutex> lock(slot_->mu);
-        slot_->interrupt_fn = nullptr;
-        slot_->progress_fn = nullptr;
+        slot_->interrupt_fn = std::move(prev_interrupt_fn_);
+        slot_->progress_fn = std::move(prev_progress_fn_);
+    }
+}
+
+void run_with_cancel_guard_for_test(
+    const std::shared_ptr<CancelSlot>& slot,
+    const std::function<void(bool armed)>& body) {
+    ConnectionCancelGuard guard(slot, nullptr);
+    if (body) {
+        body(guard.armed());
     }
 }
 

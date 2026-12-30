@@ -3,6 +3,7 @@
 #include "ingest/ingest_factory.hpp"
 #include "pipeline/pipeline_factory.hpp"
 #include "tests/test_harness.hpp"
+#include "ui/charts/exploratory_chart_widget.hpp"
 #include "ui/grid/data_grid_view.hpp"
 #include "ui/grid/profile_header_view.hpp"
 #include "ui/studio/command_palette.hpp"
@@ -41,7 +42,9 @@
 #include <QTimer>
 
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <future>
 
 using namespace aurry;
 using namespace aurry::ui;
@@ -2213,6 +2216,105 @@ void testDrillThroughStudioWiring(IQueryEngine* engine,
     }
 }
 
+void testSheetCancelCancelsAllScopes(IQueryEngine* engine,
+                                     IPipelineCompiler* compiler,
+                                     IIngestService* ingest) {
+    MainWindow win(engine, compiler, ingest);
+    win.resize(1280, 800);
+    win.show();
+    pumpEventsMs(150);
+
+    const QString sid = win.createSheetFromRelation(QStringLiteral("orders_2025"),
+                                                    QStringLiteral("Sheet取消全前缀验证"));
+    AURRY_EXPECT_FALSE(sid.isEmpty());
+    pumpEventsMs(200);
+
+    DataGridView* grid = nullptr;
+    for (auto* g : win.findChildren<DataGridView*>()) {
+        bool inWbOrDiff = false;
+        for (QWidget* p = g->parentWidget(); p != nullptr; p = p->parentWidget()) {
+            if (qobject_cast<SqlWorkbench*>(p) || qobject_cast<TableDiffView*>(p)) {
+                inWbOrDiff = true;
+                break;
+            }
+        }
+        if (!inWbOrDiff) {
+            grid = g;
+            break;
+        }
+    }
+    auto* chart = win.findChild<ExploratoryChartWidget*>();
+    QPushButton* cancelBtn = nullptr;
+    for (auto* btn : win.findChildren<QPushButton*>()) {
+        if (btn->text() == QStringLiteral("停止 (Esc)")) {
+            cancelBtn = btn;
+            break;
+        }
+    }
+
+    AURRY_EXPECT_TRUE(grid != nullptr);
+    AURRY_EXPECT_TRUE(chart != nullptr);
+    AURRY_EXPECT_TRUE(cancelBtn != nullptr);
+    if (!grid || !chart || !cancelBtn) return;
+
+    win.switchViewMode(0);
+    pumpEventsMs(50);
+
+    const std::string heavySql =
+        "SELECT SUM(length(sha256(CAST(a.i * 100000 + b.j AS VARCHAR)))) "
+        "FROM range(30000) a(i) CROSS JOIN range(1000) b(j)";
+
+    const std::string gridGroup =
+        "grid_" + std::to_string(reinterpret_cast<uintptr_t>(grid)) + ":brief";
+    const std::string chartGroup =
+        "chart_" + std::to_string(reinterpret_cast<uintptr_t>(chart)) + ":fetch";
+    const std::string previewGroup = "main_live_preview:memo";
+    const std::string joinGroup = "join_preflight:step_test";
+
+    auto pGrid = std::make_shared<std::promise<Result<QueryResultTable>>>();
+    auto pChart = std::make_shared<std::promise<Result<QueryResultTable>>>();
+    auto pPreview = std::make_shared<std::promise<Result<QueryResultTable>>>();
+    auto pJoin = std::make_shared<std::promise<Result<QueryResultTable>>>();
+    auto fGrid = pGrid->get_future();
+    auto fChart = pChart->get_future();
+    auto fPreview = pPreview->get_future();
+    auto fJoin = pJoin->get_future();
+
+    (void)engine->submit_query(
+        QueryLane::Profile, gridGroup, heavySql, 10,
+        [pGrid](Result<QueryResultTable> r) { pGrid->set_value(std::move(r)); });
+    (void)engine->submit_query(
+        QueryLane::Grid, chartGroup, heavySql, 10,
+        [pChart](Result<QueryResultTable> r) { pChart->set_value(std::move(r)); });
+    (void)engine->submit_query(
+        QueryLane::Grid, previewGroup, heavySql, 10,
+        [pPreview](Result<QueryResultTable> r) { pPreview->set_value(std::move(r)); });
+    (void)engine->submit_query(
+        QueryLane::Profile, joinGroup, heavySql, 10,
+        [pJoin](Result<QueryResultTable> r) { pJoin->set_value(std::move(r)); });
+
+    QThread::msleep(40);
+    cancelBtn->click();
+    pumpEventsMs(50);
+
+    auto verifyCancelled = [](std::future<Result<QueryResultTable>>& fut) {
+        const auto st = fut.wait_for(std::chrono::milliseconds(1500));
+        AURRY_EXPECT_TRUE(st == std::future_status::ready);
+        if (st == std::future_status::ready) {
+            auto res = fut.get();
+            AURRY_EXPECT_FALSE(res.has_value());
+            if (!res.has_value()) {
+                AURRY_EXPECT_TRUE(res.error().code == ErrorCode::Cancelled);
+            }
+        }
+    };
+
+    verifyCancelled(fGrid);
+    verifyCancelled(fChart);
+    verifyCancelled(fPreview);
+    verifyCancelled(fJoin);
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -2235,6 +2337,7 @@ int main(int argc, char* argv[]) {
     testMainWindowFullIntegrationAndScreenshots(engine.get(), compiler.get(), ingest.get());
     testHarmonyInvariantsAndShowcase(engine.get(), compiler.get(), ingest.get());
     testDrillThroughStudioWiring(engine.get(), compiler.get(), ingest.get());
+    testSheetCancelCancelsAllScopes(engine.get(), compiler.get(), ingest.get());
 
     return aurry_test_summary("test_ui_studio");
 }

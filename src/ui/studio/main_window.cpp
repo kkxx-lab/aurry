@@ -4715,10 +4715,16 @@ MainWindow::MainWindow(IQueryEngine* engine,
         } else if (mode == 2 && d_->engine) {
             d_->engine->cancel_prefix("table_diff");
             d_->engine->cancel_prefix("diff:");
-        } else if (d_->engine) {
-            if (auto* s = d_->activeSheet()) {
-                d_->engine->cancel_prefix("sheet_" + s->id);
-                d_->engine->cancel_prefix("sheet:" + s->id);
+        } else {
+            if (d_->dataGrid) d_->dataGrid->cancelPendingQueries();
+            if (d_->chartWidget) d_->chartWidget->cancelPendingQueries();
+            if (d_->livePreviewScope) d_->livePreviewScope->cancelAll();
+            if (d_->engine) {
+                if (auto* s = d_->activeSheet()) {
+                    d_->engine->cancel_prefix("sheet_" + s->id);
+                    d_->engine->cancel_prefix("sheet:" + s->id);
+                }
+                d_->engine->cancel_prefix("join_preflight:");
             }
         }
         d_->setModeStatus(mode, Impl::StatusTone::Warning,

@@ -2522,4 +2522,10 @@ int64_t DataGridView::totalRowCount() const {
     return d_->model->totalRowCount();
 }
 
+void DataGridView::cancelPendingQueries() {
+    if (d_->scope) {
+        d_->scope->cancelAll();
+    }
+}
+
 } // namespace aurry::ui

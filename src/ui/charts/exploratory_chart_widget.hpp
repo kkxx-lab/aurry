@@ -29,6 +29,7 @@ public:
                           const ChartSpec& spec);
     [[nodiscard]] ChartSpec chartSpec() const;
     void refresh();
+    void cancelPendingQueries();
     bool exportPng(const QString& filePath);
 
     void setActiveFilterBadge(const QString& summary); // empty hides badge
